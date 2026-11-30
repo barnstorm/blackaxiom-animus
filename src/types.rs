@@ -1,0 +1,240 @@
+//! Core ANIMUS data types: deployment modes, lifecycle states, agents, intents, outcomes, and fidelity (spec 2-5, 7, 11, 12).
+
+use nexus::{RecordRef, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DeploymentMode {
+    #[default]
+    Headless,
+    Integrated,
+    ExternalWorld,
+    Distributed,
+    /// Read-only mode: emits proposals only, never issues state-changing commands (V-003).
+    Observation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceState {
+    Created,
+    Initializing,
+    Ready,
+    Running,
+    Paused,
+    Draining,
+    Stopped,
+    Failed,
+}
+
+impl InstanceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InstanceState::Created => "CREATED",
+            InstanceState::Initializing => "INITIALIZING",
+            InstanceState::Ready => "READY",
+            InstanceState::Running => "RUNNING",
+            InstanceState::Paused => "PAUSED",
+            InstanceState::Draining => "DRAINING",
+            InstanceState::Stopped => "STOPPED",
+            InstanceState::Failed => "FAILED",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ClockAuthority {
+    #[default]
+    Kernel,
+    External,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    #[default]
+    Strict,
+    BoundedStaleness(Tick),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum FidelityProfile {
+    Embodied,
+    #[default]
+    Individual,
+    EventBased,
+    Aggregate,
+}
+
+impl FidelityProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FidelityProfile::Embodied => "embodied",
+            FidelityProfile::Individual => "individual",
+            FidelityProfile::EventBased => "event_based",
+            FidelityProfile::Aggregate => "aggregate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "embodied" => Some(FidelityProfile::Embodied),
+            "individual" => Some(FidelityProfile::Individual),
+            "event_based" => Some(FidelityProfile::EventBased),
+            "aggregate" => Some(FidelityProfile::Aggregate),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentLifecycle {
+    Active,
+    Suspended,
+    Migrating,
+    Retired,
+}
+
+/// Persistent agent record (spec 7.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRecord {
+    pub agent_id: String,
+    pub world_entity: Option<RecordRef>,
+    pub archetype: String,
+    pub lifecycle: AgentLifecycle,
+    pub location: Option<String>,
+    pub needs: BTreeMap<String, i64>,
+    pub capabilities: BTreeSet<String>,
+    pub preferences: BTreeMap<String, i64>,
+    pub memberships: BTreeSet<String>,
+    pub current_goal: Option<String>,
+    pub goal_since_tick: Tick,
+    pub active_intents: Vec<String>,
+    pub fidelity: FidelityProfile,
+    pub fidelity_pinned: bool,
+    pub fidelity_since_tick: Tick,
+    pub next_decision_tick: Tick,
+}
+
+impl AgentRecord {
+    pub fn new(agent_id: &str, archetype: &str) -> Self {
+        AgentRecord {
+            agent_id: agent_id.into(),
+            world_entity: None,
+            archetype: archetype.into(),
+            lifecycle: AgentLifecycle::Active,
+            location: None,
+            needs: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
+            preferences: BTreeMap::new(),
+            memberships: BTreeSet::new(),
+            current_goal: None,
+            goal_since_tick: 0,
+            active_intents: Vec::new(),
+            fidelity: FidelityProfile::Individual,
+            fidelity_pinned: false,
+            fidelity_since_tick: 0,
+            next_decision_tick: 0,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("agent_id", self.agent_id.as_str().into()),
+            ("archetype", self.archetype.as_str().into()),
+            ("location", self.location.as_deref().map_or(Value::Null, Value::from)),
+            ("needs", Value::Map(self.needs.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("capabilities", Value::List(self.capabilities.iter().map(|s| s.as_str().into()).collect())),
+            ("preferences", Value::Map(self.preferences.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("memberships", Value::List(self.memberships.iter().map(|s| s.as_str().into()).collect())),
+            ("current_goal", self.current_goal.as_deref().map_or(Value::Null, Value::from)),
+            ("fidelity", self.fidelity.as_str().into()),
+            ("next_decision_tick", self.next_decision_tick.into()),
+        ])
+    }
+}
+
+/// Action execution state machine (spec 11.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntentStatus {
+    Proposed,
+    Validating,
+    Reserved,
+    Rejected,
+    Dispatched,
+    Running,
+    Cancelling,
+    Reconciling,
+    Committed,
+    Failed,
+    Cancelled,
+}
+
+impl IntentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IntentStatus::Proposed => "proposed",
+            IntentStatus::Validating => "validating",
+            IntentStatus::Reserved => "reserved",
+            IntentStatus::Rejected => "rejected",
+            IntentStatus::Dispatched => "dispatched",
+            IntentStatus::Running => "running",
+            IntentStatus::Cancelling => "cancelling",
+            IntentStatus::Reconciling => "reconciling",
+            IntentStatus::Committed => "committed",
+            IntentStatus::Failed => "failed",
+            IntentStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, IntentStatus::Rejected | IntentStatus::Committed | IntentStatus::Failed | IntentStatus::Cancelled)
+    }
+}
+
+/// Action intent envelope tracked in the kernel's durable operation journal (spec 11.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionIntent {
+    pub intent_id: String,
+    pub agent_id: String,
+    pub action_type: String,
+    pub parameters: Value,
+    pub requested_tick: Tick,
+    pub deadline_tick: Option<Tick>,
+    pub expected_revisions: BTreeMap<String, String>,
+    pub idempotency_key: String,
+    pub execution_epoch: u64,
+    pub status: IntentStatus,
+    pub executor_id: String,
+    /// Progress percentage 0..=1000 preserved across fidelity transitions (V-011).
+    pub progress: i64,
+    pub reservations: Vec<String>,
+}
+
+impl ActionIntent {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("intent_id", self.intent_id.as_str().into()),
+            ("agent_id", self.agent_id.as_str().into()),
+            ("action_type", self.action_type.as_str().into()),
+            ("parameters", self.parameters.clone()),
+            ("requested_tick", self.requested_tick.into()),
+            ("deadline_tick", self.deadline_tick.map_or(Value::Null, Value::from)),
+            ("idempotency_key", self.idempotency_key.as_str().into()),
+            ("execution_epoch", (self.execution_epoch as i64).into()),
+            ("status", self.status.as_str().into()),
+            ("executor_id", self.executor_id.as_str().into()),
+            ("progress", self.progress.into()),
+        ])
+    }
+}
+
+/// Authoritative terminal outcome delivered back to the kernel (spec 11.2, V-009).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionOutcome {
+    pub intent_id: String,
+    pub outcome_id: String,
+    pub status: IntentStatus,
+    pub completion_tick: Tick,
+    pub effects: Value,
+    pub event_refs: Vec<String>,
+    pub reason_code: String,
+}

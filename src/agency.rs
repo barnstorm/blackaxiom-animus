@@ -1,0 +1,472 @@
+//! ANIMUS Addendum 01: Persistent activities, routines, collective agency, assignments,
+//! deterministic behavioral adaptation, and fidelity calibration fixtures (A4, A5, A8, A10).
+
+use nexus::{ErrorCode, NexusError, Result, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+// ============================================================================
+// A4: Persistent Activities & Routines (AN-V023, AN-V024, AN-V025)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityStatus {
+    Proposed,
+    Active,
+    Suspending,
+    Suspended,
+    Abandoning,
+    Abandoned,
+    Completed,
+    Failed,
+    Rejected,
+    Cancelled,
+}
+
+impl ActivityStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActivityStatus::Proposed => "proposed",
+            ActivityStatus::Active => "active",
+            ActivityStatus::Suspending => "suspending",
+            ActivityStatus::Suspended => "suspended",
+            ActivityStatus::Abandoning => "abandoning",
+            ActivityStatus::Abandoned => "abandoned",
+            ActivityStatus::Completed => "completed",
+            ActivityStatus::Failed => "failed",
+            ActivityStatus::Rejected => "rejected",
+            ActivityStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        use ActivityStatus::*;
+        [Proposed, Active, Suspending, Suspended, Abandoning, Abandoned, Completed, Failed, Rejected, Cancelled]
+            .into_iter()
+            .find(|x| x.as_str() == s)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, ActivityStatus::Abandoned | ActivityStatus::Completed | ActivityStatus::Failed | ActivityStatus::Rejected | ActivityStatus::Cancelled)
+    }
+
+    /// Validates transitions per Addendum 01 §A4.3.
+    pub fn can_transition_to(self, next: ActivityStatus) -> bool {
+        use ActivityStatus::*;
+        match self {
+            Proposed => matches!(next, Active | Rejected | Cancelled),
+            Active => matches!(next, Suspending | Completed | Failed | Abandoning),
+            Suspending => matches!(next, Suspended | Completed | Failed),
+            Suspended => matches!(next, Active | Abandoning | Failed),
+            Abandoning => matches!(next, Abandoned | Completed | Failed),
+            Abandoned | Completed | Failed | Rejected | Cancelled => false,
+        }
+    }
+}
+
+/// Persistent activity instance surviving replanning, save/restore, controller transfer, and fidelity change (A4.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityInstance {
+    pub activity_id: String,
+    pub definition_id: String,
+    pub subject_id: String,
+    pub goal_refs: Vec<String>,
+    pub commitment_refs: Vec<String>,
+    pub conflict_scope: String,
+    pub interruptible: bool,
+    pub status: ActivityStatus,
+    pub created_tick: Tick,
+    pub confirmed_units: i64,
+    pub estimated_units: i64,
+    pub required_units: i64,
+    pub active_plan_id: Option<String>,
+    pub active_intent_ids: Vec<String>,
+    pub reservation_refs: Vec<String>,
+    pub next_wake_tick: Tick,
+    pub revision: u64,
+    pub interruption_cause: Option<String>,
+}
+
+impl ActivityInstance {
+    pub fn new(activity_id: &str, definition_id: &str, subject_id: &str, required_units: i64, tick: Tick) -> Self {
+        ActivityInstance {
+            activity_id: activity_id.into(),
+            definition_id: definition_id.into(),
+            subject_id: subject_id.into(),
+            goal_refs: Vec::new(),
+            commitment_refs: Vec::new(),
+            conflict_scope: "default".into(),
+            interruptible: true,
+            status: ActivityStatus::Proposed,
+            created_tick: tick,
+            confirmed_units: 0,
+            estimated_units: 0,
+            required_units: required_units.max(1),
+            active_plan_id: None,
+            active_intent_ids: Vec::new(),
+            reservation_refs: Vec::new(),
+            next_wake_tick: tick,
+            revision: 1,
+            interruption_cause: None,
+        }
+    }
+
+    pub fn transition(&mut self, next: ActivityStatus) -> Result<()> {
+        if !self.status.can_transition_to(next) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("activity {} cannot transition {} -> {}", self.activity_id, self.status.as_str(), next.as_str()),
+            ));
+        }
+        self.status = next;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Records confirmed progress units (only from committed outcomes) and auto-completes when required_units reached.
+    pub fn record_confirmed_progress(&mut self, units: i64) -> Result<()> {
+        if units < 0 {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "progress units must be non-negative"));
+        }
+        self.confirmed_units = self.confirmed_units.saturating_add(units).min(self.required_units);
+        self.estimated_units = self.estimated_units.max(self.confirmed_units);
+        self.revision += 1;
+        if self.confirmed_units >= self.required_units && self.status == ActivityStatus::Active {
+            self.transition(ActivityStatus::Completed)?;
+        }
+        Ok(())
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("activity_id", self.activity_id.as_str().into()),
+            ("definition_id", self.definition_id.as_str().into()),
+            ("subject_id", self.subject_id.as_str().into()),
+            ("conflict_scope", self.conflict_scope.as_str().into()),
+            ("interruptible", self.interruptible.into()),
+            ("status", self.status.as_str().into()),
+            ("created_tick", self.created_tick.into()),
+            ("confirmed_units", self.confirmed_units.into()),
+            ("estimated_units", self.estimated_units.into()),
+            ("required_units", self.required_units.into()),
+            ("active_plan_id", self.active_plan_id.as_deref().map_or(Value::Null, Value::from)),
+            ("next_wake_tick", self.next_wake_tick.into()),
+            ("revision", (self.revision as i64).into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let mut a = ActivityInstance::new(
+            v.get("activity_id")?.as_str()?,
+            v.get("definition_id")?.as_str()?,
+            v.get("subject_id")?.as_str()?,
+            v.get("required_units").and_then(Value::as_int).unwrap_or(1),
+            v.get("created_tick").and_then(Value::as_int).unwrap_or(0),
+        );
+        a.conflict_scope = v.get("conflict_scope").and_then(Value::as_str).unwrap_or("default").into();
+        a.interruptible = v.get("interruptible").and_then(Value::as_bool).unwrap_or(true);
+        a.status = v.get("status").and_then(Value::as_str).and_then(ActivityStatus::parse).unwrap_or(ActivityStatus::Active);
+        a.confirmed_units = v.get("confirmed_units").and_then(Value::as_int).unwrap_or(0);
+        a.estimated_units = v.get("estimated_units").and_then(Value::as_int).unwrap_or(0);
+        a.active_plan_id = v.get("active_plan_id").and_then(Value::as_str).map(str::to_string);
+        a.next_wake_tick = v.get("next_wake_tick").and_then(Value::as_int).unwrap_or(0);
+        a.revision = v.get("revision").and_then(Value::as_int).unwrap_or(1) as u64;
+        Some(a)
+    }
+}
+
+/// Recurring routine generating persistent activities with idempotent occurrence keys (A4.4, AN-V025).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutineDef {
+    pub routine_id: String,
+    pub subject_id: String,
+    pub activity_def_id: String,
+    pub required_units: i64,
+    pub interval_ticks: Tick,
+    pub next_due_tick: Tick,
+    pub recurrence_index: u64,
+    pub max_overlap: usize,
+    pub conflict_scope: String,
+    /// Stable occurrence keys (`<routine_id>:<recurrence_index>`) already created so restore never duplicates.
+    pub created_keys: BTreeSet<String>,
+}
+
+impl RoutineDef {
+    pub fn new(routine_id: &str, subject_id: &str, activity_def_id: &str, interval_ticks: Tick, first_tick: Tick) -> Self {
+        RoutineDef {
+            routine_id: routine_id.into(),
+            subject_id: subject_id.into(),
+            activity_def_id: activity_def_id.into(),
+            required_units: 1,
+            interval_ticks: interval_ticks.max(1),
+            next_due_tick: first_tick,
+            recurrence_index: 1,
+            max_overlap: 1,
+            conflict_scope: "routine".into(),
+            created_keys: BTreeSet::new(),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("routine_id", self.routine_id.as_str().into()),
+            ("subject_id", self.subject_id.as_str().into()),
+            ("activity_def_id", self.activity_def_id.as_str().into()),
+            ("required_units", self.required_units.into()),
+            ("interval_ticks", self.interval_ticks.into()),
+            ("next_due_tick", self.next_due_tick.into()),
+            ("recurrence_index", (self.recurrence_index as i64).into()),
+            ("max_overlap", (self.max_overlap as i64).into()),
+            ("conflict_scope", self.conflict_scope.as_str().into()),
+            ("created_keys", Value::List(self.created_keys.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let mut r = RoutineDef::new(
+            v.get("routine_id")?.as_str()?,
+            v.get("subject_id")?.as_str()?,
+            v.get("activity_def_id")?.as_str()?,
+            v.get("interval_ticks").and_then(Value::as_int).unwrap_or(1),
+            v.get("next_due_tick").and_then(Value::as_int).unwrap_or(0),
+        );
+        r.required_units = v.get("required_units").and_then(Value::as_int).unwrap_or(1);
+        r.recurrence_index = v.get("recurrence_index").and_then(Value::as_int).unwrap_or(1) as u64;
+        r.max_overlap = v.get("max_overlap").and_then(Value::as_int).unwrap_or(1) as usize;
+        r.conflict_scope = v.get("conflict_scope").and_then(Value::as_str).unwrap_or("routine").into();
+        r.created_keys = v
+            .get("created_keys")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        Some(r)
+    }
+}
+
+// ============================================================================
+// A5: Collective Agency & Assignments (AN-V030, AN-V031)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignmentStatus {
+    Proposed,
+    Accepted,
+    Declined,
+    Active,
+    Suspended,
+    Fulfilled,
+    Failed,
+    Revoked,
+    Expired,
+}
+
+impl AssignmentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssignmentStatus::Proposed => "proposed",
+            AssignmentStatus::Accepted => "accepted",
+            AssignmentStatus::Declined => "declined",
+            AssignmentStatus::Active => "active",
+            AssignmentStatus::Suspended => "suspended",
+            AssignmentStatus::Fulfilled => "fulfilled",
+            AssignmentStatus::Failed => "failed",
+            AssignmentStatus::Revoked => "revoked",
+            AssignmentStatus::Expired => "expired",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            AssignmentStatus::Declined | AssignmentStatus::Fulfilled | AssignmentStatus::Failed | AssignmentStatus::Revoked | AssignmentStatus::Expired
+        )
+    }
+
+    pub fn can_transition_to(self, next: AssignmentStatus) -> bool {
+        use AssignmentStatus::*;
+        match self {
+            Proposed => matches!(next, Accepted | Declined | Revoked | Expired),
+            Accepted => matches!(next, Active | Suspended | Revoked | Expired | Failed),
+            Active => matches!(next, Fulfilled | Failed | Suspended | Revoked | Expired),
+            Suspended => matches!(next, Active | Revoked | Expired | Failed),
+            Declined | Fulfilled | Failed | Revoked | Expired => false,
+        }
+    }
+}
+
+/// Collective agent coordinating members through authorized assignments (A5.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectiveAgent {
+    pub subject_id: String,
+    pub members: BTreeSet<String>,
+    /// Scopes this collective is authorized to assign.
+    pub delegated_scopes: BTreeSet<String>,
+    pub collective_goals: Vec<String>,
+    pub shared_plan_steps: Vec<String>,
+    pub revision: u64,
+}
+
+impl CollectiveAgent {
+    pub fn new(subject_id: &str) -> Self {
+        CollectiveAgent {
+            subject_id: subject_id.into(),
+            members: BTreeSet::new(),
+            delegated_scopes: BTreeSet::new(),
+            collective_goals: Vec::new(),
+            shared_plan_steps: Vec::new(),
+            revision: 1,
+        }
+    }
+}
+
+/// Authorized assignment from a collective/issuer to a recipient (A5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssignmentRecord {
+    pub assignment_id: String,
+    pub issuer_id: String,
+    pub recipient_id: String,
+    pub activity_def_id: String,
+    pub scope: String,
+    pub priority_class: i64,
+    pub deadline_tick: Option<Tick>,
+    pub compulsory: bool,
+    pub status: AssignmentStatus,
+    pub cause: String,
+}
+
+impl AssignmentRecord {
+    pub fn transition(&mut self, next: AssignmentStatus) -> Result<()> {
+        if !self.status.can_transition_to(next) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("assignment {} cannot transition {} -> {}", self.assignment_id, self.status.as_str(), next.as_str()),
+            ));
+        }
+        self.status = next;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// A8: Behavioral Adaptation (AN-V032)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdaptationRule {
+    pub rule_id: String,
+    pub target_field: String,
+    pub min_value: i64,
+    pub max_value: i64,
+    /// Fixed-point learning rate in 0..=1000 (e.g. 200 = 0.20).
+    pub learning_rate: i64,
+}
+
+/// Deterministic, bounded, idempotent behavioral adaptation engine (A8, AN-V032).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdaptationEngine {
+    pub rules: BTreeMap<String, AdaptationRule>,
+    /// `(subject_id, target_field) -> estimate`
+    pub estimates: BTreeMap<(String, String), i64>,
+    /// Applied idempotency keys `(rule_id, subject_id, source_id)` so each evidence applies once.
+    pub applied_keys: BTreeSet<String>,
+}
+
+impl AdaptationEngine {
+    pub fn register_rule(&mut self, rule: AdaptationRule) {
+        self.rules.insert(rule.rule_id.clone(), rule);
+    }
+
+    /// Updates a subject's estimate from a permitted observed outcome.
+    /// Rejects concealed/unpermitted evidence (`permitted == false`) and ignores duplicate keys (`Ok(None)`).
+    pub fn adapt(
+        &mut self,
+        rule_id: &str,
+        subject_id: &str,
+        source_id: &str,
+        observed_value: i64,
+        permitted: bool,
+    ) -> Result<Option<i64>> {
+        if !permitted {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("concealed or unpermitted evidence {source_id} cannot drive adaptation"),
+            ));
+        }
+        let rule = self
+            .rules
+            .get(rule_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown adaptation rule {rule_id}")))?
+            .clone();
+        let key = format!("{rule_id}:{subject_id}:{source_id}");
+        if !self.applied_keys.insert(key) {
+            return Ok(None);
+        }
+        let ek = (subject_id.to_string(), rule.target_field.clone());
+        let old = self.estimates.get(&ek).copied().unwrap_or((rule.min_value + rule.max_value) / 2);
+        let rate = rule.learning_rate.clamp(0, 1000);
+        let delta = (observed_value - old).saturating_mul(rate) / 1000;
+        let updated = old.saturating_add(delta).clamp(rule.min_value, rule.max_value);
+        self.estimates.insert(ek, updated);
+        Ok(Some(updated))
+    }
+
+    pub fn estimate(&self, subject_id: &str, target_field: &str) -> Option<i64> {
+        self.estimates.get(&(subject_id.into(), target_field.into())).copied()
+    }
+}
+
+// ============================================================================
+// A10: Fidelity Calibration Fixtures (AN-V040)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalibrationSample {
+    pub duration_ticks: i64,
+    pub conserved_resources: BTreeMap<String, i64>,
+    pub obligations_fulfilled: u64,
+    pub success_rate_permille: i64, // 0..=1000
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalibrationFixture {
+    pub action_class: String,
+    pub max_duration_delta: i64,
+    pub max_success_rate_delta: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalibrationReport {
+    pub action_class: String,
+    pub passed: bool,
+    pub exact_invariants_match: bool,
+    pub duration_delta: i64,
+    pub success_rate_delta: i64,
+    pub reason: String,
+}
+
+impl CalibrationFixture {
+    /// Compares abstract and embodied samples: requires exact agreement on conserved resources
+    /// and mandatory obligations, and bounded tolerance on duration and stochastic success rate (A10, AN-V040).
+    pub fn verify(&self, abstract_sample: &CalibrationSample, embodied_sample: &CalibrationSample) -> CalibrationReport {
+        let exact_ok = abstract_sample.conserved_resources == embodied_sample.conserved_resources
+            && abstract_sample.obligations_fulfilled == embodied_sample.obligations_fulfilled;
+        let dur_delta = (abstract_sample.duration_ticks - embodied_sample.duration_ticks).abs();
+        let rate_delta = (abstract_sample.success_rate_permille - embodied_sample.success_rate_permille).abs();
+        let tol_ok = dur_delta <= self.max_duration_delta && rate_delta <= self.max_success_rate_delta;
+        let passed = exact_ok && tol_ok;
+        let reason = if !exact_ok {
+            "conserved resources or mandatory obligations diverged".into()
+        } else if !tol_ok {
+            format!("tolerance exceeded: duration_delta={dur_delta}, rate_delta={rate_delta}")
+        } else {
+            "OK".into()
+        };
+        CalibrationReport {
+            action_class: self.action_class.clone(),
+            passed,
+            exact_invariants_match: exact_ok,
+            duration_delta: dur_delta,
+            success_rate_delta: rate_delta,
+            reason,
+        }
+    }
+}

@@ -1,0 +1,20 @@
+# BlackAxiom ANIMUS
+
+Persistent autonomous agent middleware kernel (beliefs, motivations, GOAP planning, reliable execution, variable fidelity, cross-authority trade coordination, and C ABI `include/animus_sdk.h`).
+
+Depends only on `blackaxiom-nexus` and `blackaxiom-oracle`. Never links to EDICT, OMEN, or any game engine (`ARC-001`, `ARC-002`).
+
+```
+cargo test
+cargo run --release --bin animus -- scenario
+cargo run --release --bin animus -- bench 1000
+```
+
+## Implemented (full specification coverage)
+
+- **Core Kernel & Lifecycle (`animus::kernel`, `animus::types`)**: Instance lifecycle (`CREATED`, `READY`, `RUNNING`, `PAUSED`, `DRAINING`, `STOPPED`, `FAILED`), 10-step update cycle, authority map rejecting overlapping ownership (`V-004`), `Observation` read-only mode (`V-003`), external clock & strict watermark enforcement (`V-018`), bounded queue backpressure (`V-021`), provider failure isolation (`V-017`), event-gap resynchronization (`V-016`), read-only `KernelInspector`, and `HostAdapter` portability (`V-019`).
+- **Perception, Beliefs & Inference (`animus::beliefs`)**: Strict separation of authoritative world state from agent beliefs (`V-005`), confidence corroboration & conflict reconciliation, expiry/decay, bounded episodic memory, and cycle-safe `InferenceRule` evaluation.
+- **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates with threshold-crossing calculation, utility `GoalDef` selection with hysteresis & minimum commitment, GOAP planning via `oracle::algorithms::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
+- **Reliable Execution & World Provider (`animus::world_provider`, `animus::kernel`)**: `WorldProvider` contract + standalone `ReferenceGraphWorld` with atomic reservations (`V-008`), durable operation journal, idempotent terminal outcomes (`V-009`), timeout reconciliation (`V-010`), and two-phase `TradeCoordinator` with compensation (`V-022`).
+- **Variable Fidelity (`animus::fidelity`)**: `FidelityManager` with hysteresis, pins, 9-step safe transitions (`V-011`), monotonic `ExecutionLease` epoch fencing (`V-012`), and conserved-quantity `AggregateCohort` contraction/expansion (`V-013`).
+- **Persistence, Replay, C ABI & Reference Scenario (`animus::abi`, `animus::scenario`, `include/animus_sdk.h`)**: Checksummed snapshots & restore (`V-015`), deterministic canonical hashing (`V-014`), full `al_*` C ABI (`V-020`), and the §21 14-step reference scenario.

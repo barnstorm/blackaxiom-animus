@@ -1,0 +1,1227 @@
+//! Core ANIMUS kernel: lifecycle, authority map, 10-step update cycle, reliable execution,
+//! reconciliation, cross-authority trade coordinator, persistence, inspector, and host adapters
+//! (spec 4-5, 11, 13, 15, 17-19, V-001..V-022).
+
+use crate::agency::{
+    ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
+    CollectiveAgent, RoutineDef,
+};
+use crate::beliefs::{BeliefStore, InferenceRule, Observation};
+use crate::fidelity::{ExecutionLease, FidelityManager};
+use crate::modules::{KernelModule, KernelModuleLoader};
+use crate::motivation::{plan_for_agent, select_goal, ActivePlan, AgentActionDef, GoalDef, NeedRule};
+use crate::types::{
+    ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
+    FidelityProfile, InstanceState, IntentStatus, SyncMode,
+};
+use crate::world_provider::WorldProvider;
+use nexus::message::{req, req_int, req_str};
+use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Debug)]
+pub struct KernelConfig {
+    pub instance_id: String,
+    pub seed: u64,
+    pub deployment_mode: DeploymentMode,
+    pub clock_authority: ClockAuthority,
+    pub sync_mode: SyncMode,
+    pub max_agents: usize,
+    pub max_planning_expansions: u64,
+    pub max_outstanding_requests: usize,
+    pub max_queue_depth: usize,
+    pub min_fidelity_residence_ticks: Tick,
+    pub goal_hysteresis: i64,
+}
+
+impl KernelConfig {
+    pub fn new(instance_id: &str, seed: u64) -> Self {
+        KernelConfig {
+            instance_id: instance_id.into(),
+            seed,
+            deployment_mode: DeploymentMode::Headless,
+            clock_authority: ClockAuthority::Kernel,
+            sync_mode: SyncMode::Strict,
+            max_agents: 1000,
+            max_planning_expansions: 2000,
+            max_outstanding_requests: 4096,
+            max_queue_depth: 1024,
+            min_fidelity_residence_ticks: 0,
+            goal_hysteresis: 50,
+        }
+    }
+}
+
+/// Read-only inspection view of kernel state and metrics (spec 19).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelInspector {
+    pub instance_id: String,
+    pub state: InstanceState,
+    pub tick: Tick,
+    pub active_agents: usize,
+    pub retired_agents: usize,
+    pub outstanding_intents: usize,
+    pub committed_outcomes: usize,
+    pub resync_count: u64,
+    pub backpressure_rejections: u64,
+    pub failed_providers: Vec<String>,
+    pub state_hash: String,
+}
+
+/// Cross-authority trade coordinator with two-phase reservation and compensation on commit failure (spec 4, V-022).
+#[derive(Clone, Debug, Default)]
+pub struct TradeCoordinator {
+    pub trades_committed: u64,
+    pub trades_compensated: u64,
+}
+
+impl TradeCoordinator {
+    /// Reserves stock on `prov_a` and payment on `prov_b`, then commits both.
+    /// If the second commit fails, compensates by restoring the first authority's stock and releasing reservations (V-022).
+    pub fn execute_cross_authority_trade(
+        &mut self,
+        trade_id: &str,
+        prov_a: &mut dyn WorldProvider,
+        loc_a: &str,
+        res_a: &str,
+        qty_a: i64,
+        prov_b: &mut dyn WorldProvider,
+        loc_b: &str,
+        res_b: &str,
+        qty_b: i64,
+    ) -> Result<bool> {
+        let ra = format!("res:{trade_id}:a");
+        let rb = format!("res:{trade_id}:b");
+        let r1 = prov_a.submit(
+            &format!("{trade_id}:reserve_a"),
+            "reserve",
+            &Value::map([("reservation_id", ra.as_str().into()), ("location", loc_a.into()), ("resource", res_a.into()), ("amount", qty_a.into()), ("owner", trade_id.into())]),
+        )?;
+        if r1.status != Status::Completed {
+            return Ok(false);
+        }
+        let r2 = prov_b.submit(
+            &format!("{trade_id}:reserve_b"),
+            "reserve",
+            &Value::map([("reservation_id", rb.as_str().into()), ("location", loc_b.into()), ("resource", res_b.into()), ("amount", qty_b.into()), ("owner", trade_id.into())]),
+        );
+        match r2 {
+            Ok(rec) if rec.status == Status::Completed => {}
+            _ => {
+                // Release first reservation cleanly
+                let _ = prov_a.submit(&format!("{trade_id}:release_a"), "release", &Value::map([("reservation_id", ra.as_str().into())]));
+                self.trades_compensated += 1;
+                return Ok(false);
+            }
+        }
+        // Commit A
+        let c1 = prov_a.submit(&format!("{trade_id}:commit_a"), "consume_stock", &Value::map([("reservation_id", ra.as_str().into())]))?;
+        if c1.status != Status::Completed {
+            let _ = prov_b.submit(&format!("{trade_id}:release_b"), "release", &Value::map([("reservation_id", rb.as_str().into())]));
+            self.trades_compensated += 1;
+            return Ok(false);
+        }
+        // Commit B — if B fails (e.g., provider B unavailable), compensate A by restoring its stock (V-022)!
+        let c2 = prov_b.submit(&format!("{trade_id}:commit_b"), "consume_stock", &Value::map([("reservation_id", rb.as_str().into())]));
+        match c2 {
+            Ok(rec) if rec.status == Status::Completed => {
+                self.trades_committed += 1;
+                Ok(true)
+            }
+            _ => {
+                let _ = prov_a.submit(
+                    &format!("{trade_id}:compensate_a"),
+                    "produce_stock",
+                    &Value::map([("location", loc_a.into()), ("resource", res_a.into()), ("amount", qty_a.into())]),
+                );
+                let _ = prov_b.submit(&format!("{trade_id}:release_b"), "release", &Value::map([("reservation_id", rb.as_str().into())]));
+                self.trades_compensated += 1;
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Host adapter interface (spec 15, V-019): translates between kernel IDs and host representations without owning decision state.
+pub trait HostAdapter {
+    fn adapter_id(&self) -> &str;
+    fn attach(&mut self, agent_id: &str);
+    fn detach(&mut self, agent_id: &str);
+    fn on_intent(&mut self, intent: &ActionIntent);
+    fn attached_agents(&self) -> Vec<String>;
+}
+
+/// Structured diagnostic event emitted by the kernel (spec 19).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelEvent {
+    pub tick: Tick,
+    pub instance_id: String,
+    pub entity: String,
+    pub event_type: String,
+    pub correlation_id: String,
+    pub reason_code: String,
+}
+
+/// Priority-queued scheduled event with cancellation token (spec 13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledEvent {
+    pub token: u64,
+    pub due_tick: Tick,
+    pub priority: i64,
+    pub kind: String,
+    pub target: String,
+    pub cancelled: bool,
+}
+
+/// The persistent autonomous agent middleware kernel (spec 5).
+pub struct AnimusKernel {
+    pub cfg: KernelConfig,
+    pub state: InstanceState,
+    tick: Tick,
+    /// Authorised tick when `ClockAuthority::External` is configured (V-018).
+    external_authorized_tick: Tick,
+    /// Authority map: mutable field scope -> owner provider/service ID (V-004).
+    authority_map: BTreeMap<String, String>,
+    providers: BTreeMap<String, Box<dyn WorldProvider>>,
+    provider_cursors: BTreeMap<String, u64>,
+    failed_providers: BTreeSet<String>,
+    executors: BTreeSet<String>,
+    modules: Vec<Box<dyn KernelModule>>,
+    pub agents: BTreeMap<String, AgentRecord>,
+    /// Retired agent IDs kept as tombstones so IDs are never reused (spec 7.2).
+    retired_ids: BTreeSet<String>,
+    pub beliefs: BTreeMap<String, BeliefStore>,
+    pub plans: BTreeMap<String, ActivePlan>,
+    pub need_rules: Vec<NeedRule>,
+    pub goals: Vec<GoalDef>,
+    pub actions: Vec<AgentActionDef>,
+    pub inference_rules: Vec<InferenceRule>,
+    pub fidelity: FidelityManager,
+    /// Durable operation journal: intent_id -> ActionIntent (spec 11, 17).
+    pub intents: BTreeMap<String, ActionIntent>,
+    /// Uncommitted proposals emitted in `DeploymentMode::Observation` (V-003).
+    pub observation_proposals: Vec<ActionIntent>,
+    /// Deduplication set of applied terminal outcome IDs (V-009).
+    applied_outcomes: BTreeSet<String>,
+    /// Bounded observation inbox for backpressure testing (V-021).
+    observation_queue: VecDeque<Observation>,
+    /// Priority-ordered scheduled events with cancellation tokens (spec 13).
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
+    cancelled_tokens: BTreeSet<u64>,
+    pub executed_scheduled: Vec<ScheduledEvent>,
+    /// Bounded structured diagnostic event log (spec 19).
+    pub event_log: VecDeque<KernelEvent>,
+    pub max_event_log: usize,
+    /// Addendum 01: Persistent activities, recurring routines, collectives, assignments, and adaptation.
+    pub activities: BTreeMap<String, ActivityInstance>,
+    pub routines: BTreeMap<String, RoutineDef>,
+    pub collectives: BTreeMap<String, CollectiveAgent>,
+    pub assignments: BTreeMap<String, AssignmentRecord>,
+    pub adaptation: AdaptationEngine,
+    /// Addendum 01: Embedded ORACLE decision runtime for scoped controllers, epochs, and transfers (A6.5).
+    pub decision_runtime: oracle::DecisionRuntime,
+    /// Same-tick provisional transaction snapshot (A11, AN-V039).
+    provisional_backup: Option<(String, BTreeMap<String, ActivityInstance>, BTreeMap<String, ActionIntent>, AdaptationEngine)>,
+    nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
+    pub resync_count: u64,
+    pub backpressure_rejections: u64,
+    next_intent_seq: u64,
+    next_sched_token: u64,
+    next_activity_seq: u64,
+}
+
+impl AnimusKernel {
+    pub fn new(cfg: KernelConfig) -> Self {
+        let min_res = cfg.min_fidelity_residence_ticks;
+        let seed = cfg.seed;
+        AnimusKernel {
+            cfg,
+            state: InstanceState::Created,
+            tick: 0,
+            external_authorized_tick: 0,
+            authority_map: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            provider_cursors: BTreeMap::new(),
+            failed_providers: BTreeSet::new(),
+            executors: BTreeSet::new(),
+            modules: Vec::new(),
+            agents: BTreeMap::new(),
+            retired_ids: BTreeSet::new(),
+            beliefs: BTreeMap::new(),
+            plans: BTreeMap::new(),
+            need_rules: Vec::new(),
+            goals: Vec::new(),
+            actions: Vec::new(),
+            inference_rules: Vec::new(),
+            fidelity: FidelityManager::new(min_res),
+            intents: BTreeMap::new(),
+            observation_proposals: Vec::new(),
+            applied_outcomes: BTreeSet::new(),
+            observation_queue: VecDeque::new(),
+            scheduled_events: BTreeMap::new(),
+            cancelled_tokens: BTreeSet::new(),
+            executed_scheduled: Vec::new(),
+            event_log: VecDeque::new(),
+            max_event_log: 4096,
+            activities: BTreeMap::new(),
+            routines: BTreeMap::new(),
+            collectives: BTreeMap::new(),
+            assignments: BTreeMap::new(),
+            adaptation: AdaptationEngine::default(),
+            decision_runtime: oracle::DecisionRuntime::new(seed),
+            provisional_backup: None,
+            nexus_receipts: BTreeMap::new(),
+            resync_count: 0,
+            backpressure_rejections: 0,
+            next_intent_seq: 1,
+            next_sched_token: 1,
+            next_activity_seq: 1,
+        }
+    }
+
+    // ---------------------------------------------------------------- Addendum 01: Activities & Routines (A4)
+
+    pub fn start_activity(&mut self, mut activity: ActivityInstance) -> Result<String> {
+        if activity.status == ActivityStatus::Proposed {
+            activity.transition(ActivityStatus::Active)?;
+        }
+        let id = activity.activity_id.clone();
+        self.record_event(&activity.subject_id, "activity.started", &id, "START");
+        self.activities.insert(id.clone(), activity);
+        Ok(id)
+    }
+
+    /// Interrupts any active interruptible activity for `subject_id` in `conflict_scope` so urgent work can run (A4.5, AN-V024).
+    /// Preserves confirmed progress so resuming never repeats completed work.
+    pub fn interrupt_for_urgent(&mut self, subject_id: &str, conflict_scope: &str, cause: &str) -> Result<Vec<String>> {
+        let mut suspended_ids = Vec::new();
+        for (id, act) in &mut self.activities {
+            if act.subject_id == subject_id && act.conflict_scope == conflict_scope && act.status == ActivityStatus::Active {
+                if !act.interruptible {
+                    return Err(NexusError::new(ErrorCode::InvalidTransition, format!("activity {id} is uninterruptible")));
+                }
+                act.transition(ActivityStatus::Suspending)?;
+                act.transition(ActivityStatus::Suspended)?;
+                act.interruption_cause = Some(cause.into());
+                suspended_ids.push(id.clone());
+            }
+        }
+        for id in &suspended_ids {
+            self.record_event(subject_id, "activity.suspended", id, cause);
+        }
+        Ok(suspended_ids)
+    }
+
+    /// Resumes a suspended activity from its preserved `confirmed_units` (A4.5, AN-V024).
+    pub fn resume_activity(&mut self, activity_id: &str) -> Result<()> {
+        let act = self
+            .activities
+            .get_mut(activity_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown activity {activity_id}")))?;
+        act.transition(ActivityStatus::Active)?;
+        act.interruption_cause = None;
+        let subj = act.subject_id.clone();
+        self.record_event(&subj, "activity.resumed", activity_id, "RESUME");
+        Ok(())
+    }
+
+    pub fn register_routine(&mut self, routine: RoutineDef) -> Result<()> {
+        if self.routines.contains_key(&routine.routine_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("routine {} already exists", routine.routine_id)));
+        }
+        self.routines.insert(routine.routine_id.clone(), routine);
+        Ok(())
+    }
+
+    fn process_due_routines(&mut self, now: Tick) -> Result<()> {
+        let rids: Vec<String> = self.routines.keys().cloned().collect();
+        for rid in rids {
+            let due = self.routines[&rid].next_due_tick <= now;
+            if !due {
+                continue;
+            }
+            let (subj, def_id, req_units, scope, max_ov, interval, rec_idx) = {
+                let r = &self.routines[&rid];
+                (r.subject_id.clone(), r.activity_def_id.clone(), r.required_units, r.conflict_scope.clone(), r.max_overlap, r.interval_ticks, r.recurrence_index)
+            };
+            let occ_key = format!("{rid}:{rec_idx}");
+            if self.routines[&rid].created_keys.contains(&occ_key) {
+                continue;
+            }
+            let active_overlap = self
+                .activities
+                .values()
+                .filter(|a| a.subject_id == subj && a.definition_id == def_id && !a.status.is_terminal())
+                .count();
+            if active_overlap < max_ov {
+                let aid = format!("activity.{}", self.next_activity_seq);
+                self.next_activity_seq += 1;
+                let mut act = ActivityInstance::new(&aid, &def_id, &subj, req_units, now);
+                act.conflict_scope = scope;
+                act.transition(ActivityStatus::Active)?;
+                self.activities.insert(aid.clone(), act);
+                self.record_event(&subj, "routine.occurrence_created", &occ_key, "DUE");
+            }
+            let r = self.routines.get_mut(&rid).unwrap();
+            r.created_keys.insert(occ_key);
+            r.recurrence_index += 1;
+            r.next_due_tick = now + interval;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- Addendum 01: Collective Agency & Delegation Safety (A5, AN-V030, AN-V031)
+
+    pub fn register_collective(&mut self, collective: CollectiveAgent) -> Result<()> {
+        if self.collectives.contains_key(&collective.subject_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("collective {} already registered", collective.subject_id)));
+        }
+        self.collectives.insert(collective.subject_id.clone(), collective);
+        Ok(())
+    }
+
+    /// Proposes an assignment from `issuer_id` to `recipient_id`.
+    /// Rejects unauthorized issuers and cyclic delegation chains (A5.1-A5.2, AN-V031).
+    pub fn propose_assignment(&mut self, assignment: AssignmentRecord) -> Result<String> {
+        let issuer = self
+            .collectives
+            .get(&assignment.issuer_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("issuer {} is not an authorized collective", assignment.issuer_id)))?;
+        if !issuer.delegated_scopes.contains(&assignment.scope) && !issuer.delegated_scopes.contains("*") {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("collective {} lacks delegation authority for scope {}", assignment.issuer_id, assignment.scope),
+            ));
+        }
+        if assignment.issuer_id == assignment.recipient_id {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "self-delegation cycle rejected"));
+        }
+        // Check for cycles in active delegation chain: does recipient already transitively delegate to issuer?
+        let mut frontier = vec![assignment.recipient_id.clone()];
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        while let Some(cur) = frontier.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            for a in self.assignments.values() {
+                if !a.status.is_terminal() && a.issuer_id == cur {
+                    if a.recipient_id == assignment.issuer_id {
+                        return Err(NexusError::new(ErrorCode::InvalidSchema, "cyclic delegation chain rejected"));
+                    }
+                    frontier.push(a.recipient_id.clone());
+                }
+            }
+        }
+        let id = assignment.assignment_id.clone();
+        self.record_event(&assignment.recipient_id, "assignment.proposed", &id, &assignment.issuer_id);
+        self.assignments.insert(id.clone(), assignment);
+        Ok(id)
+    }
+
+    pub fn update_assignment_status(&mut self, assignment_id: &str, next: AssignmentStatus) -> Result<()> {
+        let a = self
+            .assignments
+            .get_mut(assignment_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
+        a.transition(next)?;
+        let subj = a.recipient_id.clone();
+        self.record_event(&subj, &format!("assignment.{}", next.as_str()), assignment_id, "TRANSITION");
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- Addendum 01: Same-Tick Provisional Transactions (A11, AN-V039)
+
+    pub fn prepare_provisional(&mut self, tx_id: &str) -> Result<()> {
+        self.decision_runtime.prepare_tick(tx_id)?;
+        self.provisional_backup = Some((
+            tx_id.into(),
+            self.activities.clone(),
+            self.intents.clone(),
+            self.adaptation.clone(),
+        ));
+        Ok(())
+    }
+
+    pub fn commit_provisional(&mut self, tx_id: &str) -> Result<()> {
+        self.decision_runtime.commit_tick(tx_id)?;
+        if self.provisional_backup.as_ref().map_or(false, |(id, _, _, _)| id == tx_id) {
+            self.provisional_backup = None;
+        }
+        Ok(())
+    }
+
+    pub fn abort_provisional(&mut self, tx_id: &str) -> Result<()> {
+        self.decision_runtime.abort_tick(tx_id)?;
+        if let Some((id, acts, ints, adapt)) = self.provisional_backup.take() {
+            if id == tx_id {
+                self.activities = acts;
+                self.intents = ints;
+                self.adaptation = adapt;
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads replaceable runtime modules in dependency order (spec 5.1).
+    pub fn attach_modules(&mut self, modules: Vec<Box<dyn KernelModule>>, available_caps: &BTreeSet<String>) -> Result<()> {
+        self.modules = KernelModuleLoader::load(modules, available_caps)?;
+        Ok(())
+    }
+
+    pub fn record_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str) {
+        if self.event_log.len() >= self.max_event_log {
+            self.event_log.pop_front();
+        }
+        self.event_log.push_back(KernelEvent {
+            tick: self.tick,
+            instance_id: self.cfg.instance_id.clone(),
+            entity: entity.into(),
+            event_type: event_type.into(),
+            correlation_id: correlation_id.into(),
+            reason_code: reason_code.into(),
+        });
+    }
+
+    pub fn filter_events(&self, entity: Option<&str>, event_type: Option<&str>) -> Vec<&KernelEvent> {
+        self.event_log
+            .iter()
+            .filter(|e| entity.map_or(true, |en| e.entity == en) && event_type.map_or(true, |et| e.event_type == et))
+            .collect()
+    }
+
+    /// Schedules a cancellable event on the priority queue (spec 13). Returns its cancellation token.
+    pub fn schedule_event(&mut self, due_tick: Tick, priority: i64, kind: &str, target: &str) -> u64 {
+        let token = self.next_sched_token;
+        self.next_sched_token += 1;
+        let ev = ScheduledEvent {
+            token,
+            due_tick,
+            priority,
+            kind: kind.into(),
+            target: target.into(),
+            cancelled: false,
+        };
+        self.scheduled_events.insert((due_tick, priority, token), ev);
+        token
+    }
+
+    /// Cancels a previously scheduled event by token (spec 13).
+    pub fn cancel_scheduled(&mut self, token: u64) -> bool {
+        self.cancelled_tokens.insert(token)
+    }
+
+    pub fn suspend_agent(&mut self, agent_id: &str) -> Result<()> {
+        let a = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
+        if a.lifecycle == AgentLifecycle::Retired {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "retired agent cannot be suspended"));
+        }
+        a.lifecycle = AgentLifecycle::Suspended;
+        Ok(())
+    }
+
+    pub fn reactivate_agent(&mut self, agent_id: &str) -> Result<()> {
+        let a = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
+        if a.lifecycle != AgentLifecycle::Suspended {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "only suspended agents can be reactivated"));
+        }
+        a.lifecycle = AgentLifecycle::Active;
+        Ok(())
+    }
+
+    pub fn tick(&self) -> Tick {
+        self.tick
+    }
+
+    /// Authorizes logical time advance when `ClockAuthority::External` is configured (V-018).
+    pub fn authorize_external_tick(&mut self, tick: Tick) -> Result<()> {
+        if tick < self.external_authorized_tick {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, "external tick cannot move backwards"));
+        }
+        self.external_authorized_tick = tick;
+        Ok(())
+    }
+
+    /// Registers authoritative ownership of a mutable field scope; rejects overlapping ownership (AUTH-001, V-004).
+    pub fn register_authority(&mut self, scope: &str, owner: &str) -> Result<()> {
+        if let Some(prev) = self.authority_map.get(scope) {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("authority conflict on scope {scope}: already owned by {prev}, cannot assign to {owner}"),
+            ));
+        }
+        self.authority_map.insert(scope.into(), owner.into());
+        Ok(())
+    }
+
+    pub fn register_provider(&mut self, provider: Box<dyn WorldProvider>) -> Result<()> {
+        let info = provider.describe();
+        if self.providers.contains_key(&info.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("provider {} already registered", info.id)));
+        }
+        for sc in &info.authority_scopes {
+            self.register_authority(sc, &info.id)?;
+        }
+        let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
+        self.provider_cursors.insert(info.id.clone(), cursor);
+        self.providers.insert(info.id, provider);
+        Ok(())
+    }
+
+    pub fn provider_mut(&mut self, id: &str) -> Option<&mut (dyn WorldProvider + 'static)> {
+        self.providers.get_mut(id).map(|b| b.as_mut())
+    }
+
+    pub fn register_executor(&mut self, executor_id: &str) {
+        self.executors.insert(executor_id.into());
+    }
+
+    pub fn start(&mut self) -> Result<()> {
+        if !matches!(self.state, InstanceState::Created | InstanceState::Ready | InstanceState::Paused) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot start from {}", self.state.as_str())));
+        }
+        self.state = InstanceState::Running;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) -> Result<()> {
+        if self.state != InstanceState::Running {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "instance is not running"));
+        }
+        self.state = InstanceState::Paused;
+        Ok(())
+    }
+
+    /// Graceful drain: stops new intents while preserving outstanding work (spec 5.2).
+    pub fn drain(&mut self) -> Result<()> {
+        self.state = InstanceState::Draining;
+        Ok(())
+    }
+
+    pub fn create_agent(&mut self, agent: AgentRecord) -> Result<()> {
+        if self.agents.len() >= self.cfg.max_agents {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, "max_agents limit reached"));
+        }
+        if self.agents.contains_key(&agent.agent_id) || self.retired_ids.contains(&agent.agent_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("agent id {} already used", agent.agent_id)));
+        }
+        let id = agent.agent_id.clone();
+        self.fidelity.grant_lease(&id, "executor:default");
+        self.beliefs.insert(id.clone(), BeliefStore::new(64));
+        self.agents.insert(id, agent);
+        Ok(())
+    }
+
+    pub fn retire_agent(&mut self, agent_id: &str) -> Result<()> {
+        let a = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
+        a.lifecycle = AgentLifecycle::Retired;
+        self.retired_ids.insert(agent_id.into());
+        Ok(())
+    }
+
+    /// Enqueues an observation with bounded queue backpressure (V-021).
+    pub fn push_observation(&mut self, obs: Observation) -> Result<()> {
+        if self.observation_queue.len() >= self.cfg.max_queue_depth {
+            self.backpressure_rejections += 1;
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, "observation queue backpressure"));
+        }
+        self.observation_queue.push_back(obs);
+        Ok(())
+    }
+
+    /// Runs the 10-step update cycle toward `target_tick` within `work_budget` (spec 5.3, V-016, V-017, V-018).
+    pub fn step(&mut self, target_tick: Tick, work_budget: usize) -> Result<Tick> {
+        if self.state != InstanceState::Running && self.state != InstanceState::Draining {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot step in state {}", self.state.as_str())));
+        }
+        if target_tick < self.tick {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
+        }
+        // Respect external clock authority (V-018).
+        let mut effective_target = target_tick;
+        if self.cfg.clock_authority == ClockAuthority::External {
+            effective_target = effective_target.min(self.external_authorized_tick);
+        }
+        // Respect strict provider watermark (spec 6.3, V-018).
+        if self.cfg.sync_mode == SyncMode::Strict {
+            for (pid, p) in &self.providers {
+                if !self.failed_providers.contains(pid) {
+                    effective_target = effective_target.min(p.watermark());
+                }
+            }
+        }
+
+        let mut budget_left = work_budget.max(1);
+        while self.tick < effective_target && budget_left > 0 {
+            self.tick += 1;
+            budget_left = budget_left.saturating_sub(1);
+            self.step_one_tick()?;
+        }
+        Ok(self.tick)
+    }
+
+    fn step_one_tick(&mut self) -> Result<()> {
+        let now = self.tick;
+
+        // 1-2. Poll provider events, detect gaps (V-016), isolate failed providers (V-017).
+        let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
+        for pid in provider_ids {
+            let cursor = self.provider_cursors.get(&pid).copied().unwrap_or(0);
+            let polled = self.providers.get(&pid).unwrap().poll_events(cursor, 256);
+            match polled {
+                Ok(events) => {
+                    self.failed_providers.remove(&pid);
+                    let mut expected_next = cursor + 1;
+                    let mut gap_detected = false;
+                    for ev in &events {
+                        if ev.sequence > expected_next {
+                            gap_detected = true;
+                            break;
+                        }
+                        expected_next = ev.sequence + 1;
+                    }
+                    if gap_detected {
+                        // V-016: Gap triggers resynchronization via replacement snapshot.
+                        if let Ok(snap) = self.providers.get(&pid).unwrap().snapshot() {
+                            self.provider_cursors.insert(pid.clone(), snap.cursor);
+                            self.resync_count += 1;
+                        }
+                    } else if let Some(last) = events.last() {
+                        self.provider_cursors.insert(pid.clone(), last.sequence);
+                        // 3. Deliver permitted observations to eligible agents (V-005).
+                        for ev in events {
+                            let recipients: Vec<String> = match &ev.visible_to {
+                                Some(set) => set.iter().cloned().collect(),
+                                None => self.agents.keys().cloned().collect(),
+                            };
+                            for r in recipients {
+                                if let Some(open) = ev.payload.get("open") {
+                                    let _ = self.push_observation(Observation {
+                                        recipient: r,
+                                        subject: ev.subject.clone(),
+                                        predicate: "open".into(),
+                                        value: open.clone(),
+                                        tick: now,
+                                        source: pid.clone(),
+                                        confidence: 1000,
+                                        expiry_tick: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // V-017: Provider failure isolated; independent agents/providers continue.
+                    self.failed_providers.insert(pid);
+                }
+            }
+        }
+
+        // 3-4. Drain queued observations into agent belief stores, invalidate dependent plans, apply inferences.
+        while let Some(obs) = self.observation_queue.pop_front() {
+            let fact_key = format!("{}.{}", obs.subject, obs.predicate);
+            if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
+                bs.observe(obs.clone());
+            }
+            if let Some(plan) = self.plans.get_mut(&obs.recipient) {
+                plan.notify_fact_changed(&fact_key);
+            }
+        }
+        let agent_ids: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for aid in &agent_ids {
+            if let Some(bs) = self.beliefs.get_mut(aid) {
+                bs.decay_and_expire(now, 0);
+                bs.apply_inferences(now, &self.inference_rules);
+            }
+            if let Some(a) = self.agents.get_mut(aid) {
+                for rule in &self.need_rules {
+                    rule.apply(a, 1);
+                }
+            }
+        }
+
+        // 5. Execute due scheduled events (skipping cancelled tokens) and attached kernel modules.
+        let due_keys: Vec<(Tick, i64, u64)> = self
+            .scheduled_events
+            .range(..=(now, i64::MAX, u64::MAX))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in due_keys {
+            if let Some(ev) = self.scheduled_events.remove(&key) {
+                if !self.cancelled_tokens.remove(&ev.token) && !ev.cancelled {
+                    self.record_event(&ev.target, &format!("scheduled.{}", ev.kind), &format!("sched:{}", ev.token), "DUE");
+                    self.executed_scheduled.push(ev);
+                }
+            }
+        }
+        for m in &mut self.modules {
+            m.on_tick(now)?;
+        }
+
+        // 5b. Process due recurring routines (Addendum 01 A4.4, AN-V025).
+        self.process_due_routines(now)?;
+
+        // If draining, do not issue new intents (spec 5.2).
+        if self.state == InstanceState::Draining {
+            return Ok(());
+        }
+
+        // 7-9. Evaluate due agents, select goals, plan from beliefs, and dispatch (or propose in Observation mode).
+        for aid in agent_ids {
+            let due = self.agents.get(&aid).map_or(false, |a| now >= a.next_decision_tick);
+            if !due || self.goals.is_empty() {
+                continue;
+            }
+            let chosen_goal = {
+                let a = &self.agents[&aid];
+                select_goal(a, &self.goals, now, self.cfg.goal_hysteresis).cloned()
+            };
+            let Some(goal) = chosen_goal else { continue };
+            if let Some(a) = self.agents.get_mut(&aid) {
+                if a.current_goal.as_deref() != Some(goal.id.as_str()) {
+                    a.current_goal = Some(goal.id.clone());
+                    a.goal_since_tick = now;
+                    self.record_event(&aid, "goal.selected", &goal.id, "UTILITY");
+                }
+            }
+            let needs_plan = self
+                .plans
+                .get(&aid)
+                .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
+            if needs_plan && !self.actions.is_empty() {
+                let a = &self.agents[&aid];
+                let bs = &self.beliefs[&aid];
+                if let Ok(Ok(plan)) = plan_for_agent(a, bs, &goal, &self.actions, self.cfg.max_planning_expansions) {
+                    self.plans.insert(aid.clone(), plan);
+                    self.record_event(&aid, "plan.generated", &goal.id, "GOAP");
+                }
+            }
+            if let Some(action_id) = self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }) {
+                let epoch = self.fidelity.leases.get(&aid).map_or(1, |l| l.epoch);
+                let seq = self.next_intent_seq;
+                self.next_intent_seq += 1;
+                let intent = ActionIntent {
+                    intent_id: format!("intent.{seq}"),
+                    agent_id: aid.clone(),
+                    action_type: action_id,
+                    parameters: Value::Map(BTreeMap::new()),
+                    requested_tick: now,
+                    deadline_tick: Some(now + 100),
+                    expected_revisions: BTreeMap::new(),
+                    idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
+                    execution_epoch: epoch,
+                    status: IntentStatus::Proposed,
+                    executor_id: self.fidelity.leases.get(&aid).map_or("executor:default".into(), |l| l.executor_id.clone()),
+                    progress: 0,
+                    reservations: Vec::new(),
+                };
+                if self.cfg.deployment_mode == DeploymentMode::Observation {
+                    // V-003: Observation mode emits proposals only, never dispatches mutations.
+                    self.observation_proposals.push(intent);
+                } else if self.intents.len() < self.cfg.max_outstanding_requests {
+                    let mut dispatched = intent;
+                    dispatched.status = IntentStatus::Dispatched;
+                    self.intents.insert(dispatched.intent_id.clone(), dispatched);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits a manual or adapter-driven intent through the durable operation journal.
+    /// Rejects world-changing submissions in Observation mode (V-003) and validates execution epoch (V-012).
+    pub fn submit_intent(&mut self, mut intent: ActionIntent) -> Result<String> {
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            intent.status = IntentStatus::Proposed;
+            let id = intent.intent_id.clone();
+            self.observation_proposals.push(intent);
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode forbids mutating intent {id}")));
+        }
+        self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch)?;
+        let id = intent.intent_id.clone();
+        intent.status = IntentStatus::Dispatched;
+        self.intents.insert(id.clone(), intent);
+        Ok(id)
+    }
+
+    /// Applies an authoritative terminal outcome idempotently (V-009).
+    /// Returns `Ok(true)` if applied, `Ok(false)` if already applied (duplicate delivery ignored).
+    pub fn apply_outcome(&mut self, outcome: ActionOutcome) -> Result<bool> {
+        if !self.applied_outcomes.insert(outcome.outcome_id.clone()) {
+            return Ok(false);
+        }
+        let intent = self
+            .intents
+            .get_mut(&outcome.intent_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)))?;
+        intent.status = outcome.status;
+        let agent_id = intent.agent_id.clone();
+        if outcome.status == IntentStatus::Committed {
+            if let Some(plan) = self.plans.get_mut(&agent_id) {
+                plan.advance();
+            }
+            // Apply any need satisfaction reported in committed outcome effects
+            if let Some(sat) = outcome.effects.get("satisfy_need").and_then(Value::as_str) {
+                let delta = outcome.effects.get("amount").and_then(Value::as_int).unwrap_or(500);
+                if let Some(a) = self.agents.get_mut(&agent_id) {
+                    let cur = a.needs.get(sat).copied().unwrap_or(0);
+                    a.needs.insert(sat.into(), (cur - delta).max(0));
+                }
+            }
+            if let Some(loc) = outcome.effects.get("location").and_then(Value::as_str) {
+                if let Some(a) = self.agents.get_mut(&agent_id) {
+                    a.location = Some(loc.into());
+                }
+            }
+        } else if outcome.status == IntentStatus::Failed {
+            if let Some(plan) = self.plans.get_mut(&agent_id) {
+                plan.valid = false;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Enters `Reconciling` after a timeout and queries the provider for authoritative command status (V-010).
+    /// Recovers a committed result without re-executing the command.
+    pub fn reconcile_intent(&mut self, intent_id: &str, provider_id: &str) -> Result<IntentStatus> {
+        let idemp = {
+            let intent = self
+                .intents
+                .get_mut(intent_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {intent_id}")))?;
+            intent.status = IntentStatus::Reconciling;
+            intent.idempotency_key.clone()
+        };
+        let receipt = self
+            .providers
+            .get(provider_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?
+            .status(&idemp)?;
+        let final_status = match receipt.status {
+            Status::Completed => IntentStatus::Committed,
+            Status::Failed | Status::Rejected => IntentStatus::Failed,
+            Status::Cancelled => IntentStatus::Cancelled,
+            _ => IntentStatus::Reconciling,
+        };
+        if final_status.is_terminal() {
+            self.apply_outcome(ActionOutcome {
+                intent_id: intent_id.into(),
+                outcome_id: format!("reconciled:{idemp}"),
+                status: final_status,
+                completion_tick: self.tick,
+                effects: Value::Null,
+                event_refs: receipt.event_refs,
+                reason_code: "RECONCILED".into(),
+            })?;
+        }
+        Ok(final_status)
+    }
+
+    /// Canonical state value for deterministic hashing and replay comparison (V-014).
+    pub fn canonical_state(&self) -> Value {
+        Value::map([
+            ("instance_id", self.cfg.instance_id.as_str().into()),
+            ("seed", (self.cfg.seed as i64).into()),
+            ("tick", self.tick.into()),
+            ("agents", Value::Map(self.agents.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())),
+            ("beliefs", Value::Map(self.beliefs.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())),
+            ("plans", Value::Map(self.plans.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())),
+            ("activities", Value::Map(self.activities.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())),
+            ("routines", Value::Map(self.routines.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())),
+            ("intents", Value::Map(self.intents.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())),
+            ("provider_cursors", Value::Map(self.provider_cursors.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect())),
+            ("fidelity", self.fidelity.to_value()),
+        ])
+    }
+
+    pub fn state_hash(&self) -> String {
+        json::hash(&self.canonical_state())
+    }
+
+    /// Exports a checksummed kernel snapshot (spec 17, V-015).
+    pub fn export_snapshot(&self) -> Value {
+        let body = Value::map([
+            ("schema_version", 1.into()),
+            ("state", self.canonical_state()),
+            ("applied_outcomes", Value::List(self.applied_outcomes.iter().map(|s| s.as_str().into()).collect())),
+            ("next_intent_seq", (self.next_intent_seq as i64).into()),
+        ]);
+        let checksum = json::hash(&body);
+        Value::map([("body", body), ("checksum", checksum.as_str().into())])
+    }
+
+    /// Restores kernel state from a checksummed snapshot, applying schema migrations when needed (spec 17, V-015).
+    pub fn restore_snapshot(&mut self, snap: &Value) -> Result<()> {
+        let mut body = req(snap, "body")?.clone();
+        let checksum = req_str(snap, "checksum")?;
+        if json::hash(&body) != checksum {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "animus snapshot checksum mismatch"));
+        }
+        let ver = req_int(&body, "schema_version")?;
+        if ver > 1 || ver < 0 {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("unsupported snapshot schema_version {ver}")));
+        }
+        // Schema migration v0 -> v1
+        if ver == 0 {
+            if let Value::Map(m) = &mut body {
+                m.insert("schema_version".into(), 1.into());
+                m.entry("applied_outcomes".into()).or_insert_with(|| Value::List(vec![]));
+                m.entry("next_intent_seq".into()).or_insert_with(|| 1.into());
+            }
+        }
+        let st = req(&body, "state")?;
+        self.tick = req_int(st, "tick")?;
+        self.next_intent_seq = req_int(&body, "next_intent_seq")? as u64;
+        self.applied_outcomes = body
+            .get("applied_outcomes")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if let Some(cursors) = st.get("provider_cursors").and_then(Value::as_map) {
+            self.provider_cursors.clear();
+            for (k, v) in cursors {
+                if let Some(n) = v.as_int() {
+                    self.provider_cursors.insert(k.clone(), n as u64);
+                }
+            }
+        }
+        if let Some(agents_map) = st.get("agents").and_then(Value::as_map) {
+            self.agents.clear();
+            for (id, av) in agents_map {
+                let arch = av.get("archetype").and_then(Value::as_str).unwrap_or("default");
+                let mut a = AgentRecord::new(id, arch);
+                a.location = av.get("location").and_then(Value::as_str).map(str::to_string);
+                a.current_goal = av.get("current_goal").and_then(Value::as_str).map(str::to_string);
+                a.next_decision_tick = av.get("next_decision_tick").and_then(Value::as_int).unwrap_or(0);
+                if let Some(f) = av.get("fidelity").and_then(Value::as_str).and_then(FidelityProfile::parse) {
+                    a.fidelity = f;
+                }
+                if let Some(nm) = av.get("needs").and_then(Value::as_map) {
+                    for (nk, nv) in nm {
+                        if let Some(i) = nv.as_int() {
+                            a.needs.insert(nk.clone(), i);
+                        }
+                    }
+                }
+                self.agents.insert(id.clone(), a);
+            }
+        }
+        if let Some(beliefs_map) = st.get("beliefs").and_then(Value::as_map) {
+            self.beliefs.clear();
+            for (id, bv) in beliefs_map {
+                self.beliefs.insert(id.clone(), BeliefStore::from_value(bv));
+            }
+        }
+        if let Some(plans_map) = st.get("plans").and_then(Value::as_map) {
+            self.plans.clear();
+            for (id, pv) in plans_map {
+                if let Some(plan) = ActivePlan::from_value(pv) {
+                    self.plans.insert(id.clone(), plan);
+                }
+            }
+        }
+        if let Some(acts_map) = st.get("activities").and_then(Value::as_map) {
+            self.activities.clear();
+            for (id, av) in acts_map {
+                if let Some(act) = ActivityInstance::from_value(av) {
+                    self.activities.insert(id.clone(), act);
+                }
+            }
+        }
+        if let Some(routs_map) = st.get("routines").and_then(Value::as_map) {
+            self.routines.clear();
+            for (id, rv) in routs_map {
+                if let Some(r) = RoutineDef::from_value(rv) {
+                    self.routines.insert(id.clone(), r);
+                }
+            }
+        }
+        if let Some(leases) = st.get("fidelity").and_then(|f| f.get("leases")).and_then(Value::as_list) {
+            self.fidelity.leases.clear();
+            for lv in leases {
+                if let (Some(aid), Some(eid), Some(ep)) = (
+                    lv.get("agent_id").and_then(Value::as_str),
+                    lv.get("executor_id").and_then(Value::as_str),
+                    lv.get("epoch").and_then(Value::as_int),
+                ) {
+                    let active = lv.get("active").and_then(Value::as_bool).unwrap_or(true);
+                    self.fidelity.leases.insert(
+                        aid.to_string(),
+                        ExecutionLease { agent_id: aid.into(), executor_id: eid.into(), epoch: ep as u64, active },
+                    );
+                }
+            }
+        }
+        if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
+            self.intents.clear();
+            for (id, iv) in intents_map {
+                let status = match iv.get("status").and_then(Value::as_str).unwrap_or("dispatched") {
+                    "proposed" => IntentStatus::Proposed,
+                    "committed" => IntentStatus::Committed,
+                    "failed" => IntentStatus::Failed,
+                    "cancelled" => IntentStatus::Cancelled,
+                    "reconciling" => IntentStatus::Reconciling,
+                    _ => IntentStatus::Dispatched,
+                };
+                self.intents.insert(
+                    id.clone(),
+                    ActionIntent {
+                        intent_id: id.clone(),
+                        agent_id: req_str(iv, "agent_id")?,
+                        action_type: req_str(iv, "action_type")?,
+                        parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
+                        requested_tick: req_int(iv, "requested_tick")?,
+                        deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
+                        expected_revisions: BTreeMap::new(),
+                        idempotency_key: req_str(iv, "idempotency_key")?,
+                        execution_epoch: req_int(iv, "execution_epoch")? as u64,
+                        status,
+                        executor_id: req_str(iv, "executor_id")?,
+                        progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
+                        reservations: Vec::new(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only inspection snapshot (spec 19).
+    pub fn inspect(&self) -> KernelInspector {
+        KernelInspector {
+            instance_id: self.cfg.instance_id.clone(),
+            state: self.state,
+            tick: self.tick,
+            active_agents: self.agents.values().filter(|a| a.lifecycle == AgentLifecycle::Active).count(),
+            retired_agents: self.retired_ids.len(),
+            outstanding_intents: self.intents.values().filter(|i| !i.status.is_terminal()).count(),
+            committed_outcomes: self.applied_outcomes.len(),
+            resync_count: self.resync_count,
+            backpressure_rejections: self.backpressure_rejections,
+            failed_providers: self.failed_providers.iter().cloned().collect(),
+            state_hash: self.state_hash(),
+        }
+    }
+}
+
+impl nexus::Provider for AnimusKernel {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        let id = format!("animus:{}", self.cfg.instance_id);
+        let mut d = nexus::ServiceDescriptor::new(&id, "animus", "0.1.0");
+        d.authority_scopes = vec![format!("{id}.motivations"), format!("{id}.plans"), format!("{id}.activities")];
+        d.capabilities = [
+            nexus::cap::STATE_QUERY,
+            nexus::cap::HISTORY_READ,
+            nexus::cap::ACTION_SUBMIT,
+            nexus::cap::ACTION_STATUS,
+            nexus::cap::ACTION_CANCEL,
+            nexus::cap::CHECKPOINT_EXPORT,
+            nexus::cap::CHECKPOINT_RESTORE,
+            nexus::cap::EXECUTION_CHECKPOINT,
+            nexus::cap::EXECUTION_FENCING,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        d
+    }
+
+    fn get_frontier(&self, _scope: &str) -> Result<nexus::Frontier> {
+        Ok(nexus::Frontier {
+            revision: nexus::Revision(format!("r{}", self.tick)),
+            cursor: self.event_log.len() as u64,
+            tick: self.tick,
+        })
+    }
+
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, _observer: &nexus::Observer) -> Result<nexus::provider::ProjectionPage> {
+        let f = self.get_frontier("animus")?;
+        if let Some(req_f) = frontier {
+            if *req_f != f {
+                return Err(NexusError::new(ErrorCode::StaleCursor, "historical frontier unavailable"));
+            }
+        }
+        let kind = query.get("kind").and_then(Value::as_str).unwrap_or("agents");
+        let items = match kind {
+            "agents" => self.agents.values().map(AgentRecord::to_value).collect(),
+            "activities" => self.activities.values().map(ActivityInstance::to_value).collect(),
+            _ => vec![self.canonical_state()],
+        };
+        Ok(nexus::provider::ProjectionPage { frontier: f, items })
+    }
+
+    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &nexus::Observer) -> Result<nexus::provider::EventPage> {
+        let head = self.event_log.len() as u64;
+        if after > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} beyond head {head}")));
+        }
+        let slice: Vec<_> = self.event_log.iter().skip(after as usize).take(limit).collect();
+        let next_cursor = after + slice.len() as u64;
+        let source = format!("animus:{}", self.cfg.instance_id);
+        let events = slice
+            .into_iter()
+            .enumerate()
+            .filter(|_| observer.may_read("public"))
+            .map(|(i, e)| nexus::Event {
+                event_id: format!("animus:ev:{}", after + i as u64 + 1),
+                source: source.clone(),
+                sequence: after + i as u64 + 1,
+                tick: e.tick,
+                event_type: e.event_type.clone(),
+                actor_id: Some(e.entity.clone()),
+                subject_ids: vec![e.entity.clone()],
+                payload: Value::map([("reason", e.reason_code.as_str().into())]),
+                cause_event_ids: vec![],
+                correlation_id: Some(e.correlation_id.clone()),
+                visibility: "public".into(),
+                schema_version: 1,
+            })
+            .collect();
+        Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("animus")? })
+    }
+
+    fn submit(&mut self, intent: &nexus::Intent) -> Result<nexus::Receipt> {
+        let hash = intent.payload_hash();
+        if let Some((prev_hash, prev_rec)) = self.nexus_receipts.get(&intent.operation_id) {
+            if prev_hash == &hash {
+                return Ok(prev_rec.clone());
+            }
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with different payload", intent.operation_id)));
+        }
+        let mut r = nexus::Receipt::new(&intent.operation_id, Status::Accepted);
+        r.authority_revision = Some(format!("r{}", self.tick));
+        self.nexus_receipts.insert(intent.operation_id.clone(), (hash, r.clone()));
+        Ok(r)
+    }
+
+    fn status(&self, operation_id: &str) -> Result<nexus::Receipt> {
+        self.nexus_receipts
+            .get(operation_id)
+            .map(|(_, r)| r.clone())
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))
+    }
+
+    fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<nexus::Receipt> {
+        let (_, r) = self
+            .nexus_receipts
+            .get_mut(operation_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))?;
+        r.status = Status::Cancelled;
+        r.message = reason.into();
+        Ok(r.clone())
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "blackaxiom-animus"
+version = "0.1.0"
+edition = "2021"
+description = "ANIMUS: persistent autonomous agent kernel (beliefs, motivations, planning, reliable execution, variable fidelity, and C ABI)"
+
+[lib]
+name = "animus"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+blackaxiom-nexus = { path = "../blackaxiom-nexus" }
+blackaxiom-oracle = { path = "../blackaxiom-oracle" }
+sha2 = "0.10"
+
+[dev-dependencies]
+blackaxiom-edict = { path = "../blackaxiom-edict" }
