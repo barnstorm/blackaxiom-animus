@@ -1,5 +1,7 @@
 # BlackAxiom ANIMUS
 
+**What it is for.** ANIMUS provides persistent agency: what an actor believes, needs, wants, plans and is doing. It is independent of how the environment is represented (a graph, a grid, continuous space, or none) and of how actions are carried out (an abstract executor or an embodied one in a host). It is not only character AI: an actor is anything that does things. ANIMUS does not own the truth about the world; it holds beliefs and asks a provider for facts. How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
+
 Persistent autonomous agent middleware kernel (beliefs, motivations, GOAP planning, reliable execution, variable fidelity, cross-authority trade coordination, and C ABI `include/animus_sdk.h`).
 
 Depends only on `blackaxiom-nexus` and `blackaxiom-oracle`. Never links to EDICT, OMEN, or any game engine (`ARC-001`, `ARC-002`).
