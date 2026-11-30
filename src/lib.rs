@@ -6,6 +6,7 @@
 pub mod abi;
 pub mod agency;
 pub mod beliefs;
+pub mod content;
 pub mod fidelity;
 pub mod kernel;
 pub mod modules;
@@ -20,6 +21,7 @@ pub use agency::{
     RoutineDef,
 };
 pub use beliefs::{Belief, BeliefStore, InferenceRule, Observation};
+pub use content::{AgentPackage, AgentSpec, ContentIssue, InitialBelief};
 pub use fidelity::{AggregateCohort, ExecutionLease, FidelityCheckpoint, FidelityManager};
 pub use kernel::{AnimusKernel, HostAdapter, KernelConfig, KernelEvent, KernelInspector, ScheduledEvent, TradeCoordinator};
 pub use modules::{assign_tasks, FactionTask, KernelModule, KernelModuleLoader, KernelModuleManifest, TaskAssignment};

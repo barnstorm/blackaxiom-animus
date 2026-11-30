@@ -1,0 +1,462 @@
+//! Loadable agent content: need rules, goals, actions, inference rules and an initial cast, as data.
+//!
+//! An `AgentPackage` is everything a kernel needs to start a population without host code: definitions in the
+//! kernel's own terms, the agents that exist at tick 0, and what each of them believes at the start. A package
+//! validates itself with the same rules the kernel will run it by, and `instantiate` returns a started kernel.
+
+use crate::beliefs::{InferenceRule, Observation};
+use crate::kernel::{AnimusKernel, KernelConfig};
+use crate::motivation::{AgentActionDef, GoalDef, NeedRule};
+use crate::types::AgentRecord;
+use nexus::message::{req_int, req_str};
+use nexus::{json, ErrorCode, NexusError, Result, Value};
+use oracle::algorithms::GoapState;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const PACKAGE_FORMAT: &str = "animus.agent_package";
+pub const PACKAGE_FORMAT_VERSION: i64 = 1;
+/// Source recorded on beliefs an agent starts with.
+pub const INITIAL_BELIEF_SOURCE: &str = "package:initial";
+
+fn int(v: &Value, key: &str, default: i64) -> i64 {
+    v.get(key).and_then(Value::as_int).unwrap_or(default)
+}
+
+fn strings(v: &Value, key: &str) -> Vec<String> {
+    v.get(key).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn state(v: &Value, key: &str) -> Result<GoapState> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(GoapState::new()),
+        Some(Value::Map(m)) => Ok(m.clone()),
+        Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{key} must be a map of fact to value"))),
+    }
+}
+
+fn str_list<'a>(items: impl IntoIterator<Item = &'a String>) -> Value {
+    Value::List(items.into_iter().map(|s| s.as_str().into()).collect())
+}
+
+/// Splits a fact key (`subject.predicate`) at its last dot, the way beliefs are keyed for planning.
+pub fn split_fact(key: &str) -> Option<(&str, &str)> {
+    key.rsplit_once('.').filter(|(s, p)| !s.is_empty() && !p.is_empty())
+}
+
+impl NeedRule {
+    pub fn to_value(&self) -> Value {
+        Value::map([("need", self.need.as_str().into()), ("rate_per_tick", self.rate_per_tick.into()), ("threshold", self.threshold.into())])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(NeedRule { need: req_str(v, "need")?, rate_per_tick: req_int(v, "rate_per_tick")?, threshold: int(v, "threshold", 0) })
+    }
+}
+
+impl GoalDef {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("priority_class", self.priority_class.into()),
+            ("urgency", self.urgency.into()),
+            ("preference", self.preference.into()),
+            ("obligation", self.obligation.into()),
+            ("expected_benefit", self.expected_benefit.into()),
+            ("estimated_cost", self.estimated_cost.into()),
+            ("risk", self.risk.into()),
+            ("desired_state", Value::Map(self.desired_state.clone())),
+            ("min_commitment_ticks", self.min_commitment_ticks.into()),
+            ("interruptible", self.interruptible.into()),
+            ("need_trigger", self.need_trigger.as_ref().map_or(Value::Null, |(n, min)| Value::map([("need", n.as_str().into()), ("min", (*min).into())]))),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let need_trigger = match v.get("need_trigger") {
+            None | Some(Value::Null) => None,
+            Some(t) => Some((req_str(t, "need")?, int(t, "min", 0))),
+        };
+        Ok(GoalDef {
+            id: req_str(v, "id")?,
+            priority_class: int(v, "priority_class", 0),
+            urgency: int(v, "urgency", 0),
+            preference: int(v, "preference", 0),
+            obligation: int(v, "obligation", 0),
+            expected_benefit: int(v, "expected_benefit", 0),
+            estimated_cost: int(v, "estimated_cost", 0),
+            risk: int(v, "risk", 0),
+            desired_state: state(v, "desired_state")?,
+            min_commitment_ticks: int(v, "min_commitment_ticks", 0),
+            interruptible: v.get("interruptible").and_then(Value::as_bool).unwrap_or(true),
+            need_trigger,
+        })
+    }
+}
+
+impl AgentActionDef {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("preconditions", Value::Map(self.preconditions.clone())),
+            ("predicted_effects", Value::Map(self.predicted_effects.clone())),
+            ("cost", self.cost.into()),
+            ("duration_ticks", self.duration_ticks.into()),
+            ("required_capabilities", str_list(&self.required_capabilities)),
+            ("required_reservations", str_list(&self.required_reservations)),
+            ("interruptible", self.interruptible.into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(AgentActionDef {
+            id: req_str(v, "id")?,
+            preconditions: state(v, "preconditions")?,
+            predicted_effects: state(v, "predicted_effects")?,
+            cost: int(v, "cost", 1),
+            duration_ticks: int(v, "duration_ticks", 1),
+            required_capabilities: strings(v, "required_capabilities").into_iter().collect(),
+            required_reservations: strings(v, "required_reservations"),
+            interruptible: v.get("interruptible").and_then(Value::as_bool).unwrap_or(true),
+        })
+    }
+}
+
+fn fact_value(subject: &str, predicate: &str, value: &Value) -> Value {
+    Value::map([("subject", subject.into()), ("predicate", predicate.into()), ("value", value.clone())])
+}
+
+impl InferenceRule {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("premises", Value::List(self.premises.iter().map(|(s, p, v)| fact_value(s, p, v)).collect())),
+            ("output", fact_value(&self.output_subject, &self.output_predicate, &self.output_value)),
+            ("confidence_factor", self.confidence_factor.into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let fact = |f: &Value| -> Result<(String, String, Value)> { Ok((req_str(f, "subject")?, req_str(f, "predicate")?, f.get("value").cloned().unwrap_or(Value::Bool(true)))) };
+        let premises = v.get("premises").and_then(Value::as_list).unwrap_or(&[]).iter().map(fact).collect::<Result<Vec<_>>>()?;
+        let (output_subject, output_predicate, output_value) = fact(nexus::message::req(v, "output")?)?;
+        Ok(InferenceRule { id: req_str(v, "id")?, premises, output_subject, output_predicate, output_value, confidence_factor: int(v, "confidence_factor", 1000) })
+    }
+}
+
+/// One thing an agent believes when the package starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialBelief {
+    pub subject: String,
+    pub predicate: String,
+    pub value: Value,
+    pub confidence: i64,
+}
+
+/// An agent that exists at tick 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSpec {
+    pub id: String,
+    pub archetype: String,
+    pub location: Option<String>,
+    pub needs: BTreeMap<String, i64>,
+    pub capabilities: BTreeSet<String>,
+    pub memberships: BTreeSet<String>,
+    pub preferences: BTreeMap<String, i64>,
+    pub beliefs: Vec<InitialBelief>,
+}
+
+fn int_map(v: &Value, key: &str) -> BTreeMap<String, i64> {
+    v.get(key).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default()
+}
+
+impl AgentSpec {
+    pub fn to_value(&self) -> Value {
+        let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("archetype", self.archetype.as_str().into()),
+            ("location", self.location.as_deref().map_or(Value::Null, Value::from)),
+            ("needs", ints(&self.needs)),
+            ("capabilities", str_list(&self.capabilities)),
+            ("memberships", str_list(&self.memberships)),
+            ("preferences", ints(&self.preferences)),
+            (
+                "beliefs",
+                Value::List(
+                    self.beliefs
+                        .iter()
+                        .map(|b| Value::map([("subject", b.subject.as_str().into()), ("predicate", b.predicate.as_str().into()), ("value", b.value.clone()), ("confidence", b.confidence.into())]))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let beliefs = v
+            .get("beliefs")
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .map(|b| Ok(InitialBelief { subject: req_str(b, "subject")?, predicate: req_str(b, "predicate")?, value: b.get("value").cloned().unwrap_or(Value::Bool(true)), confidence: int(b, "confidence", 1000) }))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(AgentSpec {
+            id: req_str(v, "id")?,
+            archetype: v.get("archetype").and_then(Value::as_str).unwrap_or("agent").to_string(),
+            location: v.get("location").and_then(Value::as_str).map(str::to_string),
+            needs: int_map(v, "needs"),
+            capabilities: strings(v, "capabilities").into_iter().collect(),
+            memberships: strings(v, "memberships").into_iter().collect(),
+            preferences: int_map(v, "preferences"),
+            beliefs,
+        })
+    }
+
+    pub fn record(&self) -> AgentRecord {
+        let mut a = AgentRecord::new(&self.id, &self.archetype);
+        a.location = self.location.clone();
+        a.needs = self.needs.clone();
+        a.capabilities = self.capabilities.clone();
+        a.memberships = self.memberships.clone();
+        a.preferences = self.preferences.clone();
+        a
+    }
+}
+
+/// A problem found in a package, with the definition it belongs to (`goals/<id>`, `actions/<id>`, `agents/<id>`...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentIssue {
+    pub error: bool,
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPackage {
+    pub package_id: String,
+    pub version: String,
+    pub seed: u64,
+    pub goal_hysteresis: i64,
+    pub max_planning_expansions: u64,
+    pub need_rules: Vec<NeedRule>,
+    pub goals: Vec<GoalDef>,
+    pub actions: Vec<AgentActionDef>,
+    pub inference_rules: Vec<InferenceRule>,
+    pub agents: Vec<AgentSpec>,
+}
+
+impl AgentPackage {
+    pub fn new(package_id: &str, version: &str, seed: u64) -> Self {
+        let defaults = KernelConfig::new(package_id, seed);
+        AgentPackage {
+            package_id: package_id.into(),
+            version: version.into(),
+            seed,
+            goal_hysteresis: defaults.goal_hysteresis,
+            max_planning_expansions: defaults.max_planning_expansions,
+            need_rules: Vec::new(),
+            goals: Vec::new(),
+            actions: Vec::new(),
+            inference_rules: Vec::new(),
+            agents: Vec::new(),
+        }
+    }
+
+    fn body(&self) -> Value {
+        Value::map([
+            ("package_id", self.package_id.as_str().into()),
+            ("version", self.version.as_str().into()),
+            ("seed", (self.seed as i64).into()),
+            ("goal_hysteresis", self.goal_hysteresis.into()),
+            ("max_planning_expansions", (self.max_planning_expansions as i64).into()),
+            ("need_rules", Value::List(self.need_rules.iter().map(NeedRule::to_value).collect())),
+            ("goals", Value::List(self.goals.iter().map(GoalDef::to_value).collect())),
+            ("actions", Value::List(self.actions.iter().map(AgentActionDef::to_value).collect())),
+            ("inference_rules", Value::List(self.inference_rules.iter().map(InferenceRule::to_value).collect())),
+            ("agents", Value::List(self.agents.iter().map(AgentSpec::to_value).collect())),
+        ])
+    }
+
+    pub fn package_hash(&self) -> String {
+        json::hash(&self.body())
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut m = self.body().as_map().cloned().unwrap_or_default();
+        m.insert("format".into(), PACKAGE_FORMAT.into());
+        m.insert("format_version".into(), PACKAGE_FORMAT_VERSION.into());
+        m.insert("package_hash".into(), self.package_hash().into());
+        Value::Map(m)
+    }
+
+    /// Reads a package, rejecting another format, another version, or content that does not match its hash.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        if v.get("format").and_then(Value::as_str) != Some(PACKAGE_FORMAT) {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "not an ANIMUS agent package"));
+        }
+        if v.get("format_version").and_then(Value::as_int) != Some(PACKAGE_FORMAT_VERSION) {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, "unsupported agent package format version"));
+        }
+        let section = |key: &str| v.get(key).and_then(Value::as_list).unwrap_or(&[]);
+        let defaults = KernelConfig::new("", 0);
+        let pkg = AgentPackage {
+            package_id: req_str(v, "package_id")?,
+            version: req_str(v, "version")?,
+            seed: int(v, "seed", 0).max(0) as u64,
+            goal_hysteresis: int(v, "goal_hysteresis", defaults.goal_hysteresis),
+            max_planning_expansions: int(v, "max_planning_expansions", defaults.max_planning_expansions as i64).max(1) as u64,
+            need_rules: section("need_rules").iter().map(NeedRule::from_value).collect::<Result<_>>()?,
+            goals: section("goals").iter().map(GoalDef::from_value).collect::<Result<_>>()?,
+            actions: section("actions").iter().map(AgentActionDef::from_value).collect::<Result<_>>()?,
+            inference_rules: section("inference_rules").iter().map(InferenceRule::from_value).collect::<Result<_>>()?,
+            agents: section("agents").iter().map(AgentSpec::from_value).collect::<Result<_>>()?,
+        };
+        if let Some(stored) = v.get("package_hash").and_then(Value::as_str) {
+            if stored != pkg.package_hash() {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "agent package hash mismatch"));
+            }
+        }
+        Ok(pkg)
+    }
+
+    /// Checks the package against the rules the kernel runs it by. Errors would make the kernel reject or
+    /// silently never use a definition; warnings mark content that loads but can never take effect.
+    pub fn validate(&self) -> Vec<ContentIssue> {
+        let mut out = Vec::new();
+        let mut issue = |error: bool, path: String, message: String| out.push(ContentIssue { error, path, message });
+        let mut seen = BTreeSet::new();
+        for (section, ids) in [
+            ("needs", self.need_rules.iter().map(|n| n.need.as_str()).collect::<Vec<_>>()),
+            ("goals", self.goals.iter().map(|g| g.id.as_str()).collect()),
+            ("actions", self.actions.iter().map(|a| a.id.as_str()).collect()),
+            ("inference_rules", self.inference_rules.iter().map(|r| r.id.as_str()).collect()),
+            ("agents", self.agents.iter().map(|a| a.id.as_str()).collect()),
+        ] {
+            for id in ids {
+                if id.is_empty() {
+                    issue(true, section.to_string(), "a definition has no identifier".into());
+                } else if !seen.insert((section, id)) {
+                    issue(true, format!("{section}/{id}"), format!("{id} is defined more than once"));
+                }
+            }
+        }
+        let needs: BTreeSet<&str> = self.need_rules.iter().map(|n| n.need.as_str()).collect();
+        for n in &self.need_rules {
+            if !(0..=1000).contains(&n.threshold) {
+                issue(true, format!("needs/{}", n.need), "threshold must be between 0 and 1000, the range a need is kept in".into());
+            }
+        }
+        // A fact can become true for an agent if some action predicts it, some rule infers it, or the planner supplies it.
+        let produced = |key: &str, value: &Value| {
+            key == "agent.location"
+                || self.actions.iter().any(|a| a.predicted_effects.get(key) == Some(value))
+                || self.inference_rules.iter().any(|r| format!("{}.{}", r.output_subject, r.output_predicate) == key && &r.output_value == value)
+        };
+        let believed = |key: &str, value: &Value| self.agents.iter().any(|a| a.beliefs.iter().any(|b| format!("{}.{}", b.subject, b.predicate) == key && &b.value == value));
+        for g in &self.goals {
+            let path = format!("goals/{}", g.id);
+            if g.desired_state.is_empty() {
+                issue(false, path.clone(), "the goal wants nothing, so it is satisfied at once and no action is ever planned for it".into());
+            }
+            for (key, value) in &g.desired_state {
+                if split_fact(key).is_none() {
+                    issue(true, format!("{path}/desired_state"), format!("fact {key:?} must look like subject.predicate"));
+                } else if !produced(key, value) {
+                    issue(false, format!("{path}/desired_state"), format!("no action or inference makes {key} = {}; the goal can only be met if an agent already believes it", json::encode(value)));
+                }
+            }
+            if let Some((need, min)) = &g.need_trigger {
+                if !needs.contains(need.as_str()) && !self.agents.iter().any(|a| a.needs.contains_key(need)) {
+                    issue(true, format!("{path}/need_trigger"), format!("need {need:?} is not defined, so the goal can never become eligible"));
+                }
+                if !(0..=1000).contains(min) {
+                    issue(true, format!("{path}/need_trigger"), "the trigger level must be between 0 and 1000".into());
+                }
+            }
+            if g.min_commitment_ticks < 0 {
+                issue(true, path, "minimum commitment cannot be negative".into());
+            }
+        }
+        let capabilities: BTreeSet<&str> = self.agents.iter().flat_map(|a| a.capabilities.iter().map(String::as_str)).collect();
+        for a in &self.actions {
+            let path = format!("actions/{}", a.id);
+            if a.cost < 0 {
+                issue(true, path.clone(), "cost cannot be negative: the planner needs non-negative costs to find the cheapest plan".into());
+            }
+            if a.duration_ticks < 0 {
+                issue(true, path.clone(), "duration cannot be negative".into());
+            }
+            if a.predicted_effects.is_empty() {
+                issue(false, path.clone(), "the action predicts no effect, so the planner never has a reason to choose it".into());
+            }
+            for (part, facts) in [("preconditions", &a.preconditions), ("predicted_effects", &a.predicted_effects)] {
+                for key in facts.keys() {
+                    if split_fact(key).is_none() {
+                        issue(true, format!("{path}/{part}"), format!("fact {key:?} must look like subject.predicate"));
+                    }
+                }
+            }
+            for (key, value) in &a.preconditions {
+                if split_fact(key).is_some() && !produced(key, value) && !believed(key, value) {
+                    issue(false, format!("{path}/preconditions"), format!("nothing makes {key} = {} and no agent starts out believing it; the action is usable only after an agent is told so", json::encode(value)));
+                }
+            }
+            for cap in &a.required_capabilities {
+                if !self.agents.is_empty() && !capabilities.contains(cap.as_str()) {
+                    issue(false, format!("{path}/required_capabilities"), format!("no agent has the capability {cap:?}, so no one can plan this action"));
+                }
+            }
+        }
+        for r in &self.inference_rules {
+            if r.premises.is_empty() {
+                issue(false, format!("inference_rules/{}", r.id), "a rule with no premises holds for every agent from the first tick".into());
+            }
+            if !(0..=1000).contains(&r.confidence_factor) {
+                issue(true, format!("inference_rules/{}", r.id), "confidence must be between 0 and 1000".into());
+            }
+        }
+        for a in &self.agents {
+            for (need, value) in &a.needs {
+                if !(0..=1000).contains(value) {
+                    issue(true, format!("agents/{}/needs", a.id), format!("{need} must start between 0 and 1000"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Creates a started kernel holding this package: its definitions, its agents, and each agent's initial
+    /// beliefs queued as observations (they enter the belief stores on the first tick).
+    pub fn instantiate(&self) -> Result<AnimusKernel> {
+        if let Some(e) = self.validate().into_iter().find(|i| i.error) {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("{}: {}", e.path, e.message)));
+        }
+        let mut cfg = KernelConfig::new(&self.package_id, self.seed);
+        cfg.goal_hysteresis = self.goal_hysteresis;
+        cfg.max_planning_expansions = self.max_planning_expansions;
+        cfg.max_agents = cfg.max_agents.max(self.agents.len());
+        cfg.max_queue_depth = cfg.max_queue_depth.max(self.agents.iter().map(|a| a.beliefs.len()).sum::<usize>() + 64);
+        let mut kernel = AnimusKernel::new(cfg);
+        kernel.need_rules = self.need_rules.clone();
+        kernel.goals = self.goals.clone();
+        kernel.actions = self.actions.clone();
+        kernel.inference_rules = self.inference_rules.clone();
+        for spec in &self.agents {
+            kernel.create_agent(spec.record())?;
+            for b in &spec.beliefs {
+                kernel.push_observation(Observation {
+                    recipient: spec.id.clone(),
+                    subject: b.subject.clone(),
+                    predicate: b.predicate.clone(),
+                    value: b.value.clone(),
+                    tick: 0,
+                    source: INITIAL_BELIEF_SOURCE.into(),
+                    confidence: b.confidence,
+                    expiry_tick: None,
+                })?;
+            }
+        }
+        kernel.start()?;
+        Ok(kernel)
+    }
+}
