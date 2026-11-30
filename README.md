@@ -5,7 +5,8 @@ Persistent autonomous agent middleware kernel (beliefs, motivations, GOAP planni
 Depends only on `blackaxiom-nexus` and `blackaxiom-oracle`. Never links to EDICT, OMEN, or any game engine (`ARC-001`, `ARC-002`).
 
 ```
-cargo test
+cargo test                                   # 13 suites (V-001..V-022 + Addendum 01 AN-V023..AN-V044)
+cargo build --release                        # builds rlib + cdylib (include/animus_sdk.h)
 cargo run --release --bin animus -- scenario
 cargo run --release --bin animus -- bench 1000
 ```
@@ -17,4 +18,5 @@ cargo run --release --bin animus -- bench 1000
 - **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates with threshold-crossing calculation, utility `GoalDef` selection with hysteresis & minimum commitment, GOAP planning via `oracle::algorithms::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
 - **Reliable Execution & World Provider (`animus::world_provider`, `animus::kernel`)**: `WorldProvider` contract + standalone `ReferenceGraphWorld` with atomic reservations (`V-008`), durable operation journal, idempotent terminal outcomes (`V-009`), timeout reconciliation (`V-010`), and two-phase `TradeCoordinator` with compensation (`V-022`).
 - **Variable Fidelity (`animus::fidelity`)**: `FidelityManager` with hysteresis, pins, 9-step safe transitions (`V-011`), monotonic `ExecutionLease` epoch fencing (`V-012`), and conserved-quantity `AggregateCohort` contraction/expansion (`V-013`).
+- **Addendum 01 (`animus::agency`, `animus::modules`)**: Persistent `ActivityInstance` with confirmed progress, urgent interrupt/resume without repeating work, recurring `RoutineDef` with idempotent occurrence keys, `CollectiveAgent` & `AssignmentRecord` with unauthorized/cyclic delegation rejection, bounded idempotent `AdaptationEngine`, `CalibrationFixture` exact-invariant + tolerance checks, `KernelModuleLoader` with cycle rejection, and same-tick provisional `prepare`/`commit`/`abort`.
 - **Persistence, Replay, C ABI & Reference Scenario (`animus::abi`, `animus::scenario`, `include/animus_sdk.h`)**: Checksummed snapshots & restore (`V-015`), deterministic canonical hashing (`V-014`), full `al_*` C ABI (`V-020`), and the §21 14-step reference scenario.
