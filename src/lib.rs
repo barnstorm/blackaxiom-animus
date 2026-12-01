@@ -20,12 +20,12 @@ pub use agency::{
     AssignmentStatus, CalibrationFixture, CalibrationReport, CalibrationSample, CollectiveAgent,
     RoutineDef,
 };
-pub use beliefs::{Belief, BeliefStore, InferenceRule, Observation};
+pub use beliefs::{Belief, BeliefStore, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 pub use content::{AgentPackage, AgentSpec, ContentIssue, InitialBelief};
 pub use fidelity::{AggregateCohort, ExecutionLease, FidelityCheckpoint, FidelityManager};
 pub use kernel::{AnimusKernel, HostAdapter, KernelConfig, KernelEvent, KernelInspector, ScheduledEvent, TradeCoordinator};
 pub use modules::{assign_tasks, FactionTask, KernelModule, KernelModuleLoader, KernelModuleManifest, TaskAssignment};
-pub use motivation::{validate_action_dag, ActivePlan, AgentActionDef, GoalDef, NeedRule};
+pub use motivation::{split_grounded, validate_action_dag, ActionParam, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown, UtilityInput, UtilityTerm};
 pub use types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,

@@ -2,9 +2,9 @@
 
 use crate::beliefs::BeliefStore;
 use crate::types::AgentRecord;
-use nexus::{Result, Tick};
+use nexus::{Result, Tick, Value};
 use oracle::algorithms::{plan_goap, GoapAction, GoapOutcome, GoapState};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Linear need update rule with threshold-crossing calculation (spec 9.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,38 +52,128 @@ pub struct GoalDef {
     pub interruptible: bool,
     /// Optional need threshold `(need_name, min_value)` required for eligibility.
     pub need_trigger: Option<(String, i64)>,
+    /// Eligibility predicate over the agent's beliefs (spec 9.2): every `subject.predicate` key must be believed with
+    /// exactly this value. An unknown belief does not satisfy it.
+    pub eligibility: GoapState,
+    /// Weighted utility inputs computed from the agent's state (spec 9.2: utility from normalized inputs, using the
+    /// agent's beliefs and preferences). Added to the fixed terms above.
+    pub terms: Vec<UtilityTerm>,
 }
 
-impl GoalDef {
-    /// Reference utility formula (spec 9.2):
-    /// `utility = urgency + preference + obligation + expected_benefit - estimated_cost - risk`, clamped to `-10000..=10000`.
-    pub fn utility(&self, agent: &AgentRecord) -> i64 {
-        let need_bonus = self
-            .need_trigger
-            .as_ref()
-            .map_or(0, |(n, _)| agent.needs.get(n).copied().unwrap_or(0));
-        let raw = self.urgency + need_bonus + self.preference + self.obligation + self.expected_benefit - self.estimated_cost - self.risk;
-        raw.clamp(-10_000, 10_000)
+/// Where a utility input comes from. Inputs are fixed-point on the 0..=1000 scale used for needs and confidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UtilityInput {
+    /// The agent's level of a need.
+    Need(String),
+    /// The agent's declared preference.
+    Preference(String),
+    /// A believed integer value, as `subject.predicate`. An unknown or non-integer belief contributes nothing and
+    /// is reported as unknown.
+    Belief(String),
+}
+
+/// One weighted utility term: `contribution = weight * input / 1000`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UtilityTerm {
+    pub input: UtilityInput,
+    pub weight: i64,
+}
+
+impl UtilityInput {
+    pub fn label(&self) -> String {
+        match self {
+            UtilityInput::Need(n) => format!("need:{n}"),
+            UtilityInput::Preference(n) => format!("preference:{n}"),
+            UtilityInput::Belief(k) => format!("belief:{k}"),
+        }
     }
 
-    pub fn eligible(&self, agent: &AgentRecord) -> bool {
-        match &self.need_trigger {
-            None => true,
-            Some((need, min_val)) => agent.needs.get(need).copied().unwrap_or(0) >= *min_val,
+    fn read(&self, agent: &AgentRecord, beliefs: &BeliefStore) -> Option<i64> {
+        match self {
+            UtilityInput::Need(n) => Some(agent.needs.get(n).copied().unwrap_or(0)),
+            UtilityInput::Preference(n) => Some(agent.preferences.get(n).copied().unwrap_or(0)),
+            UtilityInput::Belief(k) => {
+                let (subject, predicate) = k.rsplit_once('.')?;
+                beliefs.beliefs.get(&(subject.to_string(), predicate.to_string())).and_then(|b| b.value.as_int())
+            }
         }
     }
 }
 
+/// One goal's evaluated utility with each contributing term, for decision traces (spec 19, A12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UtilityBreakdown {
+    pub goal_id: String,
+    pub eligible: bool,
+    pub utility: i64,
+    /// `(term label, contribution)`; a term whose input is unknown is listed with `None`.
+    pub terms: Vec<(String, Option<i64>)>,
+    /// Every belief the evaluation relied on (eligibility and belief terms), cited with its evidence, so a host
+    /// can say which belief moved the actor and where it came from.
+    pub beliefs: Vec<Value>,
+}
+
+impl GoalDef {
+    /// Reference utility formula (spec 9.2):
+    /// `utility = urgency + preference + obligation + expected_benefit - estimated_cost - risk + need trigger level
+    /// + sum(weight * input / 1000)`, clamped to `-10000..=10000`.
+    pub fn utility(&self, agent: &AgentRecord, beliefs: &BeliefStore) -> i64 {
+        self.breakdown(agent, beliefs).utility
+    }
+
+    pub fn eligible(&self, agent: &AgentRecord, beliefs: &BeliefStore) -> bool {
+        let need_ok = match &self.need_trigger {
+            None => true,
+            Some((need, min_val)) => agent.needs.get(need).copied().unwrap_or(0) >= *min_val,
+        };
+        need_ok
+            && self.eligibility.iter().all(|(k, want)| {
+                k.rsplit_once('.')
+                    .and_then(|(s, p)| beliefs.beliefs.get(&(s.to_string(), p.to_string())))
+                    .map_or(false, |b| b.value != Value::Unknown && &b.value == want)
+            })
+    }
+
+    /// The utility and every term that produced it.
+    pub fn breakdown(&self, agent: &AgentRecord, beliefs: &BeliefStore) -> UtilityBreakdown {
+        let mut terms: Vec<(String, Option<i64>)> = vec![
+            ("urgency".into(), Some(self.urgency)),
+            ("preference".into(), Some(self.preference)),
+            ("obligation".into(), Some(self.obligation)),
+            ("expected_benefit".into(), Some(self.expected_benefit)),
+            ("estimated_cost".into(), Some(-self.estimated_cost)),
+            ("risk".into(), Some(-self.risk)),
+        ];
+        if let Some((n, _)) = &self.need_trigger {
+            terms.push((format!("need_trigger:{n}"), Some(agent.needs.get(n).copied().unwrap_or(0))));
+        }
+        for t in &self.terms {
+            let c = t.input.read(agent, beliefs).map(|v| t.weight.saturating_mul(v) / 1000);
+            terms.push((t.input.label(), c));
+        }
+        let raw = terms.iter().filter_map(|(_, c)| *c).fold(0i64, |a, c| a.saturating_add(c));
+        let mut keys: Vec<&str> = self.eligibility.keys().map(String::as_str).collect();
+        keys.extend(self.terms.iter().filter_map(|t| match &t.input {
+            UtilityInput::Belief(k) => Some(k.as_str()),
+            _ => None,
+        }));
+        keys.sort_unstable();
+        keys.dedup();
+        let cited = keys.into_iter().map(|k| beliefs.cite(k)).collect();
+        UtilityBreakdown { goal_id: self.id.clone(), eligible: self.eligible(agent, beliefs), utility: raw.clamp(-10_000, 10_000), terms, beliefs: cited }
+    }
+}
+
 /// Selects the highest-priority eligible goal, applying hysteresis and minimum commitment duration (spec 9.2).
-pub fn select_goal<'a>(agent: &AgentRecord, goals: &'a [GoalDef], tick: Tick, hysteresis: i64) -> Option<&'a GoalDef> {
-    let eligible: Vec<&GoalDef> = goals.iter().filter(|g| g.eligible(agent)).collect();
+pub fn select_goal<'a>(agent: &AgentRecord, beliefs: &BeliefStore, goals: &'a [GoalDef], tick: Tick, hysteresis: i64) -> Option<&'a GoalDef> {
+    let eligible: Vec<&GoalDef> = goals.iter().filter(|g| g.eligible(agent, beliefs)).collect();
     if eligible.is_empty() {
         return None;
     }
     let current = agent.current_goal.as_deref().and_then(|cid| eligible.iter().copied().find(|g| g.id == cid));
     let mut best = eligible[0];
     for g in &eligible[1..] {
-        let better = (g.priority_class, g.utility(agent), &best.id) > (best.priority_class, best.utility(agent), &g.id);
+        let better = (g.priority_class, g.utility(agent, beliefs), &best.id) > (best.priority_class, best.utility(agent, beliefs), &g.id);
         if better {
             best = g;
         }
@@ -91,13 +181,22 @@ pub fn select_goal<'a>(agent: &AgentRecord, goals: &'a [GoalDef], tick: Tick, hy
     if let Some(cur) = current {
         if cur.id != best.id && best.priority_class <= cur.priority_class {
             let committed = tick - agent.goal_since_tick < cur.min_commitment_ticks;
-            let within_hysteresis = best.utility(agent) < cur.utility(agent) + hysteresis;
+            let within_hysteresis = best.utility(agent, beliefs) < cur.utility(agent, beliefs) + hysteresis;
             if committed || within_hysteresis {
                 return Some(cur);
             }
         }
     }
     Some(best)
+}
+
+/// Which goals and actions an agent uses (spec A6.1: each archetype resolves to a profile; per-agent overrides).
+/// An empty list means every registered goal or action.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ArchetypeProfile {
+    pub id: String,
+    pub goals: Vec<String>,
+    pub actions: Vec<String>,
 }
 
 /// Agent action definition separating epistemic preconditions from authoritative execution (spec 10.1).
@@ -111,7 +210,28 @@ pub struct AgentActionDef {
     pub required_capabilities: BTreeSet<String>,
     pub required_reservations: Vec<String>,
     pub interruptible: bool,
+    /// Typed parameters grounded from the agent's beliefs (spec 10.1, 10.2). Empty for an action with no target.
+    pub parameters: Vec<ActionParam>,
 }
+
+/// An action parameter. Its candidates are the subjects for which the agent believes `believed` holds (any known
+/// value, or exactly `equals`), in canonical order. Preconditions and predicted effects name the bound value as
+/// `{name}` in fact keys and in text values. Grounding reads beliefs only; the world validates at execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionParam {
+    pub name: String,
+    pub believed: String,
+    pub equals: Option<Value>,
+    /// Ranks the candidates by the agent's belief in `{candidate}.<rank_by>`, highest first; candidates without a
+    /// numeric belief come last, in canonical order. Planning prefers the first of equally good bindings.
+    pub rank_by: Option<String>,
+}
+
+/// Upper bound on the groundings of one action for one decision (spec 10.2: bounded candidate sets).
+pub const MAX_GROUNDINGS_PER_ACTION: usize = 64;
+
+/// Cost scale used while planning so ranked candidates can break ties (greater than the number of groundings).
+pub const RANK_SCALE: i64 = MAX_GROUNDINGS_PER_ACTION as i64 + 1;
 
 impl AgentActionDef {
     pub fn to_goap(&self) -> GoapAction {
@@ -120,6 +240,65 @@ impl AgentActionDef {
             cost: self.cost,
             preconditions: self.preconditions.clone(),
             effects: self.predicted_effects.clone(),
+        }
+    }
+
+    /// The planning actions this definition yields for an agent's beliefs: one per binding of its parameters, in
+    /// deterministic order, at most `MAX_GROUNDINGS_PER_ACTION`. A grounded action's id is
+    /// `id?name=value&...` (see `split_grounded`). An action whose parameter has no candidate yields nothing.
+    pub fn ground(&self, beliefs: &BeliefStore) -> Vec<GoapAction> {
+        if self.parameters.is_empty() {
+            return vec![self.to_goap()];
+        }
+        let mut bindings: Vec<Vec<(String, String)>> = vec![Vec::new()];
+        for p in &self.parameters {
+            let mut candidates = beliefs.subjects_with(&p.believed, p.equals.as_ref());
+            if let Some(r) = &p.rank_by {
+                let rank = |c: &String| beliefs.cite(&format!("{c}.{r}")).get("value").and_then(Value::as_int);
+                // Stable: equal ranks keep canonical order.
+                candidates.sort_by(|a, b| rank(b).cmp(&rank(a)));
+            }
+            let mut next = Vec::new();
+            'outer: for b in &bindings {
+                for c in &candidates {
+                    if next.len() >= MAX_GROUNDINGS_PER_ACTION {
+                        break 'outer;
+                    }
+                    let mut nb = b.clone();
+                    nb.push((p.name.clone(), c.clone()));
+                    next.push(nb);
+                }
+            }
+            bindings = next;
+        }
+        bindings
+            .into_iter()
+            .map(|b| {
+                let subst = |text: &str| b.iter().fold(text.to_string(), |acc, (n, v)| acc.replace(&format!("{{{n}}}"), v));
+                let state = |st: &GoapState| -> GoapState {
+                    st.iter()
+                        .map(|(k, v)| (subst(k), match v { Value::Str(x) => Value::Str(subst(x)), other => other.clone() }))
+                        .collect()
+                };
+                let query: Vec<String> = b.iter().map(|(n, v)| format!("{n}={v}")).collect();
+                GoapAction {
+                    id: format!("{}?{}", self.id, query.join("&")),
+                    cost: self.cost,
+                    preconditions: state(&self.preconditions),
+                    effects: state(&self.predicted_effects),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Splits a grounded planning action id into the action definition id and its parameter map.
+pub fn split_grounded(step: &str) -> (String, Value) {
+    match step.split_once('?') {
+        None => (step.to_string(), Value::Map(BTreeMap::new())),
+        Some((id, q)) => {
+            let params = q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), Value::from(v))).collect();
+            (id.to_string(), Value::Map(params))
         }
     }
 }
@@ -228,22 +407,44 @@ pub fn plan_for_agent(
     actions: &[AgentActionDef],
     max_expansions: u64,
 ) -> Result<std::result::Result<ActivePlan, GoapOutcome>> {
+    plan_for_agent_excluding(agent, beliefs, goal, actions, &BTreeSet::new(), max_expansions)
+}
+
+/// Plans as [`plan_for_agent`], leaving out the grounded actions in `excluded` (those cooling down after a failure).
+pub fn plan_for_agent_excluding(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    goal: &GoalDef,
+    actions: &[AgentActionDef],
+    excluded: &BTreeSet<String>,
+    max_expansions: u64,
+) -> Result<std::result::Result<ActivePlan, GoapOutcome>> {
     let mut initial = beliefs.to_symbolic_state();
     if let Some(loc) = &agent.location {
         initial.insert("agent.location".into(), loc.as_str().into());
     }
+    // Ranked parameters break ties between equally good plans: costs are scaled by RANK_SCALE and a ranked
+    // grounding adds its position (below RANK_SCALE), so a base cost difference always outweighs rank.
     let eligible_actions: Vec<GoapAction> = actions
         .iter()
         .filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c)))
-        .map(AgentActionDef::to_goap)
+        .flat_map(|a| {
+            let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
+            a.ground(beliefs).into_iter().enumerate().map(move |(i, mut g)| {
+                g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
+                g
+            })
+        })
+        .filter(|g| !excluded.contains(&g.id))
         .collect();
-    let outcome = plan_goap(initial, goal.desired_state.clone(), eligible_actions, max_expansions)?;
+    let outcome = plan_goap(initial, goal.desired_state.clone(), eligible_actions.clone(), max_expansions)?;
     match outcome {
         GoapOutcome::Solved { plan, cost, .. } => {
+            let cost = cost / RANK_SCALE;
             let mut deps = BTreeSet::new();
             for step in &plan {
-                if let Some(def) = actions.iter().find(|a| &a.id == step) {
-                    deps.extend(def.preconditions.keys().cloned());
+                if let Some(g) = eligible_actions.iter().find(|a| &a.id == step) {
+                    deps.extend(g.preconditions.keys().cloned());
                 }
             }
             Ok(Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true }))

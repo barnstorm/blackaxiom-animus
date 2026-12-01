@@ -123,6 +123,8 @@ fn an_v027_v028_v029_disruption_diversity_and_contention() {
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
+    eligibility: Default::default(),
+    terms: vec![],
     });
     k.actions = vec![
         AgentActionDef {
@@ -133,6 +135,7 @@ fn an_v027_v028_v029_disruption_diversity_and_contention() {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -143,16 +146,17 @@ fn an_v027_v028_v029_disruption_diversity_and_contention() {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
     ];
-    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None }).unwrap();
-    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup2".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None }).unwrap();
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null }).unwrap();
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup2".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null }).unwrap();
     k.start().unwrap();
     k.step(1, 10).unwrap();
     assert_eq!(k.plans["agent:1"].steps, vec!["buy_sup1"]);
     // Disruption: sup1 closes
-    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: false.into(), tick: 1, source: "w".into(), confidence: 1000, expiry_tick: None }).unwrap();
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: false.into(), tick: 1, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null }).unwrap();
     k.step(2, 10).unwrap();
     assert_eq!(k.plans["agent:1"].steps, vec!["buy_sup2"]);
 

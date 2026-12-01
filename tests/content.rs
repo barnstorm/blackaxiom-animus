@@ -76,7 +76,7 @@ fn loaded_content_plans_from_beliefs_like_hand_built_content() {
             tick: 2,
             source: "scout".into(),
             confidence: 1000,
-            expiry_tick: None,
+            expiry_tick: None, evidence: nexus::Value::Null
         })
         .unwrap();
     kernel.step(3, 100).unwrap();

@@ -4,9 +4,9 @@
 //! kernel's own terms, the agents that exist at tick 0, and what each of them believes at the start. A package
 //! validates itself with the same rules the kernel will run it by, and `instantiate` returns a started kernel.
 
-use crate::beliefs::{InferenceRule, Observation};
+use crate::beliefs::{InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use crate::kernel::{AnimusKernel, KernelConfig};
-use crate::motivation::{AgentActionDef, GoalDef, NeedRule};
+use crate::motivation::{ActionParam, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityInput, UtilityTerm};
 use crate::types::AgentRecord;
 use nexus::message::{req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Value};
@@ -55,7 +55,8 @@ impl NeedRule {
 
 impl GoalDef {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        // Fields added after format version 1 are written only when set, so earlier packages keep their hash.
+        let mut v = Value::map([
             ("id", self.id.as_str().into()),
             ("priority_class", self.priority_class.into()),
             ("urgency", self.urgency.into()),
@@ -68,7 +69,28 @@ impl GoalDef {
             ("min_commitment_ticks", self.min_commitment_ticks.into()),
             ("interruptible", self.interruptible.into()),
             ("need_trigger", self.need_trigger.as_ref().map_or(Value::Null, |(n, min)| Value::map([("need", n.as_str().into()), ("min", (*min).into())]))),
-        ])
+        ]);
+        if let Value::Map(m) = &mut v {
+            if !self.eligibility.is_empty() {
+                m.insert("eligibility".into(), Value::Map(self.eligibility.clone()));
+            }
+            if !self.terms.is_empty() {
+                let terms = self
+                    .terms
+                    .iter()
+                    .map(|t| {
+                        let input = match &t.input {
+                            UtilityInput::Need(n) => Value::map([("need", n.as_str().into())]),
+                            UtilityInput::Preference(n) => Value::map([("preference", n.as_str().into())]),
+                            UtilityInput::Belief(n) => Value::map([("belief", n.as_str().into())]),
+                        };
+                        Value::map([("input", input), ("weight", t.weight.into())])
+                    })
+                    .collect();
+                m.insert("terms".into(), Value::List(terms));
+            }
+        }
+        v
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -89,13 +111,31 @@ impl GoalDef {
             min_commitment_ticks: int(v, "min_commitment_ticks", 0),
             interruptible: v.get("interruptible").and_then(Value::as_bool).unwrap_or(true),
             need_trigger,
+            eligibility: if v.get("eligibility").is_some() { state(v, "eligibility")? } else { GoapState::new() },
+            terms: {
+                let mut terms = Vec::new();
+                for t in v.get("terms").and_then(Value::as_list).unwrap_or(&[]) {
+                    let input = t.get("input").ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a utility term needs an input"))?;
+                    let input = if let Some(n) = input.get("need").and_then(Value::as_str) {
+                        UtilityInput::Need(n.into())
+                    } else if let Some(n) = input.get("preference").and_then(Value::as_str) {
+                        UtilityInput::Preference(n.into())
+                    } else if let Some(n) = input.get("belief").and_then(Value::as_str) {
+                        UtilityInput::Belief(n.into())
+                    } else {
+                        return Err(NexusError::new(ErrorCode::InvalidSchema, "a utility term input is one of need, preference or belief"));
+                    };
+                    terms.push(UtilityTerm { input, weight: int(t, "weight", 0) });
+                }
+                terms
+            },
         })
     }
 }
 
 impl AgentActionDef {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("id", self.id.as_str().into()),
             ("preconditions", Value::Map(self.preconditions.clone())),
             ("predicted_effects", Value::Map(self.predicted_effects.clone())),
@@ -104,11 +144,34 @@ impl AgentActionDef {
             ("required_capabilities", str_list(&self.required_capabilities)),
             ("required_reservations", str_list(&self.required_reservations)),
             ("interruptible", self.interruptible.into()),
-        ])
+        ]);
+        if let (Value::Map(m), false) = (&mut v, self.parameters.is_empty()) {
+            let params = self
+                .parameters
+                .iter()
+                .map(|p| {
+                    let mut f = vec![("name", p.name.as_str().into()), ("believed", p.believed.as_str().into())];
+                    if let Some(e) = &p.equals {
+                        f.push(("equals", e.clone()));
+                    }
+                    if let Some(r) = &p.rank_by {
+                        f.push(("rank_by", r.as_str().into()));
+                    }
+                    Value::map(f)
+                })
+                .collect();
+            m.insert("parameters".into(), Value::List(params));
+        }
+        v
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
+        let mut parameters = Vec::new();
+        for p in v.get("parameters").and_then(Value::as_list).unwrap_or(&[]) {
+            parameters.push(ActionParam { name: req_str(p, "name")?, believed: req_str(p, "believed")?, equals: p.get("equals").cloned(), rank_by: p.get("rank_by").and_then(Value::as_str).map(str::to_string) });
+        }
         Ok(AgentActionDef {
+            parameters,
             id: req_str(v, "id")?,
             preconditions: state(v, "preconditions")?,
             predicted_effects: state(v, "predicted_effects")?,
@@ -116,6 +179,7 @@ impl AgentActionDef {
             duration_ticks: int(v, "duration_ticks", 1),
             required_capabilities: strings(v, "required_capabilities").into_iter().collect(),
             required_reservations: strings(v, "required_reservations"),
+            
             interruptible: v.get("interruptible").and_then(Value::as_bool).unwrap_or(true),
         })
     }
@@ -231,18 +295,93 @@ pub struct ContentIssue {
     pub message: String,
 }
 
+fn source_value(s: &PerceptionSource) -> Value {
+    match s {
+        PerceptionSource::EventSubject => Value::map([("event_subject", true.into())]),
+        PerceptionSource::Payload(p) => Value::map([("payload", p.as_str().into())]),
+        PerceptionSource::Literal(v) => Value::map([("value", v.clone())]),
+    }
+}
+
+fn source_from(v: Option<&Value>, what: &str) -> Result<PerceptionSource> {
+    let v = v.ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("a perception rule needs {what}")))?;
+    if let Some(p) = v.get("payload").and_then(Value::as_str) {
+        Ok(PerceptionSource::Payload(p.into()))
+    } else if let Some(x) = v.get("value") {
+        Ok(PerceptionSource::Literal(x.clone()))
+    } else if v.get("event_subject").is_some() {
+        Ok(PerceptionSource::EventSubject)
+    } else {
+        Err(NexusError::new(ErrorCode::InvalidSchema, format!("{what} is one of payload, value or event_subject")))
+    }
+}
+
+/// A sensor rule in the package format (spec 8).
+pub fn perception_to_value(r: &PerceptionRule) -> Value {
+    Value::map([
+        ("id", r.id.as_str().into()),
+        ("event_type", r.event_type.as_str().into()),
+        ("subject", source_value(&r.subject)),
+        ("predicate", source_value(&r.predicate)),
+        ("value", source_value(&r.value)),
+        ("confidence", r.confidence.into()),
+        ("confidence_from", r.confidence_from.as_deref().map_or(Value::Null, Value::from)),
+        (
+            "recipients",
+            match &r.recipients {
+                PerceptionRecipients::Visible => "visible".into(),
+                PerceptionRecipients::Payload(p) => Value::map([("payload", p.as_str().into())]),
+            },
+        ),
+        ("expires_after", r.expires_after.map_or(Value::Null, Value::from)),
+        ("evidence_fields", Value::List(r.evidence_fields.iter().map(|f| f.as_str().into()).collect())),
+    ])
+}
+
+pub fn perception_from_value(v: &Value) -> Result<PerceptionRule> {
+    let recipients = match v.get("recipients") {
+        None => PerceptionRecipients::Visible,
+        Some(Value::Str(s)) if s == "visible" => PerceptionRecipients::Visible,
+        Some(r) => PerceptionRecipients::Payload(
+            r.get("payload").and_then(Value::as_str).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "recipients is visible or {payload: path}"))?.into(),
+        ),
+    };
+    Ok(PerceptionRule {
+        id: req_str(v, "id")?,
+        event_type: req_str(v, "event_type")?,
+        subject: source_from(v.get("subject"), "subject")?,
+        predicate: source_from(v.get("predicate"), "predicate")?,
+        value: source_from(v.get("value"), "value")?,
+        confidence: int(v, "confidence", 1000),
+        confidence_from: v.get("confidence_from").and_then(Value::as_str).map(str::to_string),
+        recipients,
+        expires_after: v.get("expires_after").and_then(Value::as_int),
+        evidence_fields: strings(v, "evidence_fields"),
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentPackage {
     pub package_id: String,
     pub version: String,
     pub seed: u64,
     pub goal_hysteresis: i64,
+    /// Ticks a failed grounded action is left out of the agent's plans (spec 9). Written only when not the default.
+    pub failure_cooldown_ticks: i64,
     pub max_planning_expansions: u64,
     pub need_rules: Vec<NeedRule>,
     pub goals: Vec<GoalDef>,
     pub actions: Vec<AgentActionDef>,
     pub inference_rules: Vec<InferenceRule>,
     pub agents: Vec<AgentSpec>,
+    /// Archetype profiles (spec A6.1); written only when present.
+    pub profiles: Vec<ArchetypeProfile>,
+    /// Per-agent profile overrides: agent id -> profile id; written only when present.
+    pub profile_overrides: BTreeMap<String, String>,
+    /// Sensor rules added to the kernel's defaults (spec 8); written only when present.
+    pub perception_rules: Vec<PerceptionRule>,
+    /// Per-action failure cooldowns, overriding `failure_cooldown_ticks` (action id -> ticks; 0 retries at once).
+    pub action_failure_cooldowns: BTreeMap<String, i64>,
 }
 
 impl AgentPackage {
@@ -253,17 +392,22 @@ impl AgentPackage {
             version: version.into(),
             seed,
             goal_hysteresis: defaults.goal_hysteresis,
+            failure_cooldown_ticks: defaults.failure_cooldown_ticks,
             max_planning_expansions: defaults.max_planning_expansions,
             need_rules: Vec::new(),
             goals: Vec::new(),
             actions: Vec::new(),
             inference_rules: Vec::new(),
             agents: Vec::new(),
+            profiles: Vec::new(),
+            profile_overrides: BTreeMap::new(),
+            perception_rules: Vec::new(),
+            action_failure_cooldowns: BTreeMap::new(),
         }
     }
 
     fn body(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("package_id", self.package_id.as_str().into()),
             ("version", self.version.as_str().into()),
             ("seed", (self.seed as i64).into()),
@@ -274,7 +418,35 @@ impl AgentPackage {
             ("actions", Value::List(self.actions.iter().map(AgentActionDef::to_value).collect())),
             ("inference_rules", Value::List(self.inference_rules.iter().map(InferenceRule::to_value).collect())),
             ("agents", Value::List(self.agents.iter().map(AgentSpec::to_value).collect())),
-        ])
+        ]);
+        if self.failure_cooldown_ticks != crate::kernel::DEFAULT_FAILURE_COOLDOWN {
+            if let Value::Map(m) = &mut v {
+                m.insert("failure_cooldown_ticks".into(), self.failure_cooldown_ticks.into());
+            }
+        }
+        if let Value::Map(m) = &mut v {
+            if !self.profiles.is_empty() {
+                let ps = self
+                    .profiles
+                    .iter()
+                    .map(|p| {
+                        let ids = |l: &[String]| Value::List(l.iter().map(|s| s.as_str().into()).collect());
+                        Value::map([("id", p.id.as_str().into()), ("goals", ids(&p.goals)), ("actions", ids(&p.actions))])
+                    })
+                    .collect();
+                m.insert("profiles".into(), Value::List(ps));
+            }
+            if !self.action_failure_cooldowns.is_empty() {
+                m.insert("action_failure_cooldowns".into(), Value::Map(self.action_failure_cooldowns.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect()));
+            }
+            if !self.perception_rules.is_empty() {
+                m.insert("perception_rules".into(), Value::List(self.perception_rules.iter().map(perception_to_value).collect()));
+            }
+            if !self.profile_overrides.is_empty() {
+                m.insert("profile_overrides".into(), Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect()));
+            }
+        }
+        v
     }
 
     pub fn package_hash(&self) -> String {
@@ -304,12 +476,28 @@ impl AgentPackage {
             version: req_str(v, "version")?,
             seed: int(v, "seed", 0).max(0) as u64,
             goal_hysteresis: int(v, "goal_hysteresis", defaults.goal_hysteresis),
+            failure_cooldown_ticks: int(v, "failure_cooldown_ticks", defaults.failure_cooldown_ticks).max(0),
             max_planning_expansions: int(v, "max_planning_expansions", defaults.max_planning_expansions as i64).max(1) as u64,
             need_rules: section("need_rules").iter().map(NeedRule::from_value).collect::<Result<_>>()?,
             goals: section("goals").iter().map(GoalDef::from_value).collect::<Result<_>>()?,
             actions: section("actions").iter().map(AgentActionDef::from_value).collect::<Result<_>>()?,
             inference_rules: section("inference_rules").iter().map(InferenceRule::from_value).collect::<Result<_>>()?,
             agents: section("agents").iter().map(AgentSpec::from_value).collect::<Result<_>>()?,
+            profiles: section("profiles")
+                .iter()
+                .map(|p| Ok(ArchetypeProfile { id: req_str(p, "id")?, goals: strings(p, "goals"), actions: strings(p, "actions") }))
+                .collect::<Result<_>>()?,
+            perception_rules: section("perception_rules").iter().map(perception_from_value).collect::<Result<_>>()?,
+            action_failure_cooldowns: v
+                .get("action_failure_cooldowns")
+                .and_then(Value::as_map)
+                .map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|t| (k.clone(), t.max(0)))).collect())
+                .unwrap_or_default(),
+            profile_overrides: v
+                .get("profile_overrides")
+                .and_then(Value::as_map)
+                .map(|m| m.iter().filter_map(|(a, p)| p.as_str().map(|p| (a.clone(), p.to_string()))).collect())
+                .unwrap_or_default(),
         };
         if let Some(stored) = v.get("package_hash").and_then(Value::as_str) {
             if stored != pkg.package_hash() {
@@ -347,12 +535,37 @@ impl AgentPackage {
             }
         }
         // A fact can become true for an agent if some action predicts it, some rule infers it, or the planner supplies it.
+        // A key with a parameter subject (`{target}.open`) is matched by predicate alone: any subject will do.
+        let matches = |key: &str, subject: &str, predicate: &str| match split_fact(key) {
+            Some((s, p)) if s.starts_with('{') => p == predicate,
+            Some((s, p)) => s == subject && p == predicate,
+            None => false,
+        };
         let produced = |key: &str, value: &Value| {
             key == "agent.location"
-                || self.actions.iter().any(|a| a.predicted_effects.get(key) == Some(value))
-                || self.inference_rules.iter().any(|r| format!("{}.{}", r.output_subject, r.output_predicate) == key && &r.output_value == value)
+                || self.actions.iter().any(|a| a.predicted_effects.iter().any(|(k, v)| v == value && (k == key || split_fact(k).map_or(false, |(s, p)| matches(key, s, p)))))
+                || self.inference_rules.iter().any(|r| matches(key, &r.output_subject, &r.output_predicate) && &r.output_value == value)
+                // A sensor can teach it: a perception rule with this predicate and this value (or a value taken from
+                // the event, which may be it).
+                || self.perception_rules.iter().any(|r| {
+                    let pred_ok = match &r.predicate {
+                        PerceptionSource::Literal(Value::Str(p)) => match split_fact(key) { Some((_, kp)) => kp == p, None => false },
+                        PerceptionSource::Literal(_) => false,
+                        _ => true,
+                    };
+                    let subj_ok = match (&r.subject, split_fact(key)) {
+                        (PerceptionSource::Literal(Value::Str(sub)), Some((ks, _))) => ks.starts_with('{') || ks == sub,
+                        (PerceptionSource::Literal(_), _) => false,
+                        _ => true,
+                    };
+                    let value_ok = match &r.value {
+                        PerceptionSource::Literal(v) => v == value,
+                        _ => true,
+                    };
+                    pred_ok && subj_ok && value_ok
+                })
         };
-        let believed = |key: &str, value: &Value| self.agents.iter().any(|a| a.beliefs.iter().any(|b| format!("{}.{}", b.subject, b.predicate) == key && &b.value == value));
+        let believed = |key: &str, value: &Value| self.agents.iter().any(|a| a.beliefs.iter().any(|b| matches(key, &b.subject, &b.predicate) && &b.value == value));
         for g in &self.goals {
             let path = format!("goals/{}", g.id);
             if g.desired_state.is_empty() {
@@ -415,6 +628,22 @@ impl AgentPackage {
                 issue(true, format!("inference_rules/{}", r.id), "confidence must be between 0 and 1000".into());
             }
         }
+        for p in &self.profiles {
+            for g in p.goals.iter().filter(|g| !self.goals.iter().any(|d| &d.id == *g)) {
+                issue(true, format!("profiles/{}", p.id), format!("names goal {g}, which is not defined"));
+            }
+            for x in p.actions.iter().filter(|x| !self.actions.iter().any(|d| &d.id == *x)) {
+                issue(true, format!("profiles/{}", p.id), format!("names action {x}, which is not defined"));
+            }
+        }
+        for (agent, profile) in &self.profile_overrides {
+            if !self.agents.iter().any(|a| &a.id == agent) {
+                issue(true, format!("profile_overrides/{agent}"), "names an agent that is not defined".into());
+            }
+            if !self.profiles.iter().any(|p| &p.id == profile) {
+                issue(true, format!("profile_overrides/{agent}"), format!("names profile {profile}, which is not defined"));
+            }
+        }
         for a in &self.agents {
             for (need, value) in &a.needs {
                 if !(0..=1000).contains(value) {
@@ -433,6 +662,7 @@ impl AgentPackage {
         }
         let mut cfg = KernelConfig::new(&self.package_id, self.seed);
         cfg.goal_hysteresis = self.goal_hysteresis;
+        cfg.failure_cooldown_ticks = self.failure_cooldown_ticks;
         cfg.max_planning_expansions = self.max_planning_expansions;
         cfg.max_agents = cfg.max_agents.max(self.agents.len());
         cfg.max_queue_depth = cfg.max_queue_depth.max(self.agents.iter().map(|a| a.beliefs.len()).sum::<usize>() + 64);
@@ -441,6 +671,10 @@ impl AgentPackage {
         kernel.goals = self.goals.clone();
         kernel.actions = self.actions.clone();
         kernel.inference_rules = self.inference_rules.clone();
+        kernel.profiles = self.profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
+        kernel.profile_overrides = self.profile_overrides.clone();
+        kernel.perception_rules.extend(self.perception_rules.iter().cloned());
+        kernel.action_failure_cooldowns = self.action_failure_cooldowns.clone();
         for spec in &self.agents {
             kernel.create_agent(spec.record())?;
             for b in &spec.beliefs {
@@ -452,7 +686,7 @@ impl AgentPackage {
                     tick: 0,
                     source: INITIAL_BELIEF_SOURCE.into(),
                     confidence: b.confidence,
-                    expiry_tick: None,
+                    expiry_tick: None, evidence: nexus::Value::Null
                 })?;
             }
         }

@@ -14,6 +14,9 @@ pub struct Observation {
     pub source: String,
     pub confidence: i64, // 0..=1000
     pub expiry_tick: Option<Tick>,
+    /// Where this observation came from, for explanations (spec 8 provenance, 19): the event, channel or
+    /// informant behind it, as the sensor recorded them. `Null` when nothing is known beyond `source`.
+    pub evidence: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,11 +29,14 @@ pub struct Belief {
     pub updated_tick: Tick,
     pub expiry_tick: Option<Tick>,
     pub inferred: bool,
+    /// Evidence of the observation that last set or confirmed the value (`Null` if none was recorded).
+    pub evidence: Value,
 }
 
 impl Belief {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        // `evidence` is written only when present, so existing snapshots keep their hash.
+        let mut v = Value::map([
             ("subject", self.subject.as_str().into()),
             ("predicate", self.predicate.as_str().into()),
             ("value", self.value.clone()),
@@ -39,7 +45,13 @@ impl Belief {
             ("updated_tick", self.updated_tick.into()),
             ("expiry_tick", self.expiry_tick.map_or(Value::Null, Value::from)),
             ("inferred", self.inferred.into()),
-        ])
+        ]);
+        if self.evidence != Value::Null {
+            if let Value::Map(m) = &mut v {
+                m.insert("evidence".into(), self.evidence.clone());
+            }
+        }
+        v
     }
 }
 
@@ -91,6 +103,9 @@ impl BeliefStore {
                 b.updated_tick = obs.tick;
                 b.expiry_tick = obs.expiry_tick;
                 b.inferred = false;
+                if obs.evidence != Value::Null {
+                    b.evidence = obs.evidence.clone();
+                }
             }
             Some(b) => {
                 // Conflicting evidence: replace when new evidence has >= confidence or newer tick with equal confidence
@@ -101,6 +116,7 @@ impl BeliefStore {
                     b.updated_tick = obs.tick;
                     b.expiry_tick = obs.expiry_tick;
                     b.inferred = false;
+                    b.evidence = obs.evidence.clone();
                 }
             }
             None => {
@@ -115,6 +131,7 @@ impl BeliefStore {
                         updated_tick: obs.tick,
                         expiry_tick: obs.expiry_tick,
                         inferred: false,
+                        evidence: obs.evidence.clone(),
                     },
                 );
             }
@@ -189,6 +206,7 @@ impl BeliefStore {
                             predicate: r.output_predicate.clone(),
                             value: r.output_value.clone(),
                             confidence: derived_conf,
+                            evidence: Value::map([("inferred_by", prov.as_str().into())]),
                             sources: BTreeSet::from([prov]),
                             updated_tick: tick,
                             expiry_tick: None,
@@ -202,6 +220,33 @@ impl BeliefStore {
     }
 
     /// Converts beliefs to a flat symbolic map (`subject.predicate -> value`) for GOAP planning.
+    /// Subjects for which a belief about `predicate` is held (with exactly `equals`, if given), in canonical order.
+    /// An unknown value never counts as a candidate.
+    pub fn subjects_with(&self, predicate: &str, equals: Option<&Value>) -> Vec<String> {
+        self.beliefs
+            .iter()
+            .filter(|((_, p), b)| p == predicate && b.value != Value::Unknown && equals.map_or(true, |e| &b.value == e))
+            .map(|((s, _), _)| s.clone())
+            .collect()
+    }
+
+    /// A belief as an explanation cites it: `subject.predicate`, value, confidence, tick and evidence. An unheld
+    /// belief is cited as unknown, so an explanation can say the actor did not know.
+    pub fn cite(&self, key: &str) -> Value {
+        let found = key.rsplit_once('.').and_then(|(s, p)| self.beliefs.get(&(s.to_string(), p.to_string())));
+        match found {
+            Some(b) => Value::map([
+                ("belief", key.into()),
+                ("value", b.value.clone()),
+                ("confidence", b.confidence.into()),
+                ("updated_tick", b.updated_tick.into()),
+                ("sources", Value::List(b.sources.iter().map(|x| x.as_str().into()).collect())),
+                ("evidence", b.evidence.clone()),
+            ]),
+            None => Value::map([("belief", key.into()), ("value", Value::Unknown)]),
+        }
+    }
+
     pub fn to_symbolic_state(&self) -> BTreeMap<String, Value> {
         self.beliefs
             .iter()
@@ -249,6 +294,7 @@ impl BeliefStore {
                         updated_tick,
                         expiry_tick,
                         inferred,
+                        evidence: item.get("evidence").cloned().unwrap_or(Value::Null),
                     },
                 );
             }
@@ -261,5 +307,128 @@ impl BeliefStore {
             }
         }
         bs
+    }
+}
+
+/// Where a perception rule takes a value from (spec 8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PerceptionSource {
+    /// The event's subject.
+    EventSubject,
+    /// A payload field; a dotted path reads nested maps. A missing field means the rule does not apply.
+    Payload(String),
+    /// A fixed value.
+    Literal(Value),
+}
+
+/// Who perceives an event (spec 5.3 step 3, 8). Visibility always applies: an agent outside an event's
+/// `visible_to` never perceives it, whatever the rule says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PerceptionRecipients {
+    /// Every agent permitted by the event's visibility.
+    Visible,
+    /// The agents named by a payload field (one id or a list), within the event's visibility.
+    Payload(String),
+}
+
+/// A sensor rule: turns a provider event into an observation for each recipient (spec 8: sensor providers for
+/// direct perception, messages, public information). The kernel applies every matching rule to every polled event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PerceptionRule {
+    pub id: String,
+    /// Event type to match; `*` matches every type.
+    pub event_type: String,
+    pub subject: PerceptionSource,
+    /// The predicate learned; a fixed name is `Literal`. A source that is not text means the rule does not apply.
+    pub predicate: PerceptionSource,
+    pub value: PerceptionSource,
+    /// Confidence 0..=1000, used when `confidence_from` is absent or does not hold an integer.
+    pub confidence: i64,
+    /// Optional payload path holding the confidence (for a world that already grades what an observer learned).
+    pub confidence_from: Option<String>,
+    pub recipients: PerceptionRecipients,
+    /// Ticks until the observation expires, if it should.
+    pub expires_after: Option<Tick>,
+    /// Payload paths copied into the observation's evidence, beside the event type and the rule id, so an
+    /// explanation can say what was seen and who passed it on.
+    pub evidence_fields: Vec<String>,
+}
+
+impl PerceptionRule {
+    /// The reference graph world's sensor: any event whose payload carries `open` tells every permitted agent
+    /// whether the event's subject is open.
+    pub fn reference_open() -> PerceptionRule {
+        PerceptionRule {
+            id: "perception:reference_open".into(),
+            event_type: "*".into(),
+            subject: PerceptionSource::EventSubject,
+            predicate: PerceptionSource::Literal("open".into()),
+            value: PerceptionSource::Payload("open".into()),
+            confidence: 1000,
+            confidence_from: None,
+            recipients: PerceptionRecipients::Visible,
+            expires_after: None,
+            evidence_fields: vec![],
+        }
+    }
+
+    fn read(src: &PerceptionSource, subject: &str, payload: &Value) -> Option<Value> {
+        match src {
+            PerceptionSource::EventSubject => Some(subject.into()),
+            PerceptionSource::Literal(v) => Some(v.clone()),
+            PerceptionSource::Payload(path) => path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).cloned(),
+        }
+    }
+
+    /// The observations this rule produces for one event. `visible` is the set of agents the event may reach.
+    pub fn observe(&self, event_type: &str, subject: &str, payload: &Value, visible: &[String], tick: Tick, source: &str) -> Vec<Observation> {
+        if self.event_type != "*" && self.event_type != event_type {
+            return Vec::new();
+        }
+        let (Some(subj), Some(value)) = (Self::read(&self.subject, subject, payload), Self::read(&self.value, subject, payload)) else {
+            return Vec::new();
+        };
+        let Some(subj) = subj.as_str().map(str::to_string) else { return Vec::new() };
+        let Some(predicate) = Self::read(&self.predicate, subject, payload).and_then(|p| p.as_str().map(str::to_string)) else {
+            return Vec::new();
+        };
+        let confidence = self
+            .confidence_from
+            .as_ref()
+            .and_then(|path| path.split('.').try_fold(payload, |cur, seg| cur.get(seg)))
+            .and_then(Value::as_int)
+            .unwrap_or(self.confidence);
+        let recipients: Vec<String> = match &self.recipients {
+            PerceptionRecipients::Visible => visible.to_vec(),
+            PerceptionRecipients::Payload(path) => {
+                let named: Vec<String> = match path.split('.').try_fold(payload, |cur, seg| cur.get(seg)) {
+                    Some(Value::Str(s)) => vec![s.clone()],
+                    Some(Value::List(l)) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                    _ => Vec::new(),
+                };
+                named.into_iter().filter(|r| visible.contains(r)).collect()
+            }
+        };
+        let mut evidence = BTreeMap::from([("event_type".to_string(), Value::from(event_type)), ("rule".to_string(), Value::from(self.id.as_str()))]);
+        for path in &self.evidence_fields {
+            if let Some(v) = path.split('.').try_fold(payload, |cur, seg| cur.get(seg)) {
+                evidence.insert(path.clone(), v.clone());
+            }
+        }
+        let evidence = Value::Map(evidence);
+        recipients
+            .into_iter()
+            .map(|r| Observation {
+                evidence: evidence.clone(),
+                recipient: r,
+                subject: subj.clone(),
+                predicate: predicate.clone(),
+                value: value.clone(),
+                tick,
+                source: source.to_string(),
+                confidence: confidence.clamp(0, 1000),
+                expiry_tick: self.expires_after.map(|e| tick + e)
+            })
+            .collect()
     }
 }

@@ -45,6 +45,8 @@ fn v001_to_v004_headless_observation_and_authority() {
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
+    eligibility: Default::default(),
+    terms: vec![],
     });
     obs_k.actions.push(AgentActionDef {
         id: "walk_dest".into(),
@@ -54,6 +56,7 @@ fn v001_to_v004_headless_observation_and_authority() {
         duration_ticks: 1,
         required_capabilities: BTreeSet::from(["walk".into()]),
         required_reservations: vec![],
+        parameters: vec![],
         interruptible: true,
     });
     obs_k.start().unwrap();
@@ -77,7 +80,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
         tick: 1,
         source: "direct".into(),
         confidence: 800,
-        expiry_tick: None,
+        expiry_tick: None, evidence: nexus::Value::Null
     });
     // Cycle-safe inference: running twice does not inflate confidence
     let rule = InferenceRule {
@@ -106,6 +109,8 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
+    eligibility: Default::default(),
+    terms: vec![],
     };
     let actions = vec![
         AgentActionDef {
@@ -116,6 +121,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
             duration_ticks: 5,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -126,6 +132,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
             duration_ticks: 2,
             required_capabilities: BTreeSet::from(["travel".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -136,6 +143,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
     ];
@@ -294,7 +302,7 @@ fn v014_to_v021_replay_gap_isolation_clock_portability_backpressure() {
     assert!(k.inspect().failed_providers.contains(&"w_bad".to_string()));
 
     // V-021: Bounded queue enforces backpressure
-    let mk_obs = |n: i64| Observation { recipient: "agent:1".into(), subject: "s".into(), predicate: "p".into(), value: n.into(), tick: 3, source: "x".into(), confidence: 500, expiry_tick: None };
+    let mk_obs = |n: i64| Observation { recipient: "agent:1".into(), subject: "s".into(), predicate: "p".into(), value: n.into(), tick: 3, source: "x".into(), confidence: 500, expiry_tick: None, evidence: nexus::Value::Null };
     k.push_observation(mk_obs(1)).unwrap();
     k.push_observation(mk_obs(2)).unwrap();
     assert_eq!(k.push_observation(mk_obs(3)).unwrap_err().code, ErrorCode::WorkLimitReached);
@@ -439,7 +447,7 @@ fn phase4_autonomous_loop_edict_oracle_animus() {
         tick: world.tick(),
         source: "edict".into(),
         confidence: 1000,
-        expiry_tick: None,
+        expiry_tick: None, evidence: nexus::Value::Null
     }).unwrap();
     kernel.step(1, 10).unwrap();
 
@@ -575,7 +583,7 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
         tick: 0,
         source: "direct".into(),
         confidence: 900,
-        expiry_tick: None,
+        expiry_tick: None, evidence: nexus::Value::Null
     })
     .unwrap();
     let t_keep = k.schedule_event(2, 10, "check", "agent:1");

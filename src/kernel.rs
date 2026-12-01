@@ -6,10 +6,10 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{BeliefStore, InferenceRule, Observation};
+use crate::beliefs::{BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::fidelity::{ExecutionLease, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
-use crate::motivation::{plan_for_agent, select_goal, ActivePlan, AgentActionDef, GoalDef, NeedRule};
+use crate::motivation::{plan_for_agent, select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
 use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
@@ -32,6 +32,9 @@ pub struct KernelConfig {
     pub max_queue_depth: usize,
     pub min_fidelity_residence_ticks: Tick,
     pub goal_hysteresis: i64,
+    /// Spec 9 (failure cooldowns) and 10.3: after an action fails, the agent does not choose that same grounded
+    /// action (the same action on the same targets) again for this many ticks. 0 disables it.
+    pub failure_cooldown_ticks: Tick,
 }
 
 impl KernelConfig {
@@ -48,6 +51,7 @@ impl KernelConfig {
             max_queue_depth: 1024,
             min_fidelity_residence_ticks: 0,
             goal_hysteresis: 50,
+            failure_cooldown_ticks: DEFAULT_FAILURE_COOLDOWN,
         }
     }
 }
@@ -174,6 +178,16 @@ pub struct ScheduledEvent {
 }
 
 /// The persistent autonomous agent middleware kernel (spec 5).
+/// Most intent explanations kept (oldest dropped first).
+pub const MAX_INTENT_BASIS: usize = 1024;
+
+fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key).and_then(Value::as_list).unwrap_or(&[])
+}
+
+/// Default ticks before an agent retries an action that failed on the same targets.
+pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
+
 pub struct AnimusKernel {
     pub cfg: KernelConfig,
     pub state: InstanceState,
@@ -196,6 +210,27 @@ pub struct AnimusKernel {
     pub goals: Vec<GoalDef>,
     pub actions: Vec<AgentActionDef>,
     pub inference_rules: Vec<InferenceRule>,
+    /// Sensor rules that turn provider events into observations (spec 8). Starts with the reference graph
+    /// world's `open` sensor; a host replaces or extends the list for its own world.
+    pub perception_rules: Vec<PerceptionRule>,
+    /// Archetype profiles: which goals and actions each kind of agent uses (spec A6.1). An agent whose archetype
+    /// has no profile uses every registered goal and action.
+    pub profiles: BTreeMap<String, ArchetypeProfile>,
+    /// Per-agent profile overrides: agent id -> profile id (spec A6.1).
+    pub profile_overrides: BTreeMap<String, String>,
+    /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Diagnostic only:
+    /// not part of the canonical state.
+    pub goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
+    /// Why each recent intent was issued: its goal with the utility terms, and every belief its target and
+    /// preconditions rested on, cited with evidence (spec 19). Diagnostic only; bounded by `MAX_INTENT_BASIS`.
+    pub intent_basis: BTreeMap<String, Value>,
+    intent_basis_order: VecDeque<String>,
+    /// The grounded plan step each outstanding intent carries out, until its outcome is applied.
+    intent_steps: BTreeMap<String, String>,
+    /// (agent, grounded step) -> the first tick the agent may choose that step again after it failed.
+    pub failure_cooldowns: BTreeMap<(String, String), Tick>,
+    /// Per-action overrides of `KernelConfig::failure_cooldown_ticks` (action id -> ticks).
+    pub action_failure_cooldowns: BTreeMap<String, Tick>,
     pub fidelity: FidelityManager,
     /// Durable operation journal: intent_id -> ActionIntent (spec 11, 17).
     pub intents: BTreeMap<String, ActionIntent>,
@@ -253,6 +288,15 @@ impl AnimusKernel {
             goals: Vec::new(),
             actions: Vec::new(),
             inference_rules: Vec::new(),
+            perception_rules: vec![PerceptionRule::reference_open()],
+            profiles: BTreeMap::new(),
+            profile_overrides: BTreeMap::new(),
+            goal_choices: BTreeMap::new(),
+            intent_basis: BTreeMap::new(),
+            intent_basis_order: VecDeque::new(),
+            intent_steps: BTreeMap::new(),
+            failure_cooldowns: BTreeMap::new(),
+            action_failure_cooldowns: BTreeMap::new(),
             fidelity: FidelityManager::new(min_res),
             intents: BTreeMap::new(),
             observation_proposals: Vec::new(),
@@ -698,23 +742,18 @@ impl AnimusKernel {
                         self.provider_cursors.insert(pid.clone(), last.sequence);
                         // 3. Deliver permitted observations to eligible agents (V-005).
                         for ev in events {
-                            let recipients: Vec<String> = match &ev.visible_to {
-                                Some(set) => set.iter().cloned().collect(),
+                            // Visibility bounds every sensor (V-005): only existing agents the event may reach.
+                            let visible: Vec<String> = match &ev.visible_to {
+                                Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
                                 None => self.agents.keys().cloned().collect(),
                             };
-                            for r in recipients {
-                                if let Some(open) = ev.payload.get("open") {
-                                    let _ = self.push_observation(Observation {
-                                        recipient: r,
-                                        subject: ev.subject.clone(),
-                                        predicate: "open".into(),
-                                        value: open.clone(),
-                                        tick: now,
-                                        source: pid.clone(),
-                                        confidence: 1000,
-                                        expiry_tick: None,
-                                    });
-                                }
+                            let observed: Vec<Observation> = self
+                                .perception_rules
+                                .iter()
+                                .flat_map(|rule| rule.observe(&ev.event_type, &ev.subject, &ev.payload, &visible, now, &pid))
+                                .collect();
+                            for obs in observed {
+                                let _ = self.push_observation(obs);
                             }
                         }
                     }
@@ -780,15 +819,40 @@ impl AnimusKernel {
             return Ok(());
         }
 
+        // Spec 11.2: a dispatched intent whose deadline has passed enters reconciliation; it is never re-sent blind.
+        let overdue: Vec<String> = self
+            .intents
+            .values()
+            .filter(|i| matches!(i.status, IntentStatus::Dispatched | IntentStatus::Running) && i.deadline_tick.map_or(false, |d| now > d))
+            .map(|i| i.intent_id.clone())
+            .collect();
+        for id in overdue {
+            let agent = {
+                let i = self.intents.get_mut(&id).expect("listed above");
+                i.status = IntentStatus::Reconciling;
+                i.agent_id.clone()
+            };
+            self.record_event(&agent, "intent.timeout", &id, "DEADLINE");
+        }
+
         // 7-9. Evaluate due agents, select goals, plan from beliefs, and dispatch (or propose in Observation mode).
         for aid in agent_ids {
             let due = self.agents.get(&aid).map_or(false, |a| now >= a.next_decision_tick);
             if !due || self.goals.is_empty() {
                 continue;
             }
+            // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
+            // an unknown outcome it issues no other; it never sends the same plan step twice.
+            let awaiting_outcome = self.intents.values().any(|i| i.agent_id == aid && !i.status.is_terminal());
+            let (goals, actions) = self.profile_for(&aid);
+            if goals.is_empty() {
+                continue;
+            }
             let chosen_goal = {
                 let a = &self.agents[&aid];
-                select_goal(a, &self.goals, now, self.cfg.goal_hysteresis).cloned()
+                let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
+                self.goal_choices.insert(aid.clone(), goals.iter().map(|g| g.breakdown(a, &bs)).collect());
+                select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis).cloned()
             };
             let Some(goal) = chosen_goal else { continue };
             if let Some(a) = self.agents.get_mut(&aid) {
@@ -802,15 +866,21 @@ impl AnimusKernel {
                 .plans
                 .get(&aid)
                 .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
-            if needs_plan && !self.actions.is_empty() {
+            if needs_plan && !actions.is_empty() {
                 let a = &self.agents[&aid];
                 let bs = &self.beliefs[&aid];
-                if let Ok(Ok(plan)) = plan_for_agent(a, bs, &goal, &self.actions, self.cfg.max_planning_expansions) {
+                let cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
+                if let Ok(Ok(plan)) = crate::motivation::plan_for_agent_excluding(a, bs, &goal, &actions, &cooling, self.cfg.max_planning_expansions) {
                     self.plans.insert(aid.clone(), plan);
                     self.record_event(&aid, "plan.generated", &goal.id, "GOAP");
                 }
             }
-            if let Some(action_id) = self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }) {
+            if awaiting_outcome {
+                continue;
+            }
+            if let Some(step) = self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }) {
+                // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
+                let (action_id, parameters) = crate::motivation::split_grounded(&step);
                 let epoch = self.fidelity.leases.get(&aid).map_or(1, |l| l.epoch);
                 let seq = self.next_intent_seq;
                 self.next_intent_seq += 1;
@@ -818,7 +888,7 @@ impl AnimusKernel {
                     intent_id: format!("intent.{seq}"),
                     agent_id: aid.clone(),
                     action_type: action_id,
-                    parameters: Value::Map(BTreeMap::new()),
+                    parameters,
                     requested_tick: now,
                     deadline_tick: Some(now + 100),
                     expected_revisions: BTreeMap::new(),
@@ -835,11 +905,87 @@ impl AnimusKernel {
                 } else if self.intents.len() < self.cfg.max_outstanding_requests {
                     let mut dispatched = intent;
                     dispatched.status = IntentStatus::Dispatched;
+                    let basis = self.basis_of(&aid, &step);
+                    self.intent_basis.insert(dispatched.intent_id.clone(), basis);
+                    self.intent_steps.insert(dispatched.intent_id.clone(), step.clone());
+                    self.intent_basis_order.push_back(dispatched.intent_id.clone());
+                    while self.intent_basis_order.len() > MAX_INTENT_BASIS {
+                        if let Some(old) = self.intent_basis_order.pop_front() {
+                            self.intent_basis.remove(&old);
+                        }
+                    }
                     self.intents.insert(dispatched.intent_id.clone(), dispatched);
                 }
             }
         }
         Ok(())
+    }
+
+    /// The basis of a grounded plan step for an agent: the goal, its terms, and the cited beliefs that the
+    /// step's target and preconditions rest on.
+    fn basis_of(&self, agent_id: &str, step: &str) -> Value {
+        let empty = BeliefStore::default();
+        let bs = self.beliefs.get(agent_id).unwrap_or(&empty);
+        let (action_id, params) = crate::motivation::split_grounded(step);
+        let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
+        let choice = self.goal_choices.get(agent_id).and_then(|c| c.iter().find(|b| b.goal_id == goal_id));
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(def) = self.actions.iter().find(|a| a.id == action_id) {
+            let subst = |text: &str| {
+                params.as_map().map_or(text.to_string(), |m| m.iter().fold(text.to_string(), |acc, (n, v)| acc.replace(&format!("{{{n}}}"), v.as_str().unwrap_or(""))))
+            };
+            for p in &def.parameters {
+                if let Some(target) = params.get(&p.name).and_then(Value::as_str) {
+                    keys.push(format!("{target}.{}", p.believed));
+                }
+            }
+            keys.extend(def.preconditions.keys().map(|k| subst(k)));
+        }
+        keys.sort();
+        keys.dedup();
+        Value::map([
+            ("agent", agent_id.into()),
+            ("action", action_id.as_str().into()),
+            ("parameters", params.clone()),
+            ("goal", goal_id.as_str().into()),
+            ("utility", choice.map_or(Value::Null, |c| c.utility.into())),
+            ("terms", choice.map_or(Value::List(vec![]), |c| Value::List(c.terms.iter().map(|(n, v)| Value::map([("term", n.as_str().into()), ("value", v.map_or(Value::Unknown, Value::Int))])).collect()))),
+            ("goal_beliefs", choice.map_or(Value::List(vec![]), |c| Value::List(c.beliefs.clone()))),
+            ("action_beliefs", Value::List(keys.iter().map(|k| bs.cite(k)).collect())),
+        ])
+    }
+
+    /// The goals and actions an agent uses: its override profile, else its archetype's, else everything registered.
+    pub fn profile_for(&self, agent_id: &str) -> (Vec<GoalDef>, Vec<AgentActionDef>) {
+        let profile = self
+            .profile_overrides
+            .get(agent_id)
+            .or_else(|| self.agents.get(agent_id).map(|a| &a.archetype))
+            .and_then(|pid| self.profiles.get(pid));
+        match profile {
+            None => (self.goals.clone(), self.actions.clone()),
+            Some(p) => (
+                self.goals.iter().filter(|g| p.goals.is_empty() || p.goals.contains(&g.id)).cloned().collect(),
+                self.actions.iter().filter(|a| p.actions.is_empty() || p.actions.contains(&a.id)).cloned().collect(),
+            ),
+        }
+    }
+
+    /// Hands newly dispatched intents to their executor (spec 11.2 Dispatched -> Running; spec 16 `al_poll` returns
+    /// executor intents). Each intent is handed over once, in intent-id order; the executor reports its terminal
+    /// result through `apply_outcome`, or the kernel reconciles it after its deadline.
+    pub fn take_dispatched(&mut self) -> Vec<ActionIntent> {
+        let mut out = Vec::new();
+        for i in self.intents.values_mut().filter(|i| i.status == IntentStatus::Dispatched) {
+            i.status = IntentStatus::Running;
+            out.push(i.clone());
+        }
+        out
+    }
+
+    /// Intents whose outcome is not yet known, for an executor or adapter to reconcile after a restore.
+    pub fn outstanding_intents(&self) -> Vec<&ActionIntent> {
+        self.intents.values().filter(|i| !i.status.is_terminal()).collect()
     }
 
     /// Submits a manual or adapter-driven intent through the durable operation journal.
@@ -870,6 +1016,16 @@ impl AnimusKernel {
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)))?;
         intent.status = outcome.status;
         let agent_id = intent.agent_id.clone();
+        let step = if outcome.status.is_terminal() { self.intent_steps.remove(&outcome.intent_id) } else { None };
+        if outcome.status == IntentStatus::Failed {
+            let action_id = crate::motivation::split_grounded(step.as_deref().unwrap_or("")).0;
+            let ticks = self.action_failure_cooldowns.get(&action_id).copied().unwrap_or(self.cfg.failure_cooldown_ticks);
+            if let Some(step) = step.filter(|_| ticks > 0) {
+                let until = self.tick + ticks;
+                self.failure_cooldowns.insert((agent_id.clone(), step.clone()), until);
+                self.record_event(&agent_id, "action.cooldown", &step, "FAILED");
+            }
+        }
         if outcome.status == IntentStatus::Committed {
             if let Some(plan) = self.plans.get_mut(&agent_id) {
                 plan.advance();
@@ -959,6 +1115,19 @@ impl AnimusKernel {
             ("state", self.canonical_state()),
             ("applied_outcomes", Value::List(self.applied_outcomes.iter().map(|s| s.as_str().into()).collect())),
             ("next_intent_seq", (self.next_intent_seq as i64).into()),
+            // Behaviour that must survive a save: refusals cooling down, and the plan step behind each open intent.
+            // The intent basis travels too, so an explanation reads the same after a load.
+            (
+                "failure_cooldowns",
+                Value::List(
+                    self.failure_cooldowns
+                        .iter()
+                        .map(|((agent, step), until)| Value::map([("agent", agent.as_str().into()), ("step", step.as_str().into()), ("until", (*until).into())]))
+                        .collect(),
+                ),
+            ),
+            ("intent_steps", Value::Map(self.intent_steps.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect())),
+            ("intent_basis", Value::List(self.intent_basis_order.iter().filter_map(|id| self.intent_basis.get(id).map(|b| Value::map([("intent", id.as_str().into()), ("basis", b.clone())]))).collect())),
         ]);
         let checksum = json::hash(&body);
         Value::map([("body", body), ("checksum", checksum.as_str().into())])
@@ -985,6 +1154,20 @@ impl AnimusKernel {
         }
         let st = req(&body, "state")?;
         self.tick = req_int(st, "tick")?;
+        // Additions to schema 1; a snapshot without them restores them empty.
+        self.failure_cooldowns = list_of(&body, "failure_cooldowns")
+            .iter()
+            .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
+            .collect();
+        self.intent_steps = body.get("intent_steps").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default();
+        self.intent_basis.clear();
+        self.intent_basis_order.clear();
+        for b in list_of(&body, "intent_basis") {
+            if let (Some(id), Some(basis)) = (b.get("intent").and_then(Value::as_str), b.get("basis")) {
+                self.intent_basis.insert(id.to_string(), basis.clone());
+                self.intent_basis_order.push_back(id.to_string());
+            }
+        }
         self.next_intent_seq = req_int(&body, "next_intent_seq")? as u64;
         self.applied_outcomes = body
             .get("applied_outcomes")

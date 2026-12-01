@@ -51,6 +51,8 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
         min_commitment_ticks: 5,
         interruptible: true,
         need_trigger: Some(("hunger".into(), 400)),
+    eligibility: Default::default(),
+    terms: vec![],
     });
     kernel.actions = vec![
         AgentActionDef {
@@ -61,6 +63,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             duration_ticks: 2,
             required_capabilities: BTreeSet::from(["travel".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -71,6 +74,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["trade".into()]),
             required_reservations: vec!["market.food".into()],
+            parameters: vec![],
             interruptible: false,
         },
         AgentActionDef {
@@ -81,6 +85,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             duration_ticks: 3,
             required_capabilities: BTreeSet::from(["gather".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
     ];
@@ -94,7 +99,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
         a.memberships.insert(format!("group:{}", (i % 3) + 1));
         kernel.create_agent(a)?;
         // Initial beliefs: settlement->market open, market & forest have food
-        kernel.push_observation(Observation {
+        kernel.push_observation(Observation { evidence: nexus::Value::Null,
             recipient: format!("agent:{i}"),
             subject: "route:settlement>market".into(),
             predicate: "open".into(),
@@ -104,7 +109,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             confidence: 1000,
             expiry_tick: None,
         })?;
-        kernel.push_observation(Observation {
+        kernel.push_observation(Observation { evidence: nexus::Value::Null,
             recipient: format!("agent:{i}"),
             subject: "market".into(),
             predicate: "has_food".into(),
@@ -114,7 +119,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             confidence: 1000,
             expiry_tick: None,
         })?;
-        kernel.push_observation(Observation {
+        kernel.push_observation(Observation { evidence: nexus::Value::Null,
             recipient: format!("agent:{i}"),
             subject: "forest".into(),
             predicate: "has_food".into(),
@@ -141,7 +146,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
         tick: kernel.tick(),
         source: "scout".into(),
         confidence: 1000,
-        expiry_tick: None,
+        expiry_tick: None, evidence: nexus::Value::Null
     })?;
     kernel.step(3, 100)?;
     // Informed agent:1 replans to forest; uninformed agent:2 retains prior belief/plan!
