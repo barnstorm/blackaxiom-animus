@@ -137,6 +137,32 @@ impl AgentRecord {
     }
 
     pub fn to_value(&self) -> Value {
+        let mut v = self.base_value();
+        // Written only when it is not the usual state, so existing snapshots keep their hash.
+        let lifecycle = match self.lifecycle {
+            AgentLifecycle::Active => None,
+            AgentLifecycle::Suspended => Some("suspended"),
+            AgentLifecycle::Migrating => Some("migrating"),
+            AgentLifecycle::Retired => Some("retired"),
+        };
+        if let Value::Map(m) = &mut v {
+            if let Some(l) = lifecycle {
+                m.insert("lifecycle".into(), l.into());
+            }
+            if self.goal_since_tick != 0 {
+                m.insert("goal_since_tick".into(), self.goal_since_tick.into());
+            }
+            if self.fidelity_since_tick != 0 {
+                m.insert("fidelity_since_tick".into(), self.fidelity_since_tick.into());
+            }
+            if self.fidelity_pinned {
+                m.insert("fidelity_pinned".into(), true.into());
+            }
+        }
+        v
+    }
+
+    fn base_value(&self) -> Value {
         Value::map([
             ("agent_id", self.agent_id.as_str().into()),
             ("archetype", self.archetype.as_str().into()),

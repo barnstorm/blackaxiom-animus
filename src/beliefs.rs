@@ -68,6 +68,76 @@ pub struct InferenceRule {
     pub confidence_factor: i64,
 }
 
+/// How fast a kind of belief fades when nothing confirms it (spec 8: confidence decay). The most specific rule
+/// that matches a belief applies: archetype and predicate, then predicate alone, then archetype alone, then `*`.
+/// `per_tick: 0` means the belief never fades, which is how a grudge outlasts a sighting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeliefDecayRule {
+    pub id: String,
+    /// The predicate this rule covers; `*` covers every predicate.
+    pub predicate: String,
+    /// Only agents of this archetype, if given.
+    pub archetype: Option<String>,
+    /// Confidence lost each tick (0..=1000).
+    pub per_tick: i64,
+    /// The belief is forgotten once its confidence is at or below this (0..=1000).
+    pub forget_at: i64,
+}
+
+impl BeliefDecayRule {
+    fn rank(&self, archetype: &str, predicate: &str) -> Option<u8> {
+        let p = if self.predicate == predicate {
+            2
+        } else if self.predicate == "*" {
+            0
+        } else {
+            return None;
+        };
+        let a = match &self.archetype {
+            Some(a) if a == archetype => 1,
+            Some(_) => return None,
+            None => 0,
+        };
+        Some(p + a)
+    }
+
+    /// The rule that governs `predicate` for an agent of `archetype`; the first listed wins a tie.
+    pub fn select<'a>(rules: &'a [BeliefDecayRule], archetype: &str, predicate: &str) -> Option<&'a BeliefDecayRule> {
+        let mut best: Option<(u8, &BeliefDecayRule)> = None;
+        for r in rules {
+            if let Some(rank) = r.rank(archetype, predicate) {
+                if best.map_or(true, |(b, _)| rank > b) {
+                    best = Some((rank, r));
+                }
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut v = Value::map([
+            ("id", self.id.as_str().into()),
+            ("predicate", self.predicate.as_str().into()),
+            ("per_tick", self.per_tick.into()),
+            ("forget_at", self.forget_at.into()),
+        ]);
+        if let (Some(a), Value::Map(m)) = (&self.archetype, &mut v) {
+            m.insert("archetype".into(), a.as_str().into());
+        }
+        v
+    }
+
+    pub fn from_value(v: &Value) -> nexus::Result<Self> {
+        Ok(BeliefDecayRule {
+            id: nexus::message::req_str(v, "id")?,
+            predicate: v.get("predicate").and_then(Value::as_str).unwrap_or("*").to_string(),
+            archetype: v.get("archetype").and_then(Value::as_str).map(str::to_string),
+            per_tick: nexus::message::req_int(v, "per_tick")?,
+            forget_at: v.get("forget_at").and_then(Value::as_int).unwrap_or(0),
+        })
+    }
+}
+
 /// Per-agent belief store, bounded episodic memory, and relationship summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BeliefStore {
@@ -156,14 +226,30 @@ impl BeliefStore {
             .map_or(0, |b| b.confidence)
     }
 
-    /// Applies confidence decay and removes expired beliefs.
-    pub fn decay_and_expire(&mut self, tick: Tick, decay_per_step: i64) {
-        self.beliefs.retain(|_, b| b.expiry_tick.map_or(true, |exp| tick < exp));
-        if decay_per_step > 0 {
-            for b in self.beliefs.values_mut() {
-                b.confidence = (b.confidence - decay_per_step).max(0);
+    /// One tick of fading for an agent of `archetype` (spec 8): removes expired beliefs, lowers the confidence of
+    /// each observed belief by its decay rule, and forgets a belief that falls to its rule's floor. Returns the
+    /// fact keys (`subject.predicate`) that were removed, so plans resting on them can be invalidated. Inferred
+    /// beliefs are left alone (they stand on their premises), and so is a belief confirmed this tick.
+    pub fn fade(&mut self, tick: Tick, archetype: &str, rules: &[BeliefDecayRule]) -> Vec<String> {
+        let mut gone = Vec::new();
+        self.beliefs.retain(|(s, p), b| {
+            if b.expiry_tick.map_or(false, |exp| tick >= exp) {
+                gone.push(format!("{s}.{p}"));
+                return false;
             }
-        }
+            if b.inferred || b.updated_tick >= tick {
+                return true;
+            }
+            if let Some(r) = BeliefDecayRule::select(rules, archetype, p).filter(|r| r.per_tick > 0) {
+                b.confidence = (b.confidence - r.per_tick).max(0);
+                if b.confidence <= r.forget_at.max(0) {
+                    gone.push(format!("{s}.{p}"));
+                    return false;
+                }
+            }
+            true
+        });
+        gone
     }
 
     /// Evaluates inference rules once per tick, recording provenance (`infer:<rule_id>`)

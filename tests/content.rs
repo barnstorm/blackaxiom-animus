@@ -117,3 +117,86 @@ fn validation_names_the_definition_and_separates_errors_from_dead_content() {
     // Two definitions with one identifier.
     assert!(issues(|p| { let dup = p.actions[0].clone(); p.actions.push(dup); }).contains(&(true, "actions/travel_to_market".to_string())));
 }
+
+#[test]
+fn beliefs_fade_by_content_rule_and_a_forgotten_fact_invalidates_the_plan() {
+    use animus::beliefs::BeliefDecayRule;
+    let mut pkg = foraging();
+    let rule = |id: &str, predicate: &str, archetype: Option<&str>, per_tick: i64, forget_at: i64| BeliefDecayRule {
+        id: id.into(),
+        predicate: predicate.into(),
+        archetype: archetype.map(str::to_string),
+        per_tick,
+        forget_at,
+    };
+    // Everything fades slowly; what the market holds is forgotten fast; where the forest is never fades.
+    pkg.belief_decay = vec![rule("slow", "*", None, 10, 0), rule("stock", "has_food", None, 300, 200), rule("route", "open", None, 0, 0)];
+    pkg.agents.truncate(1);
+    pkg.agents[0].beliefs.retain(|b| b.subject != "forest");
+    assert!(pkg.validate().iter().all(|i| !i.error), "{:?}", pkg.validate());
+
+    // The rule set is part of the package: it round-trips and changes the hash.
+    let again = AgentPackage::from_value(&json::parse(&json::encode(&pkg.to_value())).unwrap()).unwrap();
+    assert_eq!(again, pkg);
+    assert_ne!(pkg.package_hash(), foraging().package_hash());
+
+    let mut kernel = pkg.instantiate().unwrap();
+    // Believed from tick 0, so one tick has passed.
+    kernel.step(1, 100).unwrap();
+    assert_eq!(kernel.beliefs["agent:1"].confidence("market", "has_food"), 700);
+    kernel.step(2, 100).unwrap();
+    assert_eq!(kernel.beliefs["agent:1"].confidence("market", "has_food"), 400);
+    assert_eq!(kernel.plans["agent:1"].steps, vec!["travel_to_market", "trade_at_market"]);
+    kernel.step(3, 100).unwrap();
+    // 1000 -> 700 -> 400 -> 100, at or below the floor of 200: forgotten, never fabricated back.
+    assert_eq!(kernel.beliefs["agent:1"].get("market", "has_food"), &Value::Unknown);
+    // The route belief is exempt (per_tick 0 beats the wildcard), and the plan that needed the stock is void.
+    assert_eq!(kernel.beliefs["agent:1"].confidence("route:settlement>market", "open"), 1000);
+    assert!(kernel.plans.get("agent:1").map_or(true, |p| !p.valid || p.steps != vec!["travel_to_market", "trade_at_market"]));
+
+    // Being told again restores it.
+    kernel
+        .push_observation(Observation {
+            recipient: "agent:1".into(),
+            subject: "market".into(),
+            predicate: "has_food".into(),
+            value: true.into(),
+            tick: 3,
+            source: "neighbour".into(),
+            confidence: 600,
+            expiry_tick: None,
+            evidence: Value::Null,
+        })
+        .unwrap();
+    kernel.step(4, 100).unwrap();
+    assert_eq!(kernel.beliefs["agent:1"].confidence("market", "has_food"), 300);
+
+    // An archetype's own rule beats the general one for the same predicate.
+    let rules = vec![rule("stock", "has_food", None, 300, 200), rule("hoarder", "has_food", Some("villager"), 1, 0)];
+    assert_eq!(BeliefDecayRule::select(&rules, "villager", "has_food").unwrap().id, "hoarder");
+    assert_eq!(BeliefDecayRule::select(&rules, "guard", "has_food").unwrap().id, "stock");
+    assert!(BeliefDecayRule::select(&rules, "guard", "open").is_none());
+
+    // Bad rates are errors.
+    let mut bad = foraging();
+    bad.belief_decay = vec![rule("x", "*", None, -1, 0)];
+    assert!(bad.validate().iter().any(|i| i.error && i.path == "belief_decay/x"));
+}
+
+#[test]
+fn a_snapshot_restores_what_an_agent_can_do_and_whether_it_still_lives() {
+    let mut kernel = foraging().instantiate().unwrap();
+    kernel.agents.get_mut("agent:1").unwrap().preferences.insert("thrift".into(), 3);
+    kernel.agents.get_mut("agent:1").unwrap().memberships.insert("guild".into());
+    kernel.retire_agent("agent:2").unwrap();
+    kernel.step(2, 100).unwrap();
+
+    // An empty kernel given the snapshot holds the same agents: capabilities, memberships, preferences, lifecycle.
+    let mut other = animus::AnimusKernel::new(animus::KernelConfig::new("test:foraging", 7));
+    other.restore_snapshot(&kernel.export_snapshot()).unwrap();
+    assert_eq!(other.agents["agent:1"], kernel.agents["agent:1"]);
+    assert_eq!(other.agents["agent:2"].lifecycle, animus::types::AgentLifecycle::Retired);
+    assert_eq!(other.state_hash(), kernel.state_hash());
+    // A retired id is still never reused after a load.
+    assert!(other.create_agent(animus::types::AgentRecord::new("agent:2", "villager")).is_err());
+}

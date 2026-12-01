@@ -4,7 +4,7 @@
 //! kernel's own terms, the agents that exist at tick 0, and what each of them believes at the start. A package
 //! validates itself with the same rules the kernel will run it by, and `instantiate` returns a started kernel.
 
-use crate::beliefs::{InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
+use crate::beliefs::{BeliefDecayRule, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use crate::kernel::{AnimusKernel, KernelConfig};
 use crate::motivation::{ActionParam, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityInput, UtilityTerm};
 use crate::types::AgentRecord;
@@ -157,6 +157,9 @@ impl AgentActionDef {
                     if let Some(r) = &p.rank_by {
                         f.push(("rank_by", r.as_str().into()));
                     }
+                    if !p.also.is_empty() {
+                        f.push(("also", Value::Map(p.also.iter().cloned().collect())));
+                    }
                     Value::map(f)
                 })
                 .collect();
@@ -168,7 +171,7 @@ impl AgentActionDef {
     pub fn from_value(v: &Value) -> Result<Self> {
         let mut parameters = Vec::new();
         for p in v.get("parameters").and_then(Value::as_list).unwrap_or(&[]) {
-            parameters.push(ActionParam { name: req_str(p, "name")?, believed: req_str(p, "believed")?, equals: p.get("equals").cloned(), rank_by: p.get("rank_by").and_then(Value::as_str).map(str::to_string) });
+            parameters.push(ActionParam { name: req_str(p, "name")?, believed: req_str(p, "believed")?, equals: p.get("equals").cloned(), rank_by: p.get("rank_by").and_then(Value::as_str).map(str::to_string), also: p.get("also").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default() });
         }
         Ok(AgentActionDef {
             parameters,
@@ -382,6 +385,12 @@ pub struct AgentPackage {
     pub perception_rules: Vec<PerceptionRule>,
     /// Per-action failure cooldowns, overriding `failure_cooldown_ticks` (action id -> ticks; 0 retries at once).
     pub action_failure_cooldowns: BTreeMap<String, i64>,
+    /// How fast each kind of belief fades (spec 8); written only when present.
+    pub belief_decay: Vec<BeliefDecayRule>,
+    /// How each agent's fidelity profile is chosen (spec 12.1); written only when present.
+    pub fidelity: Option<crate::life::FidelityPolicy>,
+    /// Groups that assign their members to targets (A5); written only when present.
+    pub collectives: Vec<crate::life::CollectiveDef>,
 }
 
 impl AgentPackage {
@@ -403,6 +412,9 @@ impl AgentPackage {
             profile_overrides: BTreeMap::new(),
             perception_rules: Vec::new(),
             action_failure_cooldowns: BTreeMap::new(),
+            belief_decay: Vec::new(),
+            fidelity: None,
+            collectives: Vec::new(),
         }
     }
 
@@ -441,6 +453,15 @@ impl AgentPackage {
             }
             if !self.perception_rules.is_empty() {
                 m.insert("perception_rules".into(), Value::List(self.perception_rules.iter().map(perception_to_value).collect()));
+            }
+            if !self.belief_decay.is_empty() {
+                m.insert("belief_decay".into(), Value::List(self.belief_decay.iter().map(BeliefDecayRule::to_value).collect()));
+            }
+            if let Some(f) = &self.fidelity {
+                m.insert("fidelity".into(), f.to_value());
+            }
+            if !self.collectives.is_empty() {
+                m.insert("collectives".into(), Value::List(self.collectives.iter().map(crate::life::CollectiveDef::to_value).collect()));
             }
             if !self.profile_overrides.is_empty() {
                 m.insert("profile_overrides".into(), Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect()));
@@ -488,6 +509,12 @@ impl AgentPackage {
                 .map(|p| Ok(ArchetypeProfile { id: req_str(p, "id")?, goals: strings(p, "goals"), actions: strings(p, "actions") }))
                 .collect::<Result<_>>()?,
             perception_rules: section("perception_rules").iter().map(perception_from_value).collect::<Result<_>>()?,
+            belief_decay: section("belief_decay").iter().map(BeliefDecayRule::from_value).collect::<Result<_>>()?,
+            fidelity: match v.get("fidelity") {
+                None | Some(Value::Null) => None,
+                Some(f) => Some(crate::life::FidelityPolicy::from_value(f)?),
+            },
+            collectives: section("collectives").iter().map(crate::life::CollectiveDef::from_value).collect::<Result<_>>()?,
             action_failure_cooldowns: v
                 .get("action_failure_cooldowns")
                 .and_then(Value::as_map)
@@ -545,6 +572,8 @@ impl AgentPackage {
             key == "agent.location"
                 || self.actions.iter().any(|a| a.predicted_effects.iter().any(|(k, v)| v == value && (k == key || split_fact(k).map_or(false, |(s, p)| matches(key, s, p)))))
                 || self.inference_rules.iter().any(|r| matches(key, &r.output_subject, &r.output_predicate) && &r.output_value == value)
+                // A collective tells an assigned member so.
+                || self.collectives.iter().any(|c| matches!(value, Value::Bool(_)) && split_fact(key).map_or(false, |(_, p)| p == c.assigns))
                 // A sensor can teach it: a perception rule with this predicate and this value (or a value taken from
                 // the event, which may be it).
                 || self.perception_rules.iter().any(|r| {
@@ -628,6 +657,51 @@ impl AgentPackage {
                 issue(true, format!("inference_rules/{}", r.id), "confidence must be between 0 and 1000".into());
             }
         }
+        if let Some(f) = &self.fidelity {
+            let archetypes: BTreeSet<&str> = self.agents.iter().map(|a| a.archetype.as_str()).collect();
+            for (error, path, message) in f.issues(&archetypes) {
+                issue(error, path, message);
+            }
+        }
+        for c in &self.collectives {
+            let path = format!("collectives/{}", c.id);
+            if self.collectives.iter().filter(|o| o.id == c.id).count() > 1 {
+                issue(true, path.clone(), format!("{} is defined more than once", c.id));
+            }
+            if c.per_target < 1 || c.interval < 1 || c.lease_ticks < 1 {
+                issue(true, path.clone(), "per_target, interval and lease_ticks must each be at least 1".into());
+            }
+            if c.assigns.is_empty() || c.assigns.contains('.') || c.target_believed.is_empty() {
+                issue(true, path.clone(), "assigns and the targets' believed predicate must be plain names".into());
+            }
+            if let Some(s) = &c.speaks_for {
+                if !self.agents.iter().any(|a| &a.id == s) {
+                    issue(true, format!("{path}/speaks_for"), format!("agent {s:?} is not defined"));
+                }
+            }
+            if !self.agents.is_empty() && !self.agents.iter().any(|a| a.memberships.contains(&c.group)) {
+                issue(false, format!("{path}/group"), format!("no agent is a member of {:?}, so nobody can be assigned", c.group));
+            }
+            let used = self.actions.iter().any(|a| a.parameters.iter().any(|p| p.believed == c.assigns || p.also.iter().any(|(k, _)| k == &c.assigns)) || a.preconditions.keys().any(|k| split_fact(k).map_or(false, |(_, p)| p == c.assigns)))
+                || self.goals.iter().any(|g| g.eligibility.keys().chain(g.desired_state.keys()).any(|k| split_fact(k).map_or(false, |(_, p)| p == c.assigns)));
+            if !used {
+                issue(false, format!("{path}/assigns"), format!("no goal or action reads the belief {:?}, so an assigned member does nothing about it", c.assigns));
+            }
+        }
+        for r in &self.belief_decay {
+            let path = format!("belief_decay/{}", r.id);
+            if !(0..=1000).contains(&r.per_tick) || !(0..=1000).contains(&r.forget_at) {
+                issue(true, path.clone(), "per_tick and forget_at must be between 0 and 1000".into());
+            }
+            if let Some(a) = &r.archetype {
+                if !self.agents.is_empty() && !self.agents.iter().any(|x| &x.archetype == a) {
+                    issue(false, path.clone(), format!("no agent has the archetype {a:?}, so this rule never applies"));
+                }
+            }
+            if self.belief_decay.iter().filter(|o| o.predicate == r.predicate && o.archetype == r.archetype).count() > 1 {
+                issue(false, path, "another rule covers the same predicate and archetype; only the first applies".into());
+            }
+        }
         for p in &self.profiles {
             for g in p.goals.iter().filter(|g| !self.goals.iter().any(|d| &d.id == *g)) {
                 issue(true, format!("profiles/{}", p.id), format!("names goal {g}, which is not defined"));
@@ -671,6 +745,9 @@ impl AgentPackage {
         kernel.goals = self.goals.clone();
         kernel.actions = self.actions.clone();
         kernel.inference_rules = self.inference_rules.clone();
+        kernel.belief_decay = self.belief_decay.clone();
+        kernel.fidelity_policy = self.fidelity.clone();
+        kernel.collective_defs = self.collectives.clone();
         kernel.profiles = self.profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
         kernel.profile_overrides = self.profile_overrides.clone();
         kernel.perception_rules.extend(self.perception_rules.iter().cloned());

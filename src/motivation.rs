@@ -225,6 +225,9 @@ pub struct ActionParam {
     /// Ranks the candidates by the agent's belief in `{candidate}.<rank_by>`, highest first; candidates without a
     /// numeric belief come last, in canonical order. Planning prefers the first of equally good bindings.
     pub rank_by: Option<String>,
+    /// More that the agent must believe of a candidate, as `(predicate, value)`: an opportunity that `offers` a
+    /// certain action, `at` a certain place. The text value `$location` stands for where the agent is.
+    pub also: Vec<(String, Value)>,
 }
 
 /// Upper bound on the groundings of one action for one decision (spec 10.2: bounded candidate sets).
@@ -247,12 +250,26 @@ impl AgentActionDef {
     /// deterministic order, at most `MAX_GROUNDINGS_PER_ACTION`. A grounded action's id is
     /// `id?name=value&...` (see `split_grounded`). An action whose parameter has no candidate yields nothing.
     pub fn ground(&self, beliefs: &BeliefStore) -> Vec<GoapAction> {
+        self.ground_at(beliefs, None)
+    }
+
+    /// As `ground`, for an agent at `location` (what `$location` in a parameter's `also` stands for).
+    pub fn ground_at(&self, beliefs: &BeliefStore, location: Option<&str>) -> Vec<GoapAction> {
         if self.parameters.is_empty() {
             return vec![self.to_goap()];
         }
         let mut bindings: Vec<Vec<(String, String)>> = vec![Vec::new()];
         for p in &self.parameters {
             let mut candidates = beliefs.subjects_with(&p.believed, p.equals.as_ref());
+            candidates.retain(|c| {
+                p.also.iter().all(|(predicate, wanted)| {
+                    let held = beliefs.get(c, predicate);
+                    match wanted {
+                        Value::Str(w) if w == "$location" => location.map_or(false, |l| held.as_str() == Some(l)),
+                        w => held == w,
+                    }
+                })
+            });
             if let Some(r) = &p.rank_by {
                 let rank = |c: &String| beliefs.cite(&format!("{c}.{r}")).get("value").and_then(Value::as_int);
                 // Stable: equal ranks keep canonical order.
@@ -430,7 +447,7 @@ pub fn plan_for_agent_excluding(
         .filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c)))
         .flat_map(|a| {
             let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
-            a.ground(beliefs).into_iter().enumerate().map(move |(i, mut g)| {
+            a.ground_at(beliefs, agent.location.as_deref()).into_iter().enumerate().map(move |(i, mut g)| {
                 g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
                 g
             })

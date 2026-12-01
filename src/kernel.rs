@@ -6,7 +6,7 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{BeliefStore, InferenceRule, Observation, PerceptionRule};
+use crate::beliefs::{BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::fidelity::{ExecutionLease, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
@@ -210,6 +210,8 @@ pub struct AnimusKernel {
     pub goals: Vec<GoalDef>,
     pub actions: Vec<AgentActionDef>,
     pub inference_rules: Vec<InferenceRule>,
+    /// How fast each kind of belief fades (spec 8). Empty means beliefs keep their confidence until they expire.
+    pub belief_decay: Vec<BeliefDecayRule>,
     /// Sensor rules that turn provider events into observations (spec 8). Starts with the reference graph
     /// world's `open` sensor; a host replaces or extends the list for its own world.
     pub perception_rules: Vec<PerceptionRule>,
@@ -252,6 +254,22 @@ pub struct AnimusKernel {
     pub routines: BTreeMap<String, RoutineDef>,
     pub collectives: BTreeMap<String, CollectiveAgent>,
     pub assignments: BTreeMap<String, AssignmentRecord>,
+    /// Content collectives (A5): groups that rank targets from beliefs and assign members each round.
+    pub collective_defs: Vec<crate::life::CollectiveDef>,
+    /// Assignment id -> the target it sends its recipient to.
+    pub assignment_targets: BTreeMap<String, String>,
+    pub next_assignment_seq: u64,
+    /// (collective, target) -> the first tick the collective may send someone there again after it went wrong.
+    pub collective_cooldowns: BTreeMap<(String, String), Tick>,
+    /// How each agent's fidelity profile is chosen, and what a profile means (spec 12.1). `None`: agents stay at
+    /// the profile they have, decide every tick and hear everything they may.
+    pub fidelity_policy: Option<crate::life::FidelityPolicy>,
+    /// Observation demand per agent, 0..=1000, set by the host (spec 12.1).
+    pub observation_demand: BTreeMap<String, i64>,
+    /// Host requests: agent -> (profile, executor). They outrank the policy until withdrawn.
+    pub fidelity_requests: BTreeMap<String, (FidelityProfile, String)>,
+    /// Agents a host gave back while they were not at a safe point; they return to the policy at the next one.
+    pub fidelity_released: BTreeSet<String>,
     pub adaptation: AdaptationEngine,
     /// Addendum 01: Embedded ORACLE decision runtime for scoped controllers, epochs, and transfers (A6.5).
     pub decision_runtime: oracle::DecisionRuntime,
@@ -288,6 +306,7 @@ impl AnimusKernel {
             goals: Vec::new(),
             actions: Vec::new(),
             inference_rules: Vec::new(),
+            belief_decay: Vec::new(),
             perception_rules: vec![PerceptionRule::reference_open()],
             profiles: BTreeMap::new(),
             profile_overrides: BTreeMap::new(),
@@ -311,6 +330,14 @@ impl AnimusKernel {
             routines: BTreeMap::new(),
             collectives: BTreeMap::new(),
             assignments: BTreeMap::new(),
+            collective_defs: Vec::new(),
+            assignment_targets: BTreeMap::new(),
+            next_assignment_seq: 0,
+            collective_cooldowns: BTreeMap::new(),
+            fidelity_policy: None,
+            observation_demand: BTreeMap::new(),
+            fidelity_requests: BTreeMap::new(),
+            fidelity_released: BTreeSet::new(),
             adaptation: AdaptationEngine::default(),
             decision_runtime: oracle::DecisionRuntime::new(seed),
             provisional_backup: None,
@@ -745,7 +772,7 @@ impl AnimusKernel {
                             // Visibility bounds every sensor (V-005): only existing agents the event may reach.
                             let visible: Vec<String> = match &ev.visible_to {
                                 Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
-                                None => self.agents.keys().cloned().collect(),
+                                None => self.agents.keys().filter(|a| self.hears_broadcasts(a)).cloned().collect(),
                             };
                             let observed: Vec<Observation> = self
                                 .perception_rules
@@ -774,6 +801,10 @@ impl AnimusKernel {
             if let Some(plan) = self.plans.get_mut(&obs.recipient) {
                 plan.notify_fact_changed(&fact_key);
             }
+            // Observation delivery is a decision event (spec 13): an agent that decides only now and then is woken.
+            if let Some(a) = self.agents.get_mut(&obs.recipient) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
         }
         let agent_ids: Vec<String> = self
             .agents
@@ -782,9 +813,15 @@ impl AnimusKernel {
             .map(|(id, _)| id.clone())
             .collect();
         for aid in &agent_ids {
+            let archetype = self.agents.get(aid).map(|a| a.archetype.clone()).unwrap_or_default();
             if let Some(bs) = self.beliefs.get_mut(aid) {
-                bs.decay_and_expire(now, 0);
+                let gone = bs.fade(now, &archetype, &self.belief_decay);
                 bs.apply_inferences(now, &self.inference_rules);
+                if let Some(plan) = self.plans.get_mut(aid) {
+                    for key in &gone {
+                        plan.notify_fact_changed(key);
+                    }
+                }
             }
             if let Some(a) = self.agents.get_mut(aid) {
                 for rule in &self.need_rules {
@@ -835,11 +872,21 @@ impl AnimusKernel {
             self.record_event(&agent, "intent.timeout", &id, "DEADLINE");
         }
 
+        // Groups hand out work, and each agent's level of detail is chosen, before anyone decides.
+        self.run_collectives();
+        self.apply_fidelity();
+
         // 7-9. Evaluate due agents, select goals, plan from beliefs, and dispatch (or propose in Observation mode).
         for aid in agent_ids {
             let due = self.agents.get(&aid).map_or(false, |a| now >= a.next_decision_tick);
             if !due || self.goals.is_empty() {
                 continue;
+            }
+            // The next decision is one interval on (spec 12.1 decision frequency); an outcome or a new observation
+            // brings it forward.
+            let interval = self.decision_interval(&aid);
+            if let Some(a) = self.agents.get_mut(&aid) {
+                a.next_decision_tick = now + interval;
             }
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
@@ -937,6 +984,7 @@ impl AnimusKernel {
             for p in &def.parameters {
                 if let Some(target) = params.get(&p.name).and_then(Value::as_str) {
                     keys.push(format!("{target}.{}", p.believed));
+                    keys.extend(p.also.iter().map(|(predicate, _)| format!("{target}.{predicate}")));
                 }
             }
             keys.extend(def.preconditions.keys().map(|k| subst(k)));
@@ -1016,6 +1064,17 @@ impl AnimusKernel {
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)))?;
         intent.status = outcome.status;
         let agent_id = intent.agent_id.clone();
+        let intent_parameters = intent.parameters.clone();
+        if outcome.status.is_terminal() {
+            // Action completion is a decision event (spec 13).
+            let now = self.tick;
+            if let Some(a) = self.agents.get_mut(&agent_id) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            if matches!(outcome.status, IntentStatus::Committed | IntentStatus::Failed) {
+                self.report_to_collectives(&agent_id, &intent_parameters, outcome.status == IntentStatus::Committed, &outcome.reason_code);
+            }
+        }
         let step = if outcome.status.is_terminal() { self.intent_steps.remove(&outcome.intent_id) } else { None };
         if outcome.status == IntentStatus::Failed {
             let action_id = crate::motivation::split_grounded(step.as_deref().unwrap_or("")).0;
@@ -1089,6 +1148,15 @@ impl AnimusKernel {
 
     /// Canonical state value for deterministic hashing and replay comparison (V-014).
     pub fn canonical_state(&self) -> Value {
+        let mut v = self.canonical_base();
+        // Written only when there are any, so a kernel without collectives keeps its hash.
+        if let (false, Value::Map(m)) = (self.assignments.is_empty(), &mut v) {
+            m.insert("assignments".into(), self.assignments_value());
+        }
+        v
+    }
+
+    fn canonical_base(&self) -> Value {
         Value::map([
             ("instance_id", self.cfg.instance_id.as_str().into()),
             ("seed", (self.cfg.seed as i64).into()),
@@ -1110,7 +1178,7 @@ impl AnimusKernel {
 
     /// Exports a checksummed kernel snapshot (spec 17, V-015).
     pub fn export_snapshot(&self) -> Value {
-        let body = Value::map([
+        let mut body = Value::map([
             ("schema_version", 1.into()),
             ("state", self.canonical_state()),
             ("applied_outcomes", Value::List(self.applied_outcomes.iter().map(|s| s.as_str().into()).collect())),
@@ -1129,6 +1197,9 @@ impl AnimusKernel {
             ("intent_steps", Value::Map(self.intent_steps.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect())),
             ("intent_basis", Value::List(self.intent_basis_order.iter().filter_map(|id| self.intent_basis.get(id).map(|b| Value::map([("intent", id.as_str().into()), ("basis", b.clone())]))).collect())),
         ]);
+        if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
+            m.insert("life".into(), life);
+        }
         let checksum = json::hash(&body);
         Value::map([("body", body), ("checksum", checksum.as_str().into())])
     }
@@ -1182,6 +1253,7 @@ impl AnimusKernel {
                 }
             }
         }
+        self.restore_life(body.get("life").unwrap_or(&Value::Null));
         if let Some(agents_map) = st.get("agents").and_then(Value::as_map) {
             self.agents.clear();
             for (id, av) in agents_map {
@@ -1200,6 +1272,22 @@ impl AnimusKernel {
                         }
                     }
                 }
+                let names = |k: &str| -> BTreeSet<String> { av.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+                a.capabilities = names("capabilities");
+                a.memberships = names("memberships");
+                a.preferences = av.get("preferences").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
+                a.lifecycle = match av.get("lifecycle").and_then(Value::as_str) {
+                    Some("suspended") => AgentLifecycle::Suspended,
+                    Some("migrating") => AgentLifecycle::Migrating,
+                    Some("retired") => AgentLifecycle::Retired,
+                    _ => AgentLifecycle::Active,
+                };
+                if a.lifecycle == AgentLifecycle::Retired {
+                    self.retired_ids.insert(id.clone());
+                }
+                a.goal_since_tick = av.get("goal_since_tick").and_then(Value::as_int).unwrap_or(0);
+                a.fidelity_since_tick = av.get("fidelity_since_tick").and_then(Value::as_int).unwrap_or(0);
+                a.fidelity_pinned = av.get("fidelity_pinned").and_then(Value::as_bool).unwrap_or(false);
                 self.agents.insert(id.clone(), a);
             }
         }

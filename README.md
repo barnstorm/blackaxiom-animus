@@ -22,3 +22,102 @@ cargo run --release --bin animus -- bench 1000
 - **Variable Fidelity (`animus::fidelity`)**: `FidelityManager` with hysteresis, pins, 9-step safe transitions (`V-011`), monotonic `ExecutionLease` epoch fencing (`V-012`), and conserved-quantity `AggregateCohort` contraction/expansion (`V-013`).
 - **Addendum 01 (`animus::agency`, `animus::modules`)**: Persistent `ActivityInstance` with confirmed progress, urgent interrupt/resume without repeating work, recurring `RoutineDef` with idempotent occurrence keys, `CollectiveAgent` & `AssignmentRecord` with unauthorized/cyclic delegation rejection, bounded idempotent `AdaptationEngine`, `CalibrationFixture` exact-invariant + tolerance checks, `KernelModuleLoader` with cycle rejection, and same-tick provisional `prepare`/`commit`/`abort`.
 - **Persistence, Replay, C ABI & Reference Scenario (`animus::abi`, `animus::scenario`, `include/animus_sdk.h`)**: Checksummed snapshots & restore (`V-015`), deterministic canonical hashing (`V-014`), full `al_*` C ABI (`V-020`), and the §21 14-step reference scenario.
+
+## Beliefs that fade
+
+A package may carry `belief_decay` rules (spec 8, confidence decay). Without any, beliefs keep their confidence
+until they expire, as before.
+
+```json
+"belief_decay": [
+  {"id": "sightings", "predicate": "last_seen_at", "per_tick": 50, "forget_at": 200},
+  {"id": "grudges",   "predicate": "wronged_by",   "per_tick": 0},
+  {"id": "guards",    "predicate": "*", "archetype": "guard", "per_tick": 5}
+]
+```
+
+- Each tick an observed belief that was not confirmed that tick loses `per_tick` confidence.
+- At or below `forget_at` it is forgotten, and a plan that depended on it is invalidated.
+- The most specific rule applies: archetype and predicate, then predicate, then archetype, then `*`.
+- `per_tick: 0` exempts a predicate from a wider rule.
+- Inferred beliefs do not fade; they stand on their premises.
+
+A snapshot now also restores each agent's capabilities, memberships, preferences, lifecycle (a retired agent stays
+retired after a load) and the tick its goal and fidelity were set.
+
+## Level of detail, collectives and work on offer (`src/life.rs`)
+
+Three parts of artificial life the kernel now runs each tick, before agents decide. All three are content in the
+agent package and are written only when present. See `blackaxiom-nexus/A_LIFE_REVIEW.md`, gaps G1 to G3.
+
+**Fidelity policy** (spec 12.1). Which profile each agent is held at, and what a profile means:
+
+```json
+"fidelity": {
+  "default": "event_based", "hysteresis": 100, "min_residence_ticks": 2,
+  "profiles": {"embodied": {"max_agents": 4, "executor": "host:scene"},
+               "event_based": {"decision_interval": 4, "observes": "addressed"}},
+  "rules": [{"id": "watched", "profile": "embodied", "min_demand": 700},
+            {"id": "busy", "profile": "individual", "min_significance": 20, "archetypes": ["archetype:guard"]}]
+}
+```
+
+- A profile's settings: how often its agents decide, whether they hear every event they may perceive (`all`) or only
+  those addressed to them, which executor carries out their actions, and how many agents it has room for.
+- Rules are tried in order for each agent, the most observed agent first, so a limited profile goes to those who
+  need it most. The first rule an agent meets, with room left, decides. Otherwise the default applies.
+- Demand is the host's: `set_observation_demand(agent, 0..=1000)`. Significance is the priority class of the
+  agent's goal.
+- An agent changes profile only at a safe point (no intent under way), and not before `min_residence_ticks`. It
+  keeps a profile until its demand falls `hysteresis` below the rule's.
+- `request_fidelity(agent, profile, executor)` is a host's request. It outranks the policy until
+  `withdraw_fidelity_request(agent)`. Each change of executor is a new execution epoch, and an outcome reported
+  under an old one is refused (spec 12.2).
+
+**Collectives** (A5). A group that hands work to its members:
+
+```json
+"collectives": [{"id": "collective:watch", "group": "group:watch", "speaks_for": "agent:captain",
+                 "targets": {"believed": "trouble", "equals": true},
+                 "score": [{"belief": "size", "weight": 2}, {"belief": "distance", "weight": -1}],
+                 "per_target": 1, "max_active": 3, "assigns": "ordered_to", "lease_ticks": 10,
+                 "priority_class": 20, "compulsory": false}]
+```
+
+- Members are the active agents with the group among their memberships.
+- A target is any subject the collective believes has the named predicate. It decides on the beliefs of
+  `speaks_for`, or pools its members' beliefs when there is none. It never reads the world.
+- Targets are ranked with ORACLE's utility evaluator: each believed number about the target times its weight.
+- An assigned member comes to believe `{target}.<assigns> = true`, and `false` when the assignment ends. The
+  member's own goals and actions use that belief, so an order becomes an ordinary intent.
+- A member whose own best goal has a higher priority class declines, unless the assignment is compulsory.
+- An assignment ends when the member's intent on that target ends (fulfilled or failed) or its lease runs out
+  (expired). The leader hears each ending as the belief `{target}.<assigns>_outcome`.
+- `assignments_value()` lists them; a snapshot keeps them.
+
+**Work on offer** (spec 14.3). `affordance_perception()` returns three sensor rules. An event that describes an
+opportunity (a payload with `offer` and `available`, usually `action` and `place`) tells whoever may perceive it
+that the offer is `available`, what it `offers`, and where it is `at`. An action parameter can then be aimed with
+further beliefs:
+
+```json
+{"name": "target", "believed": "available", "equals": true, "also": {"offers": "example:trade", "at": "$location"}}
+```
+
+`$location` is where the agent is. `affordances(agent)` lists what an agent currently knows of.
+
+Tests: `tests/life.rs`.
+
+## Calibration (`src/calibration.rs`)
+
+Spec 14.4 and A10: an action should end the same way about as often, and take about as long, whether the simulation
+resolves it or a host carries it out. Both sides are outcome records, `{action, ok, code, duration, measures}`.
+
+- `OutcomeSummary::of(action, records)`: success rate and each code's frequency per thousand, mean duration and
+  the mean of each measure in thousandths.
+- `CalibrationCheck { action, min_samples, max_success_delta, max_duration_delta, max_code_delta, measures, exact }`
+  compares two summaries and lists every comparison with both values, the difference and what was allowed. The
+  exact measures and the two bounded tolerances go through `CalibrationFixture::verify`.
+- Fewer than `min_samples` outcomes on either side fails: it is a failure to measure, not a pass.
+
+Tests: `tests/calibration.rs`. SCRIBE gathers the two sides (a living run over seeds, and a game's saved telemetry).

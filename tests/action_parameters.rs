@@ -28,7 +28,7 @@ fn calm_action() -> AgentActionDef {
         required_capabilities: BTreeSet::new(),
         required_reservations: vec![],
         interruptible: true,
-        parameters: vec![ActionParam { name: "target".into(), believed: "restless".into(), equals: Some(true.into()), rank_by: None }],
+        parameters: vec![ActionParam { name: "target".into(), believed: "restless".into(), equals: Some(true.into()), rank_by: None, also: vec![] }],
     }
 }
 
