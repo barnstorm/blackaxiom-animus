@@ -9,7 +9,7 @@ use crate::agency::{
 use crate::beliefs::{BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::fidelity::{ExecutionLease, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
-use crate::motivation::{plan_for_agent, select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
+use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
 use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
