@@ -1,5 +1,9 @@
-//! ANIMUS's part of the one shared vocabulary (NEXUS specification 15; authoring guidance section 6): the names
-//! the kernel itself defines, as a `nexus::Vocabulary` ([`builtin_vocabulary`]).
+//! ANIMUS's part of the one shared vocabulary (NEXUS specification 15; authoring guidance section 6).
+//!
+//! Two things, and nothing that runs:
+//!
+//! - the names the kernel itself defines, as a `nexus::Vocabulary` ([`builtin_vocabulary`]);
+//! - every shared name an agent package uses, with where it is used ([`AgentPackage::references`]).
 //!
 //! The kernel does not need a vocabulary to run (AN-A001).
 //!
@@ -8,8 +12,8 @@
 
 use crate::agency::AssignmentStatus;
 use crate::beliefs::{PerceptionRule, PerceptionSource};
-use crate::content::{perception_to_value, split_fact};
-use nexus::{Symbol, SymbolKind, Value, Vocabulary};
+use crate::content::{perception_to_value, split_fact, AgentPackage};
+use nexus::{Reference, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The owner of every name the kernel defines.
 pub const VOCABULARY_OWNER: &str = "animus:core";
@@ -104,4 +108,135 @@ pub fn builtin_vocabulary() -> Vocabulary {
         }
     }
     v
+}
+
+/// Collects references in order, each `(kind, name, place)` once.
+#[derive(Default)]
+struct Uses(Vec<Reference>);
+
+impl Uses {
+    fn name(&mut self, kind: SymbolKind, id: &str, at: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let r = Reference::new(kind, id, at);
+        if !self.0.contains(&r) {
+            self.0.push(r);
+        }
+    }
+
+    /// A fact key (`subject.predicate`): the predicate is the shared name. The subject is one entity, a
+    /// parameter, or the agent itself.
+    fn fact<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>, at: &str) {
+        for key in keys {
+            if let Some((_, predicate)) = split_fact(key) {
+                self.name(SymbolKind::Predicate, predicate, at);
+            }
+        }
+    }
+}
+
+impl AgentPackage {
+    /// Every use of a shared name in the package: its kind, its name, and the definition that uses it as
+    /// `<section>/<definition id>` (the paths `validate` reports under). In section order; a name used twice by
+    /// one definition is listed once for it.
+    ///
+    /// A package can name symbols of four kinds:
+    ///
+    /// - `predicate`: the predicate half of every fact key (split at its last dot, as the kernel splits it) in a
+    ///   goal's desired state, eligibility and belief terms, and in an action's preconditions and predicted
+    ///   effects; what a parameter's candidates are believed, ranked by and also believed; an inference rule's
+    ///   premises and output; an agent's initial beliefs; the fixed predicate a perception rule teaches; the
+    ///   predicate a decay rule covers; and a collective's target, score and assignment beliefs.
+    /// - `action`: each action the package defines (an intent carries its id as the action type), and each
+    ///   action a profile or a failure cooldown names.
+    /// - `event`: the event type a perception rule matches.
+    /// - `capability`: what an action or a collective requires and what an agent holds.
+    ///
+    /// Not listed: names private to the kernel (needs, goals, rules, profiles, collectives), single entities
+    /// (agents, subjects, places, groups), the wildcard `*`, and values.
+    pub fn references(&self) -> Vec<Reference> {
+        let mut uses = Uses::default();
+        for g in &self.goals {
+            let at = format!("goals/{}", g.id);
+            uses.fact(g.desired_state.keys(), &at);
+            uses.fact(g.eligibility.keys(), &at);
+            uses.fact(
+                g.terms.iter().filter_map(|t| match &t.input {
+                    crate::motivation::UtilityInput::Belief(key) => Some(key),
+                    _ => None,
+                }),
+                &at,
+            );
+        }
+        for a in &self.actions {
+            let at = format!("actions/{}", a.id);
+            uses.name(SymbolKind::Action, &a.id, &at);
+            for p in &a.parameters {
+                uses.name(SymbolKind::Predicate, &p.believed, &at);
+                if let Some(rank) = &p.rank_by {
+                    uses.name(SymbolKind::Predicate, rank, &at);
+                }
+                for (predicate, _) in &p.also {
+                    uses.name(SymbolKind::Predicate, predicate, &at);
+                }
+            }
+            uses.fact(a.preconditions.keys(), &at);
+            uses.fact(a.predicted_effects.keys(), &at);
+            for c in &a.required_capabilities {
+                uses.name(SymbolKind::Capability, c, &at);
+            }
+        }
+        for r in &self.inference_rules {
+            let at = format!("inference_rules/{}", r.id);
+            for (_, predicate, _) in &r.premises {
+                uses.name(SymbolKind::Predicate, predicate, &at);
+            }
+            uses.name(SymbolKind::Predicate, &r.output_predicate, &at);
+        }
+        for a in &self.agents {
+            let at = format!("agents/{}", a.id);
+            for c in &a.capabilities {
+                uses.name(SymbolKind::Capability, c, &at);
+            }
+            for b in &a.beliefs {
+                uses.name(SymbolKind::Predicate, &b.predicate, &at);
+            }
+        }
+        for p in &self.profiles {
+            let at = format!("profiles/{}", p.id);
+            for a in &p.actions {
+                uses.name(SymbolKind::Action, a, &at);
+            }
+        }
+        for r in &self.perception_rules {
+            let at = format!("perception_rules/{}", r.id);
+            if r.event_type != "*" {
+                uses.name(SymbolKind::Event, &r.event_type, &at);
+            }
+            if let PerceptionSource::Literal(Value::Str(predicate)) = &r.predicate {
+                uses.name(SymbolKind::Predicate, predicate, &at);
+            }
+        }
+        for action in self.action_failure_cooldowns.keys() {
+            uses.name(SymbolKind::Action, action, &format!("action_failure_cooldowns/{action}"));
+        }
+        for r in &self.belief_decay {
+            if r.predicate != "*" {
+                uses.name(SymbolKind::Predicate, &r.predicate, &format!("belief_decay/{}", r.id));
+            }
+        }
+        for c in &self.collectives {
+            let at = format!("collectives/{}", c.id);
+            uses.name(SymbolKind::Predicate, &c.target_believed, &at);
+            for (predicate, _) in &c.score {
+                uses.name(SymbolKind::Predicate, predicate, &at);
+            }
+            uses.name(SymbolKind::Predicate, &c.assigns, &at);
+            for cap in &c.required_capabilities {
+                uses.name(SymbolKind::Capability, cap, &at);
+            }
+        }
+        uses.0
+    }
 }

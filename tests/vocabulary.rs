@@ -1,12 +1,13 @@
 //! ANIMUS's part of the one shared vocabulary (NEXUS specification 15; authoring guidance section 6).
 //!
-//! The kernel's own names are a vocabulary.
+//! The kernel's own names are a vocabulary. An agent package lists every shared name it uses.
 
 use animus::content::AgentPackage;
 use animus::{builtin_vocabulary, VOCABULARY_OWNER};
-use nexus::{json, SymbolKind, Value, Vocabulary};
+use nexus::{json, Reference, Symbol, SymbolKind, Value, Vocabulary};
 
-/// The specification's reference scenario (section 21) as a package, with a watch that takes orders.
+/// The specification's reference scenario (section 21) as a package, with a watch that takes orders, so that
+/// every section of the format that can name a shared symbol does.
 const REFERENCE: &str = r#"{
   "format": "animus.agent_package", "format_version": 1,
   "package_id": "test:reference", "version": "0.1.0", "seed": 7,
@@ -80,7 +81,98 @@ fn reference() -> AgentPackage {
     AgentPackage::from_value(&reference_value()).unwrap()
 }
 
-use SymbolKind::{Action, Event, Predicate};
+use SymbolKind::{Action, Capability, Event, Predicate};
+
+/// Every use of a shared name in the reference package, in the order the package lists its sections.
+/// `open`, `offers` and `at` are the kernel's own names; the rest are the package's.
+const USES: &[(SymbolKind, &str, &str)] = &[
+    (Predicate, "has_food", "goals/acquire_food"),
+    (Predicate, "reported", "goals/keep_watch"),
+    (Predicate, "on_duty", "goals/keep_watch"),
+    (Predicate, "threat", "goals/keep_watch"),
+    (Action, "travel_to_market", "actions/travel_to_market"),
+    (Predicate, "open", "actions/travel_to_market"),
+    (Predicate, "at_market", "actions/travel_to_market"),
+    (Capability, "travel", "actions/travel_to_market"),
+    (Action, "trade_at_market", "actions/trade_at_market"),
+    (Predicate, "at_market", "actions/trade_at_market"),
+    (Predicate, "has_food", "actions/trade_at_market"),
+    (Capability, "trade", "actions/trade_at_market"),
+    (Action, "forage_in_forest", "actions/forage_in_forest"),
+    (Predicate, "has_food", "actions/forage_in_forest"),
+    (Capability, "gather", "actions/forage_in_forest"),
+    (Action, "patrol", "actions/patrol"),
+    (Predicate, "ordered_to", "actions/patrol"),
+    (Predicate, "distance", "actions/patrol"),
+    (Predicate, "at", "actions/patrol"),
+    (Predicate, "offers", "actions/patrol"),
+    (Predicate, "reported", "actions/patrol"),
+    (Capability, "bear_arms", "actions/patrol"),
+    (Predicate, "open", "inference_rules/market_shut_means_no_food"),
+    (Predicate, "has_food", "inference_rules/market_shut_means_no_food"),
+    (Capability, "gather", "agents/agent:1"),
+    (Capability, "trade", "agents/agent:1"),
+    (Capability, "travel", "agents/agent:1"),
+    (Predicate, "open", "agents/agent:1"),
+    (Predicate, "has_food", "agents/agent:1"),
+    (Capability, "bear_arms", "agents/agent:captain"),
+    (Predicate, "on_duty", "agents/agent:captain"),
+    (Predicate, "trouble", "agents/agent:captain"),
+    (Predicate, "size", "agents/agent:captain"),
+    (Capability, "bear_arms", "agents/agent:guard1"),
+    (Predicate, "on_duty", "agents/agent:guard1"),
+    (Predicate, "offers", "agents/agent:guard1"),
+    (Predicate, "at", "agents/agent:guard1"),
+    (Action, "patrol", "profiles/guard"),
+    (Event, "route.status_changed", "perception_rules/perception:route_closed"),
+    (Predicate, "passable", "perception_rules/perception:route_closed"),
+    (Action, "trade_at_market", "action_failure_cooldowns/trade_at_market"),
+    (Predicate, "has_food", "belief_decay/stock"),
+    (Predicate, "trouble", "collectives/collective:watch"),
+    (Predicate, "size", "collectives/collective:watch"),
+    (Predicate, "ordered_to", "collectives/collective:watch"),
+    (Capability, "bear_arms", "collectives/collective:watch"),
+];
+
+/// The names the reference package brings with it: what a project would declare for it.
+const OWN: &[(SymbolKind, &str)] = &[
+    (Predicate, "has_food"),
+    (Predicate, "reported"),
+    (Predicate, "on_duty"),
+    (Predicate, "threat"),
+    (Predicate, "at_market"),
+    (Predicate, "ordered_to"),
+    (Predicate, "distance"),
+    (Predicate, "passable"),
+    (Predicate, "trouble"),
+    (Predicate, "size"),
+    (Action, "travel_to_market"),
+    (Action, "trade_at_market"),
+    (Action, "forage_in_forest"),
+    (Action, "patrol"),
+    (Event, "route.status_changed"),
+    (Capability, "travel"),
+    (Capability, "trade"),
+    (Capability, "gather"),
+    (Capability, "bear_arms"),
+];
+
+fn uses() -> Vec<Reference> {
+    USES.iter().map(|(kind, id, at)| Reference::new(*kind, id, at)).collect()
+}
+
+/// The built-ins, plus the package's own names except `without`.
+fn project_vocabulary(without: Option<(SymbolKind, &str)>) -> Vocabulary {
+    let mut v = builtin_vocabulary();
+    for (kind, id) in OWN.iter().filter(|own| Some(**own) != without) {
+        v.define(Symbol::new(*kind, id, "test:reference", "0.1.0", Value::map([])).unwrap()).unwrap();
+    }
+    v
+}
+
+fn triples(refs: &[Reference]) -> Vec<(String, String, String)> {
+    refs.iter().map(|r| (r.kind.as_str().to_string(), r.id.clone(), r.at.clone())).collect()
+}
 
 // ------------------------------------------------------------------------------------------ the kernel's names
 
@@ -177,4 +269,103 @@ fn every_event_a_running_kernel_logs_is_in_the_vocabulary() {
     // `scheduled.<kind>` takes its second half from whoever scheduled the event, so it is not a fixed name.
     let unknown: Vec<&&str> = logged.iter().filter(|t| !t.starts_with("scheduled.") && !v.contains(Event, t)).collect();
     assert!(unknown.is_empty(), "logged but not in the vocabulary: {unknown:?}");
+}
+
+// --------------------------------------------------------------------------------------- what a package uses
+
+#[test]
+fn a_package_lists_every_shared_name_it_uses_and_where() {
+    assert_eq!(triples(&reference().references()), triples(&uses()));
+}
+
+#[test]
+fn names_private_to_the_kernel_and_single_entities_are_not_references() {
+    let refs = reference().references();
+    // Needs, goals, rules, profiles, agents, places, groups, archetypes and preferences are not shared symbols.
+    for private in ["hunger", "acquire_food", "keep_watch", "market_shut_means_no_food", "guard", "villager", "agent:1", "agent:captain", "settlement", "market", "gate", "group:watch", "caution", "stock", "collective:watch", "perception:route_closed"] {
+        assert!(!refs.iter().any(|r| r.id == private), "{private} was reported as a shared name");
+    }
+    // A rule for every event type, or every predicate, names none.
+    assert!(!refs.iter().any(|r| r.id == "*"));
+    // A fact key is split at its last dot, as the kernel splits it: the subject is never part of the name.
+    assert!(refs.iter().all(|r| !r.id.contains('{') && !r.id.contains("route:")));
+}
+
+#[test]
+fn the_built_ins_and_the_packages_own_names_resolve_every_reference() {
+    let v = project_vocabulary(None);
+    let pkg = reference();
+    assert_eq!(v.check(&pkg.references()), Vec::<Reference>::new());
+    // The three kernel names the package uses come from the kernel, not from the project.
+    for builtin in ["open", "offers", "at"] {
+        assert_eq!(v.resolve(Predicate, builtin).unwrap().owner, VOCABULARY_OWNER);
+    }
+    // The built-ins alone do not cover a package's own names.
+    assert_eq!(builtin_vocabulary().check(&pkg.references()).len(), USES.iter().filter(|(_, id, _)| !["open", "offers", "at"].contains(id)).count());
+}
+
+#[test]
+fn a_missing_declaration_is_reported_at_each_place_it_is_used() {
+    let pkg = reference();
+    // One of each kind a package can name, spelled out.
+    let cases: [((SymbolKind, &str), &[&str]); 4] = [
+        ((Predicate, "ordered_to"), &["actions/patrol", "collectives/collective:watch"]),
+        ((Action, "trade_at_market"), &["actions/trade_at_market", "action_failure_cooldowns/trade_at_market"]),
+        ((Event, "route.status_changed"), &["perception_rules/perception:route_closed"]),
+        ((Capability, "bear_arms"), &["actions/patrol", "agents/agent:captain", "agents/agent:guard1", "collectives/collective:watch"]),
+    ];
+    for ((kind, id), places) in cases {
+        let missing = project_vocabulary(Some((kind, id))).check(&pkg.references());
+        let expected: Vec<Reference> = places.iter().map(|at| Reference::new(kind, id, at)).collect();
+        assert_eq!(missing, expected, "without {} {id}", kind.as_str());
+    }
+    // And every declaration in turn: exactly its uses, nothing else, and never none.
+    for (kind, id) in OWN {
+        let missing = project_vocabulary(Some((*kind, id))).check(&pkg.references());
+        let expected: Vec<Reference> = uses().into_iter().filter(|r| r.kind == *kind && r.id == *id).collect();
+        assert!(!expected.is_empty(), "{} {id} is declared and never used", kind.as_str());
+        assert_eq!(missing, expected, "without {} {id}", kind.as_str());
+    }
+    // The right name under the wrong kind does not resolve.
+    let mut wrong = project_vocabulary(Some((Action, "patrol")));
+    wrong.define(Symbol::new(Predicate, "patrol", "test:reference", "0.1.0", Value::map([])).unwrap()).unwrap();
+    assert_eq!(triples(&wrong.check(&pkg.references())), triples(&[Reference::new(Action, "patrol", "actions/patrol"), Reference::new(Action, "patrol", "profiles/guard")]));
+}
+
+#[test]
+fn every_place_a_package_can_name_a_symbol_is_collected() {
+    // Each edit puts a name nobody declared in one place of the format; exactly that use must be reported.
+    let v = project_vocabulary(None);
+    let fact = |key: &str| -> (String, Value) { (key.to_string(), true.into()) };
+    type Edit = Box<dyn Fn(&mut AgentPackage)>;
+    let cases: Vec<(&str, SymbolKind, &str, Edit)> = vec![
+        ("goals/acquire_food", Predicate, "x_desired", Box::new(move |p| { p.goals[0].desired_state.extend([fact("agent.x_desired")]); })),
+        ("goals/acquire_food", Predicate, "x_eligible", Box::new(move |p| { p.goals[0].eligibility.extend([fact("market.x_eligible")]); })),
+        ("goals/acquire_food", Predicate, "x_term", Box::new(|p| p.goals[0].terms.push(animus::UtilityTerm { input: animus::UtilityInput::Belief("market.x_term".into()), weight: 1 }))),
+        ("actions/x_action", Action, "x_action", Box::new(|p| p.actions[0].id = "x_action".into())),
+        ("actions/travel_to_market", Predicate, "x_pre", Box::new(move |p| { p.actions[0].preconditions.extend([fact("{target}.x_pre")]); })),
+        ("actions/travel_to_market", Predicate, "x_effect", Box::new(move |p| { p.actions[0].predicted_effects.extend([fact("agent.x_effect")]); })),
+        ("actions/travel_to_market", Capability, "x_capability", Box::new(|p| { p.actions[0].required_capabilities.insert("x_capability".into()); })),
+        ("actions/patrol", Predicate, "x_believed", Box::new(|p| p.actions[3].parameters[0].believed = "x_believed".into())),
+        ("actions/patrol", Predicate, "x_rank", Box::new(|p| p.actions[3].parameters[0].rank_by = Some("x_rank".into()))),
+        ("actions/patrol", Predicate, "x_also", Box::new(|p| p.actions[3].parameters[0].also.push(("x_also".into(), true.into())))),
+        ("inference_rules/market_shut_means_no_food", Predicate, "x_premise", Box::new(|p| p.inference_rules[0].premises.push(("market".into(), "x_premise".into(), true.into())))),
+        ("inference_rules/market_shut_means_no_food", Predicate, "x_output", Box::new(|p| p.inference_rules[0].output_predicate = "x_output".into())),
+        ("agents/agent:1", Capability, "x_held", Box::new(|p| { p.agents[0].capabilities.insert("x_held".into()); })),
+        ("agents/agent:1", Predicate, "x_initial", Box::new(|p| p.agents[0].beliefs[0].predicate = "x_initial".into())),
+        ("profiles/guard", Action, "x_profiled", Box::new(|p| p.profiles[0].actions.push("x_profiled".into()))),
+        ("perception_rules/perception:route_closed", Event, "x.happened", Box::new(|p| p.perception_rules[0].event_type = "x.happened".into())),
+        ("perception_rules/perception:route_closed", Predicate, "x_learned", Box::new(|p| p.perception_rules[0].predicate = animus::PerceptionSource::Literal("x_learned".into()))),
+        ("action_failure_cooldowns/x_cooled", Action, "x_cooled", Box::new(|p| { p.action_failure_cooldowns.insert("x_cooled".into(), 3); })),
+        ("belief_decay/stock", Predicate, "x_fading", Box::new(|p| p.belief_decay[0].predicate = "x_fading".into())),
+        ("collectives/collective:watch", Predicate, "x_target", Box::new(|p| p.collectives[0].target_believed = "x_target".into())),
+        ("collectives/collective:watch", Predicate, "x_score", Box::new(|p| p.collectives[0].score.push(("x_score".into(), 1)))),
+        ("collectives/collective:watch", Predicate, "x_assigns", Box::new(|p| p.collectives[0].assigns = "x_assigns".into())),
+        ("collectives/collective:watch", Capability, "x_needed", Box::new(|p| { p.collectives[0].required_capabilities.insert("x_needed".into()); })),
+    ];
+    for (at, kind, id, edit) in cases {
+        let mut pkg = reference();
+        edit(&mut pkg);
+        assert_eq!(v.check(&pkg.references()), vec![Reference::new(kind, id, at)], "{} {id} at {at}", kind.as_str());
+    }
 }
