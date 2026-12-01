@@ -3,6 +3,7 @@
 
 use crate::kernel::{AnimusKernel, KernelConfig};
 use crate::types::AgentRecord;
+use crate::vocabulary::message;
 use nexus::{json, ErrorCode, NexusError, Result, Value};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -190,11 +191,11 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
     match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         let v = json::parse_bytes(bytes)?;
         let mtype = nexus::message::req_str(&v, "type")?;
-        if mtype == "agent.create" {
-            let id = nexus::message::req_str(&v, "agent_id")?;
-            let arch = v.get("archetype").and_then(Value::as_str).unwrap_or("default");
+        if mtype == message::AGENT_CREATE {
+            let id = nexus::message::req_str(&v, message::AGENT_ID)?;
+            let arch = v.get(message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
             (*i).kernel.create_agent(AgentRecord::new(&id, arch))?;
-            (*i).outbox.push_back(json::encode(&Value::map([("type", "agent.created".into()), ("agent_id", id.as_str().into())])));
+            (*i).outbox.push_back(json::encode(&Value::map([("type", message::AGENT_CREATED.into()), (message::AGENT_ID, id.as_str().into())])));
         }
         Ok(())
     })) {

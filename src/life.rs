@@ -9,6 +9,7 @@ use crate::beliefs::{BeliefStore, Observation, PerceptionRecipients, PerceptionR
 use crate::fidelity::FidelityCheckpoint;
 use crate::kernel::AnimusKernel;
 use crate::types::{AgentLifecycle, FidelityProfile};
+use crate::vocabulary::event;
 use nexus::message::req_str;
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
 use oracle::algorithms::{UtilityCandidate, UtilityEvaluator};
@@ -309,17 +310,22 @@ fn assignment_value(a: &AssignmentRecord, target: Option<&String>) -> Value {
 }
 
 fn status_from(s: &str) -> AssignmentStatus {
-    use AssignmentStatus::*;
-    [Proposed, Accepted, Declined, Active, Suspended, Fulfilled, Failed, Revoked, Expired].into_iter().find(|x| x.as_str() == s).unwrap_or(Proposed)
+    AssignmentStatus::ALL.into_iter().find(|x| x.as_str() == s).unwrap_or(AssignmentStatus::Proposed)
 }
 
 // ----------------------------------------------------------------------------------------------- affordances
+
+/// What an agent believes of an opportunity (spec 14.3): whether it is available, the action it offers, and the
+/// place it is at. The sensors below teach these three predicates and `affordances` reads them.
+pub const AFFORDANCE_AVAILABLE: &str = "available";
+pub const AFFORDANCE_OFFERS: &str = "offers";
+pub const AFFORDANCE_AT: &str = "at";
 
 /// The reference semantic location sensors (spec 14.3): an event that describes an opportunity (`offer`, with
 /// `available`, and usually `action` and `place`) tells whoever may see it that the opportunity is `available`,
 /// what it `offers`, and where it is `at`. Agents then choose it with their ordinary goals and actions.
 pub fn affordance_perception() -> Vec<PerceptionRule> {
-    [("available", "available"), ("offers", "action"), ("at", "place")]
+    [(AFFORDANCE_AVAILABLE, "available"), (AFFORDANCE_OFFERS, "action"), (AFFORDANCE_AT, "place")]
         .into_iter()
         .map(|(predicate, field)| PerceptionRule {
             id: format!("perception:affordance_{predicate}"),
@@ -400,7 +406,7 @@ impl AnimusKernel {
         // A new profile may decide more or less often; let the agent decide at once under it.
         agent.next_decision_tick = now;
         self.fidelity_released.remove(agent_id);
-        self.record_event(agent_id, "fidelity.changed", target.as_str(), reason);
+        self.record_event(agent_id, event::FIDELITY_CHANGED, target.as_str(), reason);
         Ok(cp)
     }
 
@@ -700,9 +706,16 @@ impl AnimusKernel {
     /// what it offers and where, as the agent believes them.
     pub fn affordances(&self, agent_id: &str) -> Vec<Value> {
         let Some(bs) = self.beliefs.get(agent_id) else { return Vec::new() };
-        bs.subjects_with("available", None)
+        bs.subjects_with(AFFORDANCE_AVAILABLE, None)
             .into_iter()
-            .map(|s| Value::map([("id", s.as_str().into()), ("available", bs.get(&s, "available").clone()), ("offers", bs.get(&s, "offers").clone()), ("at", bs.get(&s, "at").clone())]))
+            .map(|s| {
+                Value::map([
+                    ("id", s.as_str().into()),
+                    ("available", bs.get(&s, AFFORDANCE_AVAILABLE).clone()),
+                    ("offers", bs.get(&s, AFFORDANCE_OFFERS).clone()),
+                    ("at", bs.get(&s, AFFORDANCE_AT).clone()),
+                ])
+            })
             .collect()
     }
 

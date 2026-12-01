@@ -14,6 +14,7 @@ use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
+use crate::vocabulary::{assignment_event, event};
 use crate::world_provider::WorldProvider;
 use nexus::message::{req, req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
@@ -357,7 +358,7 @@ impl AnimusKernel {
             activity.transition(ActivityStatus::Active)?;
         }
         let id = activity.activity_id.clone();
-        self.record_event(&activity.subject_id, "activity.started", &id, "START");
+        self.record_event(&activity.subject_id, event::ACTIVITY_STARTED, &id, "START");
         self.activities.insert(id.clone(), activity);
         Ok(id)
     }
@@ -378,7 +379,7 @@ impl AnimusKernel {
             }
         }
         for id in &suspended_ids {
-            self.record_event(subject_id, "activity.suspended", id, cause);
+            self.record_event(subject_id, event::ACTIVITY_SUSPENDED, id, cause);
         }
         Ok(suspended_ids)
     }
@@ -392,7 +393,7 @@ impl AnimusKernel {
         act.transition(ActivityStatus::Active)?;
         act.interruption_cause = None;
         let subj = act.subject_id.clone();
-        self.record_event(&subj, "activity.resumed", activity_id, "RESUME");
+        self.record_event(&subj, event::ACTIVITY_RESUMED, activity_id, "RESUME");
         Ok(())
     }
 
@@ -431,7 +432,7 @@ impl AnimusKernel {
                 act.conflict_scope = scope;
                 act.transition(ActivityStatus::Active)?;
                 self.activities.insert(aid.clone(), act);
-                self.record_event(&subj, "routine.occurrence_created", &occ_key, "DUE");
+                self.record_event(&subj, event::ROUTINE_OCCURRENCE_CREATED, &occ_key, "DUE");
             }
             let r = self.routines.get_mut(&rid).unwrap();
             r.created_keys.insert(occ_key);
@@ -484,7 +485,7 @@ impl AnimusKernel {
             }
         }
         let id = assignment.assignment_id.clone();
-        self.record_event(&assignment.recipient_id, "assignment.proposed", &id, &assignment.issuer_id);
+        self.record_event(&assignment.recipient_id, &assignment_event(AssignmentStatus::Proposed), &id, &assignment.issuer_id);
         self.assignments.insert(id.clone(), assignment);
         Ok(id)
     }
@@ -496,7 +497,7 @@ impl AnimusKernel {
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
         a.transition(next)?;
         let subj = a.recipient_id.clone();
-        self.record_event(&subj, &format!("assignment.{}", next.as_str()), assignment_id, "TRANSITION");
+        self.record_event(&subj, &assignment_event(next), assignment_id, "TRANSITION");
         Ok(())
     }
 
@@ -869,7 +870,7 @@ impl AnimusKernel {
                 i.status = IntentStatus::Reconciling;
                 i.agent_id.clone()
             };
-            self.record_event(&agent, "intent.timeout", &id, "DEADLINE");
+            self.record_event(&agent, event::INTENT_TIMEOUT, &id, "DEADLINE");
         }
 
         // Groups hand out work, and each agent's level of detail is chosen, before anyone decides.
@@ -906,7 +907,7 @@ impl AnimusKernel {
                 if a.current_goal.as_deref() != Some(goal.id.as_str()) {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
-                    self.record_event(&aid, "goal.selected", &goal.id, "UTILITY");
+                    self.record_event(&aid, event::GOAL_SELECTED, &goal.id, "UTILITY");
                 }
             }
             let needs_plan = self
@@ -919,7 +920,7 @@ impl AnimusKernel {
                 let cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
                 if let Ok(Ok(plan)) = crate::motivation::plan_for_agent_excluding(a, bs, &goal, &actions, &cooling, self.cfg.max_planning_expansions) {
                     self.plans.insert(aid.clone(), plan);
-                    self.record_event(&aid, "plan.generated", &goal.id, "GOAP");
+                    self.record_event(&aid, event::PLAN_GENERATED, &goal.id, "GOAP");
                 }
             }
             if awaiting_outcome {
@@ -1082,7 +1083,7 @@ impl AnimusKernel {
             if let Some(step) = step.filter(|_| ticks > 0) {
                 let until = self.tick + ticks;
                 self.failure_cooldowns.insert((agent_id.clone(), step.clone()), until);
-                self.record_event(&agent_id, "action.cooldown", &step, "FAILED");
+                self.record_event(&agent_id, event::ACTION_COOLDOWN, &step, "FAILED");
             }
         }
         if outcome.status == IntentStatus::Committed {

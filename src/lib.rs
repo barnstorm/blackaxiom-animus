@@ -15,6 +15,7 @@ pub mod modules;
 pub mod motivation;
 pub mod scenario;
 pub mod types;
+pub mod vocabulary;
 pub mod world_provider;
 
 pub use agency::{
@@ -33,4 +34,5 @@ pub use types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
+pub use vocabulary::{builtin_vocabulary, VOCABULARY_OWNER, VOCABULARY_VERSION};
 pub use world_provider::{ReferenceGraphWorld, WorldEvent, WorldFact, WorldProvider, WorldSnapshot};

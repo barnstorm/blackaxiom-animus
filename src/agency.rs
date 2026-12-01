@@ -260,6 +260,18 @@ pub enum AssignmentStatus {
 }
 
 impl AssignmentStatus {
+    pub const ALL: [AssignmentStatus; 9] = [
+        AssignmentStatus::Proposed,
+        AssignmentStatus::Accepted,
+        AssignmentStatus::Declined,
+        AssignmentStatus::Active,
+        AssignmentStatus::Suspended,
+        AssignmentStatus::Fulfilled,
+        AssignmentStatus::Failed,
+        AssignmentStatus::Revoked,
+        AssignmentStatus::Expired,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             AssignmentStatus::Proposed => "proposed",

@@ -569,7 +569,7 @@ impl AgentPackage {
             None => false,
         };
         let produced = |key: &str, value: &Value| {
-            key == "agent.location"
+            key == crate::vocabulary::LOCATION_FACT
                 || self.actions.iter().any(|a| a.predicted_effects.iter().any(|(k, v)| v == value && (k == key || split_fact(k).map_or(false, |(s, p)| matches(key, s, p)))))
                 || self.inference_rules.iter().any(|r| matches(key, &r.output_subject, &r.output_predicate) && &r.output_value == value)
                 // A collective tells an assigned member so.

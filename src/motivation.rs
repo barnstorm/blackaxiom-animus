@@ -438,7 +438,7 @@ pub fn plan_for_agent_excluding(
 ) -> Result<std::result::Result<ActivePlan, GoapOutcome>> {
     let mut initial = beliefs.to_symbolic_state();
     if let Some(loc) = &agent.location {
-        initial.insert("agent.location".into(), loc.as_str().into());
+        initial.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
     }
     // Ranked parameters break ties between equally good plans: costs are scaled by RANK_SCALE and a ranked
     // grounding adds its position (below RANK_SCALE), so a base cost difference always outweighs rank.
