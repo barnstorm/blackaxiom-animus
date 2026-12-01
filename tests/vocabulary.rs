@@ -1,10 +1,11 @@
 //! ANIMUS's part of the one shared vocabulary (NEXUS specification 15; authoring guidance section 6).
 //!
-//! The kernel's own names are a vocabulary. An agent package lists every shared name it uses.
+//! The kernel's own names are a vocabulary. An agent package lists every shared name it uses, and can be
+//! checked against a vocabulary when it is loaded. Without a vocabulary it loads as it always did.
 
 use animus::content::AgentPackage;
 use animus::{builtin_vocabulary, VOCABULARY_OWNER};
-use nexus::{json, Reference, Symbol, SymbolKind, Value, Vocabulary};
+use nexus::{json, ErrorCode, Reference, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The specification's reference scenario (section 21) as a package, with a watch that takes orders, so that
 /// every section of the format that can name a shared symbol does.
@@ -170,6 +171,11 @@ fn project_vocabulary(without: Option<(SymbolKind, &str)>) -> Vocabulary {
     v
 }
 
+fn unresolved(e: &nexus::NexusError) -> Vec<(String, String, String)> {
+    let text = |r: &Value, key: &str| r.get(key).and_then(Value::as_str).unwrap().to_string();
+    e.details.get("unresolved").and_then(Value::as_list).unwrap().iter().map(|r| (text(r, "kind"), text(r, "id"), text(r, "at"))).collect()
+}
+
 fn triples(refs: &[Reference]) -> Vec<(String, String, String)> {
     refs.iter().map(|r| (r.kind.as_str().to_string(), r.id.clone(), r.at.clone())).collect()
 }
@@ -296,6 +302,7 @@ fn the_built_ins_and_the_packages_own_names_resolve_every_reference() {
     let v = project_vocabulary(None);
     let pkg = reference();
     assert_eq!(v.check(&pkg.references()), Vec::<Reference>::new());
+    pkg.check_vocabulary(&v).unwrap();
     // The three kernel names the package uses come from the kernel, not from the project.
     for builtin in ["open", "offers", "at"] {
         assert_eq!(v.resolve(Predicate, builtin).unwrap().owner, VOCABULARY_OWNER);
@@ -368,4 +375,63 @@ fn every_place_a_package_can_name_a_symbol_is_collected() {
         edit(&mut pkg);
         assert_eq!(v.check(&pkg.references()), vec![Reference::new(kind, id, at)], "{} {id} at {at}", kind.as_str());
     }
+}
+
+// ------------------------------------------------------------------------------------------- the check at load
+
+#[test]
+fn loading_against_a_vocabulary_refuses_a_package_that_names_something_unknown() {
+    let v = project_vocabulary(Some((Capability, "bear_arms")));
+    let expected: Vec<(String, String, String)> = ["actions/patrol", "agents/agent:captain", "agents/agent:guard1", "collectives/collective:watch"]
+        .iter()
+        .map(|at| ("capability".to_string(), "bear_arms".to_string(), at.to_string()))
+        .collect();
+
+    // Reading the exported form.
+    let e = AgentPackage::from_value_with_vocabulary(&reference_value(), &v).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnknownReference);
+    assert_eq!(unresolved(&e), expected);
+    assert_eq!(e.details.get("package_id").and_then(Value::as_str), Some("test:reference"));
+    assert!(e.message.contains("capability bear_arms at actions/patrol"), "{}", e.message);
+
+    // A package already in hand, and a kernel started from one.
+    let pkg = reference();
+    let e = pkg.check_vocabulary(&v).unwrap_err();
+    assert_eq!((e.code, unresolved(&e)), (ErrorCode::UnknownReference, expected.clone()));
+    let e = pkg.instantiate_with_vocabulary(&v).err().expect("the kernel is not started");
+    assert_eq!((e.code, unresolved(&e)), (ErrorCode::UnknownReference, expected));
+
+    // Every unresolved reference is listed, not only the first: the built-ins alone leave all the package's own.
+    let e = pkg.check_vocabulary(&builtin_vocabulary()).unwrap_err();
+    let own: Vec<(String, String, String)> = triples(&uses()).into_iter().filter(|(_, id, _)| !["open", "offers", "at"].contains(&id.as_str())).collect();
+    assert_eq!(unresolved(&e), own);
+
+    // With everything declared it loads, and runs as the same package loaded without a vocabulary does.
+    let full = project_vocabulary(None);
+    assert_eq!(AgentPackage::from_value_with_vocabulary(&reference_value(), &full).unwrap(), pkg);
+    let mut checked = pkg.instantiate_with_vocabulary(&full).unwrap();
+    let mut plain = pkg.instantiate().unwrap();
+    checked.step(6, 100).unwrap();
+    plain.step(6, 100).unwrap();
+    assert_eq!(checked.state_hash(), plain.state_hash());
+
+    // A file that is not a package is still refused for that, before any name is looked up.
+    assert_eq!(AgentPackage::from_value_with_vocabulary(&Value::map([("format", "something.else".into())]), &full).unwrap_err().code, ErrorCode::InvalidSchema);
+}
+
+#[test]
+fn a_package_loads_and_runs_with_no_vocabulary_at_all() {
+    // The kernel has to run alone (AN-A001): nothing about loading asks for a vocabulary.
+    let pkg = reference();
+    assert!(pkg.validate().iter().all(|i| !i.error), "{:?}", pkg.validate());
+    let mut kernel = pkg.instantiate().unwrap();
+    kernel.step(3, 100).unwrap();
+    assert_eq!(kernel.agents["agent:1"].current_goal.as_deref(), Some("acquire_food"));
+    assert_eq!(kernel.plans["agent:1"].steps, vec!["travel_to_market", "trade_at_market"]);
+    // The collective sent a guard to the gate on the captain's belief, and the order arrived as a belief.
+    assert_eq!(kernel.beliefs["agent:guard1"].get("gate", "ordered_to"), &Value::Bool(true));
+    // A name no vocabulary holds does not stop it either.
+    let mut odd = reference();
+    odd.actions[0].required_capabilities.insert("never_declared".into());
+    assert!(odd.instantiate().is_ok());
 }

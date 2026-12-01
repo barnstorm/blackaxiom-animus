@@ -1,11 +1,13 @@
 //! ANIMUS's part of the one shared vocabulary (NEXUS specification 15; authoring guidance section 6).
 //!
-//! Two things, and nothing that runs:
+//! Three things, and nothing that runs:
 //!
 //! - the names the kernel itself defines, as a `nexus::Vocabulary` ([`builtin_vocabulary`]);
-//! - every shared name an agent package uses, with where it is used ([`AgentPackage::references`]).
+//! - every shared name an agent package uses, with where it is used ([`AgentPackage::references`]);
+//! - a check of those uses against a vocabulary when a package is loaded
+//!   ([`AgentPackage::check_vocabulary`]).
 //!
-//! The kernel does not need a vocabulary to run (AN-A001).
+//! The kernel does not need a vocabulary. A package loaded without one loads as it always did (AN-A001).
 //!
 //! The constants here are the kernel's own spellings: the code that logs an event or reads a message uses
 //! them, and the vocabulary is built from them, so there is one list.
@@ -13,7 +15,8 @@
 use crate::agency::AssignmentStatus;
 use crate::beliefs::{PerceptionRule, PerceptionSource};
 use crate::content::{perception_to_value, split_fact, AgentPackage};
-use nexus::{Reference, Symbol, SymbolKind, Value, Vocabulary};
+use crate::kernel::AnimusKernel;
+use nexus::{ErrorCode, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The owner of every name the kernel defines.
 pub const VOCABULARY_OWNER: &str = "animus:core";
@@ -238,5 +241,36 @@ impl AgentPackage {
             }
         }
         uses.0
+    }
+
+    /// Checks every shared name the package uses against `vocabulary`. Fails with `UNKNOWN_REFERENCE` if any
+    /// names nothing; the error's details hold `package_id` and `unresolved`, a list of every such use as
+    /// `{kind, id, at}`, in the order of [`AgentPackage::references`].
+    ///
+    /// The vocabulary is used as given. For the kernel's own names to resolve, it must hold
+    /// [`builtin_vocabulary`].
+    pub fn check_vocabulary(&self, vocabulary: &Vocabulary) -> Result<()> {
+        let missing = vocabulary.check(&self.references());
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let listed: Vec<String> = missing.iter().map(|r| format!("{} {} at {}", r.kind.as_str(), r.id, r.at)).collect();
+        Err(NexusError::new(ErrorCode::UnknownReference, format!("package {} uses {} name(s) the vocabulary does not define: {}", self.package_id, missing.len(), listed.join("; ")))
+            .with_details(Value::map([("package_id", self.package_id.as_str().into()), ("unresolved", Value::List(missing.iter().map(Reference::to_value).collect()))])))
+    }
+
+    /// Reads a package as [`AgentPackage::from_value`] does, then checks it with
+    /// [`AgentPackage::check_vocabulary`].
+    pub fn from_value_with_vocabulary(v: &Value, vocabulary: &Vocabulary) -> Result<AgentPackage> {
+        let package = AgentPackage::from_value(v)?;
+        package.check_vocabulary(vocabulary)?;
+        Ok(package)
+    }
+
+    /// Checks the package with [`AgentPackage::check_vocabulary`], then starts a kernel as
+    /// [`AgentPackage::instantiate`] does. The kernel keeps nothing of the vocabulary.
+    pub fn instantiate_with_vocabulary(&self, vocabulary: &Vocabulary) -> Result<AnimusKernel> {
+        self.check_vocabulary(vocabulary)?;
+        self.instantiate()
     }
 }

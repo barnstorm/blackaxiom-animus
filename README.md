@@ -108,6 +108,27 @@ further beliefs:
 
 Tests: `tests/life.rs`.
 
+## Shared vocabulary (`src/vocabulary.rs`)
+
+The names ANIMUS shares with the world, the narrative and the host are symbols in a `nexus::Vocabulary` (NEXUS
+specification 15). ANIMUS lists them and checks them. It does not need a vocabulary to run.
+
+- `builtin_vocabulary()`: the names the kernel itself defines, owned by `animus:core`. The event types it logs, the
+  `agent.create` and `agent.created` messages of the C ABI, and the predicates `location`, `open`, `available`,
+  `offers` and `at`.
+- `AgentPackage::references()`: every shared name a package uses, as `{kind, id, at}`, where `at` is
+  `<section>/<definition id>`. A package names predicates (the part of a fact key after its last dot), actions,
+  the event types its perception rules match, and capabilities.
+- `AgentPackage::check_vocabulary(&vocabulary)`: fails with `UNKNOWN_REFERENCE` and lists every use that names
+  nothing. `from_value_with_vocabulary` and `instantiate_with_vocabulary` load and start a package with that check.
+  The vocabulary must hold the built-ins for the kernel's own names to resolve.
+- `from_value` and `instantiate` are unchanged and ask for no vocabulary.
+
+Not shared symbols, so not listed: needs, goals, rules, profiles and collectives (private to the kernel), and agents,
+subjects, places and groups (single entities).
+
+Tests: `tests/vocabulary.rs`.
+
 ## Calibration (`src/calibration.rs`)
 
 Spec 14.4 and A10: an action should end the same way about as often, and take about as long, whether the simulation
