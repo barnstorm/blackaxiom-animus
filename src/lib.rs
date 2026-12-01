@@ -34,5 +34,5 @@ pub use types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
-pub use vocabulary::{builtin_vocabulary, VOCABULARY_OWNER, VOCABULARY_VERSION};
+pub use vocabulary::{builtin_vocabulary, reference_world_vocabulary, REFERENCE_WORLD_OWNER, VOCABULARY_OWNER, VOCABULARY_VERSION};
 pub use world_provider::{ReferenceGraphWorld, WorldEvent, WorldFact, WorldProvider, WorldSnapshot};

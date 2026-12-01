@@ -116,6 +116,9 @@ specification 15). ANIMUS lists them and checks them. It does not need a vocabul
 - `builtin_vocabulary()`: the names the kernel itself defines, owned by `animus:core`. The event types it logs, the
   `agent.create` and `agent.created` messages of the C ABI, and the predicates `location`, `open`, `available`,
   `offers` and `at`.
+- `reference_world_vocabulary()`: the names of the optional reference graph world, owned by
+  `animus:reference_world`: the five commands it accepts and the six event types it emits. They are a world's
+  names. Add them only when the reference world fills the world slot.
 - `AgentPackage::references()`: every shared name a package uses, as `{kind, id, at}`, where `at` is
   `<section>/<definition id>`. A package names predicates (the part of a fact key after its last dot), actions,
   the event types its perception rules match, and capabilities.

@@ -40,6 +40,39 @@ pub struct ProviderInfo {
     pub authority_scopes: Vec<String>,
 }
 
+macro_rules! reference_names {
+    ($(#[$doc:meta])* $module:ident, $table:ident: $($konst:ident = $name:literal { $($field:literal: $kind:literal $(, optional: $optional:literal)?;)* })*) => {
+        $(#[$doc])*
+        pub mod $module {
+            $(pub const $konst: &str = $name;)*
+        }
+        /// `(name, [(field, type, optional)])`.
+        pub const $table: &[(&str, &[(&str, &str, bool)])] = &[$(($name, &[$(($field, $kind, false $(|| $optional)?)),*])),*];
+    };
+}
+
+reference_names! {
+    /// The commands the reference graph world accepts (spec 6.1 `submit`, 14.1). The kernel's trade coordinator
+    /// sends four of them to whichever providers it is given.
+    command, REFERENCE_WORLD_COMMANDS:
+    RESERVE = "reserve" { "reservation_id": "text"; "location": "text"; "resource": "text"; "amount": "int"; "owner": "text"; }
+    RELEASE = "release" { "reservation_id": "text"; }
+    CONSUME_STOCK = "consume_stock" { "reservation_id": "text", optional: true; "location": "text", optional: true; "resource": "text", optional: true; "amount": "int", optional: true; }
+    PRODUCE_STOCK = "produce_stock" { "location": "text"; "resource": "text"; "amount": "int"; }
+    TRAVEL = "travel" { "agent_id": "text"; "from": "text"; "to": "text"; }
+}
+
+reference_names! {
+    /// The event types the reference graph world emits, with the payload each carries.
+    event, REFERENCE_WORLD_EVENTS:
+    ROUTE_STATUS_CHANGED = "route.status_changed" { "from": "text"; "to": "text"; "open": "bool"; }
+    RESOURCE_RESERVED = "resource.reserved" { "reservation_id": "text"; "amount": "int"; }
+    RESOURCE_RELEASED = "resource.released" { "reservation_id": "text"; }
+    RESOURCE_CONSUMED = "resource.consumed" { "resource": "text"; "amount": "int"; }
+    RESOURCE_PRODUCED = "resource.produced" { "resource": "text"; "amount": "int"; }
+    AGENT_TRAVELLED = "agent.travelled" { "from": "text"; "to": "text"; }
+}
+
 /// Abstract world provider contract (spec 6.1). External or reference providers implement this trait.
 pub trait WorldProvider {
     fn describe(&self) -> ProviderInfo;
@@ -137,7 +170,7 @@ impl ReferenceGraphWorld {
             e.open = open;
             self.revision += 1;
             self.push_event(
-                "route.status_changed",
+                event::ROUTE_STATUS_CHANGED,
                 &format!("route:{from}>{to}"),
                 Value::map([("from", from.into()), ("to", to.into()), ("open", open.into())]),
                 visible_to,
@@ -300,10 +333,10 @@ impl WorldProvider for ReferenceGraphWorld {
         let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
         let n = |k: &str| params.get(k).and_then(Value::as_int).unwrap_or(0);
         Ok(match command_type {
-            "reserve" | "consume_stock" => n("amount") > 0 && self.available_stock(s("location"), s("resource")) >= n("amount"),
-            "release" => self.reservations.contains_key(s("reservation_id")),
-            "produce_stock" => n("amount") > 0,
-            "travel" => self.route_cost(s("from"), s("to")).is_some(),
+            command::RESERVE | command::CONSUME_STOCK => n("amount") > 0 && self.available_stock(s("location"), s("resource")) >= n("amount"),
+            command::RELEASE => self.reservations.contains_key(s("reservation_id")),
+            command::PRODUCE_STOCK => n("amount") > 0,
+            command::TRAVEL => self.route_cost(s("from"), s("to")).is_some(),
             _ => false,
         })
     }
@@ -322,7 +355,7 @@ impl WorldProvider for ReferenceGraphWorld {
         let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let n = |k: &str| params.get(k).and_then(Value::as_int).unwrap_or(0);
         let res = match command_type {
-            "reserve" => {
+            command::RESERVE => {
                 let (res_id, loc, resource, amount, owner) = (s("reservation_id"), s("location"), s("resource"), n("amount"), s("owner"));
                 if amount <= 0 || self.available_stock(&loc, &resource) < amount {
                     Err(NexusError::new(ErrorCode::InsufficientResource, format!("insufficient {resource} at {loc}")))
@@ -332,21 +365,21 @@ impl WorldProvider for ReferenceGraphWorld {
                         ResourceReservation { id: res_id.clone(), location: loc.clone(), resource: resource.clone(), amount, owner, expires_tick: self.tick + 100 },
                     );
                     self.revision += 1;
-                    let seq = self.push_event("resource.reserved", &loc, Value::map([("reservation_id", res_id.as_str().into()), ("amount", amount.into())]), None);
+                    let seq = self.push_event(event::RESOURCE_RESERVED, &loc, Value::map([("reservation_id", res_id.as_str().into()), ("amount", amount.into())]), None);
                     Ok(seq)
                 }
             }
-            "release" => {
+            command::RELEASE => {
                 let res_id = s("reservation_id");
                 if self.reservations.remove(&res_id).is_some() {
                     self.revision += 1;
-                    let seq = self.push_event("resource.released", &res_id, Value::map([("reservation_id", res_id.as_str().into())]), None);
+                    let seq = self.push_event(event::RESOURCE_RELEASED, &res_id, Value::map([("reservation_id", res_id.as_str().into())]), None);
                     Ok(seq)
                 } else {
                     Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown reservation {res_id}")))
                 }
             }
-            "consume_stock" => {
+            command::CONSUME_STOCK => {
                 let (loc, resource, amount) = (s("location"), s("resource"), n("amount"));
                 let res_id = s("reservation_id");
                 if !res_id.is_empty() {
@@ -360,7 +393,7 @@ impl WorldProvider for ReferenceGraphWorld {
                     }
                     self.stocks.insert((r.location.clone(), r.resource.clone()), bal - r.amount);
                     self.revision += 1;
-                    let seq = self.push_event("resource.consumed", &r.location, Value::map([("resource", r.resource.as_str().into()), ("amount", r.amount.into())]), None);
+                    let seq = self.push_event(event::RESOURCE_CONSUMED, &r.location, Value::map([("resource", r.resource.as_str().into()), ("amount", r.amount.into())]), None);
                     Ok(seq)
                 } else if amount <= 0 || self.available_stock(&loc, &resource) < amount {
                     Err(NexusError::new(ErrorCode::InsufficientResource, format!("insufficient {resource} at {loc}")))
@@ -368,25 +401,25 @@ impl WorldProvider for ReferenceGraphWorld {
                     let bal = self.stocks.get(&(loc.clone(), resource.clone())).copied().unwrap_or(0);
                     self.stocks.insert((loc.clone(), resource.clone()), bal - amount);
                     self.revision += 1;
-                    let seq = self.push_event("resource.consumed", &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
+                    let seq = self.push_event(event::RESOURCE_CONSUMED, &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
                     Ok(seq)
                 }
             }
-            "produce_stock" => {
+            command::PRODUCE_STOCK => {
                 let (loc, resource, amount) = (s("location"), s("resource"), n("amount"));
                 let bal = self.stocks.get(&(loc.clone(), resource.clone())).copied().unwrap_or(0);
                 self.stocks.insert((loc.clone(), resource.clone()), bal + amount);
                 self.revision += 1;
-                let seq = self.push_event("resource.produced", &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
+                let seq = self.push_event(event::RESOURCE_PRODUCED, &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
                 Ok(seq)
             }
-            "travel" => {
+            command::TRAVEL => {
                 let (from, to) = (s("from"), s("to"));
                 if self.route_cost(&from, &to).is_none() {
                     Err(NexusError::new(ErrorCode::PreconditionFailed, format!("no open route from {from} to {to}")))
                 } else {
                     self.revision += 1;
-                    let seq = self.push_event("agent.travelled", &s("agent_id"), Value::map([("from", from.as_str().into()), ("to", to.as_str().into())]), None);
+                    let seq = self.push_event(event::AGENT_TRAVELLED, &s("agent_id"), Value::map([("from", from.as_str().into()), ("to", to.as_str().into())]), None);
                     Ok(seq)
                 }
             }

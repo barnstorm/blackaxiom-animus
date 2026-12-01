@@ -15,7 +15,7 @@ use crate::types::{
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
 use crate::vocabulary::{assignment_event, event};
-use crate::world_provider::WorldProvider;
+use crate::world_provider::{command, WorldProvider};
 use nexus::message::{req, req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -99,7 +99,7 @@ impl TradeCoordinator {
         let rb = format!("res:{trade_id}:b");
         let r1 = prov_a.submit(
             &format!("{trade_id}:reserve_a"),
-            "reserve",
+            command::RESERVE,
             &Value::map([("reservation_id", ra.as_str().into()), ("location", loc_a.into()), ("resource", res_a.into()), ("amount", qty_a.into()), ("owner", trade_id.into())]),
         )?;
         if r1.status != Status::Completed {
@@ -107,27 +107,27 @@ impl TradeCoordinator {
         }
         let r2 = prov_b.submit(
             &format!("{trade_id}:reserve_b"),
-            "reserve",
+            command::RESERVE,
             &Value::map([("reservation_id", rb.as_str().into()), ("location", loc_b.into()), ("resource", res_b.into()), ("amount", qty_b.into()), ("owner", trade_id.into())]),
         );
         match r2 {
             Ok(rec) if rec.status == Status::Completed => {}
             _ => {
                 // Release first reservation cleanly
-                let _ = prov_a.submit(&format!("{trade_id}:release_a"), "release", &Value::map([("reservation_id", ra.as_str().into())]));
+                let _ = prov_a.submit(&format!("{trade_id}:release_a"), command::RELEASE, &Value::map([("reservation_id", ra.as_str().into())]));
                 self.trades_compensated += 1;
                 return Ok(false);
             }
         }
         // Commit A
-        let c1 = prov_a.submit(&format!("{trade_id}:commit_a"), "consume_stock", &Value::map([("reservation_id", ra.as_str().into())]))?;
+        let c1 = prov_a.submit(&format!("{trade_id}:commit_a"), command::CONSUME_STOCK, &Value::map([("reservation_id", ra.as_str().into())]))?;
         if c1.status != Status::Completed {
-            let _ = prov_b.submit(&format!("{trade_id}:release_b"), "release", &Value::map([("reservation_id", rb.as_str().into())]));
+            let _ = prov_b.submit(&format!("{trade_id}:release_b"), command::RELEASE, &Value::map([("reservation_id", rb.as_str().into())]));
             self.trades_compensated += 1;
             return Ok(false);
         }
         // Commit B — if B fails (e.g., provider B unavailable), compensate A by restoring its stock (V-022)!
-        let c2 = prov_b.submit(&format!("{trade_id}:commit_b"), "consume_stock", &Value::map([("reservation_id", rb.as_str().into())]));
+        let c2 = prov_b.submit(&format!("{trade_id}:commit_b"), command::CONSUME_STOCK, &Value::map([("reservation_id", rb.as_str().into())]));
         match c2 {
             Ok(rec) if rec.status == Status::Completed => {
                 self.trades_committed += 1;
@@ -136,10 +136,10 @@ impl TradeCoordinator {
             _ => {
                 let _ = prov_a.submit(
                     &format!("{trade_id}:compensate_a"),
-                    "produce_stock",
+                    command::PRODUCE_STOCK,
                     &Value::map([("location", loc_a.into()), ("resource", res_a.into()), ("amount", qty_a.into())]),
                 );
-                let _ = prov_b.submit(&format!("{trade_id}:release_b"), "release", &Value::map([("reservation_id", rb.as_str().into())]));
+                let _ = prov_b.submit(&format!("{trade_id}:release_b"), command::RELEASE, &Value::map([("reservation_id", rb.as_str().into())]));
                 self.trades_compensated += 1;
                 Ok(false)
             }

@@ -2,9 +2,12 @@
 //!
 //! The kernel's own names are a vocabulary. An agent package lists every shared name it uses, and can be
 //! checked against a vocabulary when it is loaded. Without a vocabulary it loads as it always did.
+//!
+//! The reference graph world stands in the world slot, so its names are a vocabulary of their own.
 
 use animus::content::AgentPackage;
-use animus::{builtin_vocabulary, VOCABULARY_OWNER};
+use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
+use animus::{builtin_vocabulary, reference_world_vocabulary, REFERENCE_WORLD_OWNER, VOCABULARY_OWNER};
 use nexus::{json, ErrorCode, Reference, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The specification's reference scenario (section 21) as a package, with a watch that takes orders, so that
@@ -434,4 +437,91 @@ fn a_package_loads_and_runs_with_no_vocabulary_at_all() {
     let mut odd = reference();
     odd.actions[0].required_capabilities.insert("never_declared".into());
     assert!(odd.instantiate().is_ok());
+}
+
+// --------------------------------------------------------------------------------- the reference graph world
+
+fn names(list: Option<&Value>) -> Vec<String> {
+    list.and_then(Value::as_list).unwrap().iter().map(|f| f.get("name").and_then(Value::as_str).unwrap().to_string()).collect()
+}
+
+#[test]
+fn the_reference_world_declares_exactly_the_commands_it_accepts_and_the_events_it_emits() {
+    let v = reference_world_vocabulary();
+    assert_eq!(REFERENCE_WORLD_OWNER, "animus:reference_world");
+    assert!(v.symbols().all(|s| s.owner == REFERENCE_WORLD_OWNER && s.version == env!("CARGO_PKG_VERSION")));
+    let actions: Vec<&str> = v.of_kind(Action).map(|s| s.id.as_str()).collect();
+    assert_eq!(actions, ["consume_stock", "produce_stock", "release", "reserve", "travel"]);
+    let events: Vec<&str> = v.of_kind(Event).map(|s| s.id.as_str()).collect();
+    assert_eq!(events, ["agent.travelled", "resource.consumed", "resource.produced", "resource.released", "resource.reserved", "route.status_changed"]);
+    assert_eq!(v.len(), 11, "it defines commands and events only");
+    assert_eq!(names(v.get(Action, "reserve").unwrap().definition.get("parameters")), ["reservation_id", "location", "resource", "amount", "owner"]);
+
+    // It is a world's vocabulary, separate from the kernel's: the two share no name, so a project that fills the
+    // world slot with something else leaves this one out and loses nothing of the kernel's.
+    let mut both = builtin_vocabulary();
+    both.add_file(&json::parse(&json::encode(&v.to_file(REFERENCE_WORLD_OWNER, env!("CARGO_PKG_VERSION")))).unwrap()).unwrap();
+    assert_eq!(both.len(), builtin_vocabulary().len() + v.len());
+    assert_eq!(both.imported(VOCABULARY_OWNER).count(), v.len());
+
+    // Drive the world through everything it does. Each declared command is accepted, each event it emits is
+    // declared with exactly the payload fields it carries, and each declared event is emitted.
+    let mut w = ReferenceGraphWorld::new("world");
+    w.add_route("settlement", "market", 2, true);
+    w.set_stock("market", "food", 10);
+    let s = |x: &str| Value::from(x);
+    let commands: Vec<(&str, Value)> = vec![
+        ("reserve", Value::map([("reservation_id", s("r1")), ("location", s("market")), ("resource", s("food")), ("amount", 4.into()), ("owner", s("agent:1"))])),
+        ("consume_stock", Value::map([("reservation_id", s("r1"))])),
+        ("reserve", Value::map([("reservation_id", s("r2")), ("location", s("market")), ("resource", s("food")), ("amount", 1.into()), ("owner", s("agent:1"))])),
+        ("release", Value::map([("reservation_id", s("r2"))])),
+        ("consume_stock", Value::map([("location", s("market")), ("resource", s("food")), ("amount", 2.into())])),
+        ("produce_stock", Value::map([("location", s("market")), ("resource", s("food")), ("amount", 3.into())])),
+        ("travel", Value::map([("agent_id", s("agent:1")), ("from", s("settlement")), ("to", s("market"))])),
+    ];
+    let mut used = std::collections::BTreeSet::new();
+    for (i, (command, params)) in commands.iter().enumerate() {
+        let declared = names(v.get(Action, command).unwrap_or_else(|| panic!("{command} is not declared")).definition.get("parameters"));
+        for key in params.as_map().unwrap().keys() {
+            assert!(declared.contains(key), "{command} was sent {key}, which it does not declare");
+        }
+        assert_eq!(w.submit(&format!("c{i}"), command, params).unwrap().status, nexus::Status::Completed, "{command}");
+        used.insert(*command);
+    }
+    assert_eq!(used.len(), v.of_kind(Action).count(), "every declared command was sent");
+    assert_eq!(w.submit("cx", "teleport", &Value::map([])).unwrap().status, nexus::Status::Rejected, "an undeclared command is refused");
+    assert!(!v.contains(Action, "teleport"));
+    w.set_route_open("settlement", "market", false, None);
+
+    let mut emitted = std::collections::BTreeSet::new();
+    for e in w.poll_events(0, 100).unwrap() {
+        let symbol = v.get(Event, &e.event_type).unwrap_or_else(|| panic!("{} is emitted and not declared", e.event_type));
+        let carried: Vec<String> = e.payload.as_map().unwrap().keys().cloned().collect();
+        let mut declared = names(symbol.definition.get("fields"));
+        declared.sort();
+        assert_eq!(carried, declared, "the payload of {}", e.event_type);
+        emitted.insert(e.event_type);
+    }
+    assert_eq!(emitted.len(), v.of_kind(Event).count(), "every declared event was emitted: {emitted:?}");
+}
+
+#[test]
+fn a_package_run_against_the_reference_world_takes_its_event_names_from_it() {
+    // The package's perception rule matches the world's `route.status_changed`. With the reference world in the
+    // world slot, that name is the world's to declare, not the package's.
+    let mut v = project_vocabulary(Some((Event, "route.status_changed")));
+    assert_eq!(v.check(&reference().references()), vec![Reference::new(Event, "route.status_changed", "perception_rules/perception:route_closed")]);
+    v.add_file(&reference_world_vocabulary().to_file(REFERENCE_WORLD_OWNER, env!("CARGO_PKG_VERSION"))).unwrap();
+    reference().check_vocabulary(&v).unwrap();
+    assert_eq!(v.resolve(Event, "route.status_changed").unwrap().owner, REFERENCE_WORLD_OWNER);
+
+    // And the rule does fire on the event the world emits under that name: the names agree at run time too.
+    let mut world = ReferenceGraphWorld::new("world");
+    world.add_route("settlement", "market", 2, true);
+    world.set_route_open("settlement", "market", false, None);
+    let event = world.poll_events(0, 10).unwrap().pop().unwrap();
+    assert!(v.contains(Event, &event.event_type));
+    let seen = reference().perception_rules[0].observe(&event.event_type, &event.subject, &event.payload, &["agent:1".to_string()], 1, "world");
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].subject.as_str(), seen[0].predicate.as_str(), &seen[0].value), ("route:settlement>market", "passable", &Value::Bool(false)));
 }

@@ -2,7 +2,8 @@
 //!
 //! Three things, and nothing that runs:
 //!
-//! - the names the kernel itself defines, as a `nexus::Vocabulary` ([`builtin_vocabulary`]);
+//! - the names the kernel itself defines, as a `nexus::Vocabulary` ([`builtin_vocabulary`]), and separately
+//!   those of the optional reference world ([`reference_world_vocabulary`]);
 //! - every shared name an agent package uses, with where it is used ([`AgentPackage::references`]);
 //! - a check of those uses against a vocabulary when a package is loaded
 //!   ([`AgentPackage::check_vocabulary`]).
@@ -16,6 +17,7 @@ use crate::agency::AssignmentStatus;
 use crate::beliefs::{PerceptionRule, PerceptionSource};
 use crate::content::{perception_to_value, split_fact, AgentPackage};
 use crate::kernel::AnimusKernel;
+use crate::world_provider::{REFERENCE_WORLD_COMMANDS, REFERENCE_WORLD_EVENTS};
 use nexus::{ErrorCode, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The owner of every name the kernel defines.
@@ -108,6 +110,41 @@ pub fn builtin_vocabulary() -> Vocabulary {
     for rule in std::iter::once(PerceptionRule::reference_open()).chain(crate::life::affordance_perception()) {
         if let PerceptionSource::Literal(Value::Str(predicate)) = &rule.predicate {
             define(SymbolKind::Predicate, predicate, Value::map([("sensor", perception_to_value(&rule))]));
+        }
+    }
+    v
+}
+
+/// The owner of the names the reference graph world defines. They are a world's names, not the kernel's: a
+/// project whose world is something else does not load them.
+pub const REFERENCE_WORLD_OWNER: &str = "animus:reference_world";
+
+/// The names of the optional reference world provider (ARC-004), for a project that puts it in the world slot:
+/// the commands it accepts as `action` symbols with their parameters, and the events it emits as `event`
+/// symbols with their payload fields. Owned by [`REFERENCE_WORLD_OWNER`] at [`VOCABULARY_VERSION`].
+///
+/// It shares no name with [`builtin_vocabulary`]. Its `open` fact is the kernel's `open` predicate, which the
+/// kernel's vocabulary defines; its `stock.<resource>` facts take their second half from content.
+pub fn reference_world_vocabulary() -> Vocabulary {
+    let mut v = Vocabulary::new();
+    let typed = |fields: &[(&str, &str, bool)]| {
+        Value::List(
+            fields
+                .iter()
+                .map(|(name, kind, optional)| {
+                    let mut f = vec![("name", Value::from(*name)), ("type", Value::from(*kind))];
+                    if *optional {
+                        f.push(("optional", true.into()));
+                    }
+                    Value::map(f)
+                })
+                .collect(),
+        )
+    };
+    for (kind, list, table) in [(SymbolKind::Action, "parameters", REFERENCE_WORLD_COMMANDS), (SymbolKind::Event, "fields", REFERENCE_WORLD_EVENTS)] {
+        for (name, fields) in table {
+            let symbol = Symbol::new(kind, name, REFERENCE_WORLD_OWNER, VOCABULARY_VERSION, Value::map([(list, typed(fields))])).expect("the reference world's names are valid symbols");
+            v.define(symbol).expect("the reference world defines each of its names once");
         }
     }
     v
