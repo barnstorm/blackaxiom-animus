@@ -22,6 +22,8 @@ pub struct NexusWorld {
     supports_submit: bool,
     supports_cancel: bool,
     scopes: Vec<String>,
+    /// The kinds of topology the provider advertises (spec 6.4): its `topology.` capabilities.
+    topology: Vec<String>,
 }
 
 impl std::fmt::Debug for NexusWorld {
@@ -66,6 +68,7 @@ impl NexusWorld {
             supports_submit: d.capabilities.contains(cap::ACTION_SUBMIT),
             supports_cancel: d.capabilities.contains(cap::ACTION_CANCEL),
             scopes: d.authority_scopes.clone(),
+            topology: d.capabilities.iter().filter(|c| c.starts_with("topology.")).cloned().collect(),
         }
     }
 
@@ -95,6 +98,10 @@ impl NexusWorld {
 impl WorldProvider for NexusWorld {
     fn describe(&self) -> ProviderInfo {
         ProviderInfo { id: self.id.clone(), read_only: !self.supports_submit, supports_cancel: self.supports_cancel, authority_scopes: self.scopes.clone() }
+    }
+
+    fn topology(&self) -> Vec<String> {
+        self.topology.clone()
     }
 
     fn snapshot(&self) -> Result<WorldSnapshot> {

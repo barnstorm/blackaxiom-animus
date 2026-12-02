@@ -1,5 +1,6 @@
 //! World provider contract and standalone `ReferenceGraphWorld` provider (spec 6, 14, V-001, V-002, V-008, V-016, V-018).
 
+use crate::beliefs::{PerceptionRecipients, PerceptionRule, PerceptionSource};
 use nexus::{ErrorCode, NexusError, Receipt, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,10 +56,113 @@ reference_names! {
     TRAVEL = "travel" { "agent_id": "string"; "from": "string"; "to": "string"; }
 }
 
+/// The kinds of topology a world can serve (spec 6.4). A provider says which it serves (`WorldProvider::topology`)
+/// and a consumer asks only for those. A graph, a grid, a continuous space, a hierarchy or no spatial model: the
+/// kernel keeps none of them and takes what they return as opaque values and quantities.
+pub mod topology {
+    /// Semantic locations and containment.
+    pub const LOCATIONS: &str = "topology.locations";
+    /// Connectivity and traversal cost.
+    pub const CONNECTIVITY: &str = "topology.connectivity";
+    /// Route estimation and route validation.
+    pub const ROUTE: &str = "topology.route";
+    /// Spatial queries and proximity. A graph has no geometry and does not serve it.
+    pub const PROXIMITY: &str = "topology.proximity";
+    /// Environmental conditions, hazards among them.
+    pub const CONDITIONS: &str = "topology.conditions";
+    /// Resource availability and interaction opportunities.
+    pub const OPPORTUNITIES: &str = "topology.opportunities";
+    /// Every kind, in the order the specification lists them.
+    pub const ALL: [&str; 6] = [LOCATIONS, CONNECTIVITY, ROUTE, PROXIMITY, CONDITIONS, OPPORTUNITIES];
+}
+
+/// A semantic location of the reference world (spec 14.3): what a place exposes, as data. It prescribes nothing.
+/// An agent discovers what a place offers through observations or authorized queries (`AnimusKernel::
+/// ask_location`), and the world, not the agent, says whether an entity may enter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub id: String,
+    /// The place this one is inside, if any (spec 6.4 containment).
+    pub within: Option<String>,
+    /// The actions the place offers, by action id (affordances).
+    pub affordances: Vec<String>,
+    /// How many owners may hold a reservation here at once; `None` is no limit.
+    pub capacity: Option<i64>,
+    /// The access rule: the entities that may enter. Empty: anyone may.
+    pub access: Vec<String>,
+    /// Named dangers present.
+    pub hazards: Vec<String>,
+}
+
+impl Location {
+    /// A place that exposes nothing yet: anyone may enter, nothing is offered, nothing threatens.
+    pub fn new(id: &str) -> Self {
+        Location { id: id.into(), within: None, affordances: Vec::new(), capacity: None, access: Vec::new(), hazards: Vec::new() }
+    }
+
+    /// Whether the world lets `entity` enter (spec 14.3 access rules): the rule is a list, and membership is the
+    /// whole of it.
+    pub fn admits(&self, entity: &str) -> bool {
+        self.access.is_empty() || self.access.iter().any(|e| e == entity)
+    }
+
+    /// What the place exposes, field by field: only what is set, so a bare place exposes nothing.
+    pub fn fields(&self) -> Vec<(&'static str, Value)> {
+        let mut out = Vec::new();
+        if let Some(w) = &self.within {
+            out.push((crate::vocabulary::place::WITHIN, w.as_str().into()));
+        }
+        if !self.affordances.is_empty() {
+            out.push((crate::vocabulary::place::OFFERS, Value::List(self.affordances.iter().map(|s| s.as_str().into()).collect())));
+        }
+        if let Some(c) = self.capacity {
+            out.push((crate::vocabulary::place::CAPACITY, c.into()));
+        }
+        if !self.access.is_empty() {
+            out.push((crate::vocabulary::place::ACCESS, Value::List(self.access.iter().map(|s| s.as_str().into()).collect())));
+        }
+        if !self.hazards.is_empty() {
+            out.push((crate::vocabulary::place::HAZARD, Value::List(self.hazards.iter().map(|s| s.as_str().into()).collect())));
+        }
+        out
+    }
+
+    /// The record as the world exposes it.
+    pub fn to_value(&self) -> Value {
+        let mut m = BTreeMap::from([("id".to_string(), self.id.as_str().into())]);
+        for (field, value) in [
+            ("within", self.within.as_ref().map(|w| w.as_str().into())),
+            ("affordances", (!self.affordances.is_empty()).then(|| Value::List(self.affordances.iter().map(|s| s.as_str().into()).collect()))),
+            ("capacity", self.capacity.map(Value::from)),
+            ("access", (!self.access.is_empty()).then(|| Value::List(self.access.iter().map(|s| s.as_str().into()).collect()))),
+            ("hazards", (!self.hazards.is_empty()).then(|| Value::List(self.hazards.iter().map(|s| s.as_str().into()).collect()))),
+        ] {
+            if let Some(v) = value {
+                m.insert(field.to_string(), v);
+            }
+        }
+        Value::Map(m)
+    }
+
+    /// Reads a record as `to_value` wrote it; a field that is absent is a field not set.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let list = |k: &str| v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Ok(Location {
+            id: nexus::message::req_str(v, "id")?,
+            within: v.get("within").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+            affordances: list("affordances"),
+            capacity: v.get("capacity").and_then(Value::as_int),
+            access: list("access"),
+            hazards: list("hazards"),
+        })
+    }
+}
+
 reference_names! {
     /// The event types the reference graph world emits, with the payload each carries.
     event, REFERENCE_WORLD_EVENTS:
     ROUTE_STATUS_CHANGED = "route.status_changed" { "from": "string"; "to": "string"; "open": "bool"; }
+    LOCATION_CHANGED = "location.changed" { "id": "string"; "within": "string", optional: true; "affordances": "list"; "capacity": "int", optional: true; "access": "list"; "hazards": "list"; }
     RESOURCE_RESERVED = "resource.reserved" { "reservation_id": "string"; "amount": "int"; }
     RESOURCE_RELEASED = "resource.released" { "reservation_id": "string"; }
     RESOURCE_CONSUMED = "resource.consumed" { "resource": "string"; "amount": "int"; }
@@ -69,6 +173,11 @@ reference_names! {
 /// Abstract world provider contract (spec 6.1). External or reference providers implement this trait.
 pub trait WorldProvider {
     fn describe(&self) -> ProviderInfo;
+    /// The kinds of topology this provider serves (spec 6.4), as `topology::` names. Empty: it serves none, and
+    /// the kernel asks it for no space.
+    fn topology(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn snapshot(&self) -> Result<WorldSnapshot>;
     fn watermark(&self) -> Tick;
     fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<WorldEvent>>;
@@ -86,8 +195,47 @@ pub trait WorldProvider {
 pub struct RouteEdge {
     pub from: String,
     pub to: String,
+    /// Traversal cost the route is least-cost by (spec 6.4).
     pub cost: i64,
+    /// How long the traversal takes, in ticks: a quantity a provider may return.
+    pub duration: Tick,
+    /// How dangerous the traversal is, 0..=1000: a quantity a provider may return.
+    pub risk: i64,
+    /// Whether it may be traversed now. Closed is a traversal restriction.
     pub open: bool,
+}
+
+impl RouteEdge {
+    /// A route of `cost`, taking as long as it costs, with no risk, open.
+    pub fn new(from: &str, to: &str, cost: i64) -> Self {
+        RouteEdge { from: from.into(), to: to.into(), cost, duration: cost, risk: 0, open: true }
+    }
+}
+
+/// What the world says of a route it estimated (spec 6.4): the quantities it returns, never a geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteEstimate {
+    pub cost: i64,
+    /// The time the whole route takes.
+    pub duration: Tick,
+    /// The most dangerous stretch of the route.
+    pub risk: i64,
+    pub path: Vec<String>,
+    /// `"closed"` when an edge of it is closed, `"forbidden"` when the destination does not admit the
+    /// traveller, and `None` when the route may be taken.
+    pub restriction: Option<&'static str>,
+}
+
+impl RouteEstimate {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("cost", self.cost.into()),
+            ("duration", self.duration.into()),
+            ("risk", self.risk.into()),
+            ("path", Value::List(self.path.iter().map(|s| s.as_str().into()).collect())),
+            ("restriction", self.restriction.map_or(Value::Null, Value::from)),
+        ])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +251,35 @@ pub struct ResourceReservation {
 /// Standalone reference graph world provider (spec 6, 14, 21).
 /// Supports locations, routes (with open/close), resource stocks, atomic reservations (V-008),
 /// idempotent commands (V-009, V-010), sequence-numbered events (V-016), and watermark control (V-018).
+/// The reference graph world's location sensors (spec 14.3): an event that describes a place (`location.changed`,
+/// with the place as `id` and whatever it exposes) teaches whoever may see it how many it holds (`capacity`),
+/// who may enter (`access`), what threatens there (`hazard`) and what it is `within`). A field the event does
+/// not carry teaches nothing. What the place `offers` is the affordance sensors' predicate, learned from
+/// opportunity events as before and from the location query (`AnimusKernel::ask_location`). Agents then use
+/// these beliefs with their ordinary goals, actions and decision point.
+pub fn location_perception() -> Vec<PerceptionRule> {
+    [
+        (crate::vocabulary::place::CAPACITY, "capacity"),
+        (crate::vocabulary::place::ACCESS, "access"),
+        (crate::vocabulary::place::HAZARD, "hazards"),
+        (crate::vocabulary::place::WITHIN, "within"),
+    ]
+    .into_iter()
+    .map(|(predicate, field)| PerceptionRule {
+        id: format!("perception:place_{field}"),
+        event_type: "*".into(),
+        subject: PerceptionSource::Payload("id".into()),
+        predicate: PerceptionSource::Literal(predicate.into()),
+        value: PerceptionSource::Payload(field.into()),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: vec![],
+    })
+    .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct ReferenceGraphWorld {
     pub id: String,
@@ -110,7 +287,8 @@ pub struct ReferenceGraphWorld {
     pub tick: Tick,
     pub watermark_tick: Tick,
     pub revision: u64,
-    pub locations: BTreeSet<String>,
+    /// Semantic locations (spec 14.3), by id. A place a route reaches and nothing has described is bare.
+    pub locations: BTreeMap<String, Location>,
     pub routes: BTreeMap<(String, String), RouteEdge>,
     /// `(location, resource) -> total balance`
     pub stocks: BTreeMap<(String, String), i64>,
@@ -133,7 +311,7 @@ impl ReferenceGraphWorld {
             tick: 0,
             watermark_tick: 1_000_000,
             revision: 0,
-            locations: BTreeSet::new(),
+            locations: BTreeMap::new(),
             routes: BTreeMap::new(),
             stocks: BTreeMap::new(),
             reservations: BTreeMap::new(),
@@ -146,16 +324,114 @@ impl ReferenceGraphWorld {
     }
 
     pub fn add_location(&mut self, loc: &str) {
-        self.locations.insert(loc.into());
+        self.locations.entry(loc.into()).or_insert_with(|| Location::new(loc));
     }
 
     pub fn add_route(&mut self, from: &str, to: &str, cost: i64, bidirectional: bool) {
-        self.locations.insert(from.into());
-        self.locations.insert(to.into());
-        self.routes.insert((from.into(), to.into()), RouteEdge { from: from.into(), to: to.into(), cost, open: true });
+        self.add_location(from);
+        self.add_location(to);
+        self.routes.insert((from.into(), to.into()), RouteEdge::new(from, to, cost));
         if bidirectional {
-            self.routes.insert((to.into(), from.into()), RouteEdge { from: to.into(), to: from.into(), cost, open: true });
+            self.routes.insert((to.into(), from.into()), RouteEdge::new(to, from, cost));
         }
+    }
+
+    /// Describes a place: what it offers, holds, admits and threatens (spec 14.3), and publishes the change so
+    /// that whoever may see it learns it (everyone, unless `visible_to` says otherwise).
+    pub fn set_location(&mut self, location: Location, visible_to: Option<BTreeSet<String>>) {
+        let payload = location.to_value();
+        let id = location.id.clone();
+        self.locations.insert(id.clone(), location);
+        self.revision += 1;
+        self.push_event(event::LOCATION_CHANGED, &id, payload, visible_to);
+    }
+
+    pub fn location(&self, id: &str) -> Option<&Location> {
+        self.locations.get(id)
+    }
+
+    /// Sets a route's cost, duration, risk and openness, publishing a change of openness as `set_route_open` does.
+    pub fn set_route(&mut self, edge: RouteEdge, visible_to: Option<BTreeSet<String>>) {
+        let (from, to, open) = (edge.from.clone(), edge.to.clone(), edge.open);
+        self.add_location(&from);
+        self.add_location(&to);
+        let was = self.routes.get(&(from.clone(), to.clone())).map(|e| e.open);
+        self.routes.insert((from.clone(), to.clone()), edge);
+        self.revision += 1;
+        if was != Some(open) {
+            self.push_event(event::ROUTE_STATUS_CHANGED, &format!("route:{from}>{to}"), Value::map([("from", from.into()), ("to", to.into()), ("open", open.into())]), visible_to);
+        }
+    }
+
+    /// The least-cost route from `from` to `to`: over open edges, or over any edge when `open_only` is false.
+    /// Uniform-cost; equal costs keep canonical order. Duration is the time of the whole route, risk its worst
+    /// stretch.
+    pub fn estimate(&self, from: &str, to: &str, open_only: bool) -> Option<RouteEstimate> {
+        let mut best: BTreeMap<String, RouteEstimate> = BTreeMap::new();
+        let mut frontier: BTreeSet<(i64, Vec<String>)> = BTreeSet::new();
+        frontier.insert((0, vec![from.into()]));
+        best.insert(from.into(), RouteEstimate { cost: 0, duration: 0, risk: 0, path: vec![from.into()], restriction: None });
+        while let Some((cost, path)) = frontier.pop_first() {
+            let cur = path.last()?;
+            let so_far = best.get(cur)?;
+            if cost > so_far.cost {
+                continue;
+            }
+            if cur == to {
+                return Some(so_far.clone());
+            }
+            let so_far = so_far.clone();
+            for ((f, t), edge) in &self.routes {
+                if f == cur && (!open_only || edge.open) {
+                    let mut np = path.clone();
+                    np.push(t.clone());
+                    let next = RouteEstimate { cost: cost + edge.cost, duration: so_far.duration + edge.duration, risk: so_far.risk.max(edge.risk), path: np, restriction: None };
+                    if best.get(t).map_or(true, |b| next.cost < b.cost) {
+                        frontier.insert((next.cost, next.path.clone()));
+                        best.insert(t.clone(), next);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Estimates the route for `who` (anyone when `None`): the least-cost open route, else the least-cost closed
+    /// one marked restricted; a destination that does not admit the traveller marks it forbidden.
+    pub fn route_for(&self, from: &str, to: &str, who: Option<&str>) -> Option<RouteEstimate> {
+        let (estimate, closed) = match self.estimate(from, to, true) {
+            Some(e) => (e, false),
+            None => (self.estimate(from, to, false)?, true),
+        };
+        let forbidden = !closed && who.map_or(false, |w| !self.admits(to, w));
+        Some(RouteEstimate {
+            restriction: if closed {
+                Some("closed")
+            } else if forbidden {
+                Some("forbidden")
+            } else {
+                None
+            },
+            ..estimate
+        })
+    }
+
+    /// Whether the world lets `entity` into `place` (spec 14.3): an undescribed place admits anyone.
+    pub fn admits(&self, place: &str, entity: &str) -> bool {
+        self.locations.get(place).map_or(true, |l| l.admits(entity))
+    }
+
+    /// Whether an entity may travel `from` to `to`: an open route, and the destination's leave to enter.
+    pub fn admits_travel(&self, who: Option<&str>, from: &str, to: &str) -> bool {
+        self.estimate(from, to, true).is_some() && who.map_or(true, |w| self.admits(to, w))
+    }
+
+    /// Whether `owner` may hold one more reservation at `place`, within the place's capacity (spec 14.3).
+    pub fn has_room(&self, place: &str, owner: &str) -> bool {
+        let Some(capacity) = self.locations.get(place).and_then(|l| l.capacity) else { return true };
+        let holds = self.reservations.values().any(|r| r.location == place && r.owner == owner);
+        let holders = self.reservations.values().filter(|r| r.location == place && r.owner != owner).map(|r| r.owner.clone()).collect::<BTreeSet<_>>().len() as i64;
+        holds || holders < capacity
     }
 
     pub fn set_route_open(&mut self, from: &str, to: &str, open: bool, visible_to: Option<BTreeSet<String>>) {
@@ -206,31 +482,10 @@ impl ReferenceGraphWorld {
         seq
     }
 
-    /// Least-cost open route between two locations.
+    /// Least-cost open route between two locations: its cost and its path.
     pub fn route_cost(&self, from: &str, to: &str) -> Option<(i64, Vec<String>)> {
-        let mut best: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
-        let mut open: BTreeSet<(i64, Vec<String>)> = BTreeSet::new();
-        open.insert((0, vec![from.into()]));
-        best.insert(from.into(), (0, vec![from.into()]));
-        while let Some((cost, path)) = open.pop_first() {
-            let cur = path.last().unwrap().clone();
-            if cur == to {
-                return Some((cost, path));
-            }
-            for ((f, t), edge) in &self.routes {
-                if f == &cur && edge.open {
-                    let mut np = path.clone();
-                    np.push(t.clone());
-                    let cand = (cost + edge.cost, np);
-                    if best.get(t).map_or(true, |b| cand < *b) {
-                        best.insert(t.clone(), cand.clone());
-                        open.insert(cand);
-                    }
-                }
-            }
-        }
-        None
-    }
+        self.estimate(from, to, true).map(|e| (e.cost, e.path))
+ }
 }
 
 impl WorldProvider for ReferenceGraphWorld {
@@ -241,6 +496,12 @@ impl WorldProvider for ReferenceGraphWorld {
             supports_cancel: true,
             authority_scopes: vec![format!("{}.topology", self.id), format!("{}.inventory", self.id)],
         }
+    }
+
+    fn topology(&self) -> Vec<String> {
+        // A graph serves locations, connectivity, routes, conditions (hazards) and opportunities (stocks and
+        // offers); it has no geometry, so it does not serve proximity.
+        [topology::LOCATIONS, topology::CONNECTIVITY, topology::ROUTE, topology::CONDITIONS, topology::OPPORTUNITIES].iter().map(|s| s.to_string()).collect()
     }
 
     fn snapshot(&self) -> Result<WorldSnapshot> {
@@ -270,6 +531,20 @@ impl WorldProvider for ReferenceGraphWorld {
                 revision: rev.clone(),
                 authority: format!("{}.topology", self.id),
             });
+        }
+        // What each place exposes (spec 14.3), as facts under the same authority; a bare place exposes none.
+        for loc in self.locations.values() {
+            for (predicate, value) in loc.fields() {
+                facts.push(WorldFact {
+                    subject: loc.id.clone(),
+                    predicate: predicate.into(),
+                    arguments: Vec::new(),
+                    value,
+                    effective_tick: self.tick,
+                    revision: rev.clone(),
+                    authority: format!("{}.topology", self.id),
+                });
+            }
         }
         Ok(WorldSnapshot {
             revision: rev,
@@ -303,16 +578,16 @@ impl WorldProvider for ReferenceGraphWorld {
                 let avail = self.available_stock(loc, res);
                 Ok(Value::map([("total", total.into()), ("available", avail.into()), ("revision", format!("r{}", self.revision).as_str().into())]))
             }
+            // What a place exposes (spec 14.3); an unknown place is no place.
+            "location" => {
+                let place = query.get("location").and_then(Value::as_str).unwrap_or("");
+                Ok(self.locations.get(place).map_or(Value::Null, Location::to_value))
+            }
+            // A route estimated for `who`, when the query names the traveller (spec 6.4).
             "route" => {
-                let from = query.get("from").and_then(Value::as_str).unwrap_or("");
-                let to = query.get("to").and_then(Value::as_str).unwrap_or("");
-                match self.route_cost(from, to) {
-                    Some((cost, path)) => Ok(Value::map([
-                        ("cost", cost.into()),
-                        ("path", Value::List(path.into_iter().map(Value::from).collect())),
-                    ])),
-                    None => Ok(Value::Null),
-                }
+                let (from, to) = (query.get("from").and_then(Value::as_str).unwrap_or(""), query.get("to").and_then(Value::as_str).unwrap_or(""));
+                let who = query.get("who").and_then(Value::as_str);
+                Ok(self.route_for(from, to, who).map(|e| e.to_value()).unwrap_or(Value::Null))
             }
             other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown world query {other:?}"))),
         }
@@ -326,12 +601,14 @@ impl WorldProvider for ReferenceGraphWorld {
             return Ok(false);
         }
         let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
+        let opt = |k: &str| params.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
         let n = |k: &str| params.get(k).and_then(Value::as_int).unwrap_or(0);
         Ok(match command_type {
             command::RESERVE | command::CONSUME_STOCK => n("amount") > 0 && self.available_stock(s("location"), s("resource")) >= n("amount"),
             command::RELEASE => self.reservations.contains_key(s("reservation_id")),
             command::PRODUCE_STOCK => n("amount") > 0,
-            command::TRAVEL => self.route_cost(s("from"), s("to")).is_some(),
+            // The world validates travel (spec 6.4, 14.3): an open route, and the destination's leave to enter.
+            command::TRAVEL => self.admits_travel(opt("agent_id"), s("from"), s("to")),
             _ => false,
         })
     }
@@ -349,11 +626,16 @@ impl WorldProvider for ReferenceGraphWorld {
         }
         let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let n = |k: &str| params.get(k).and_then(Value::as_int).unwrap_or(0);
+        let opt = |k: &str| params.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
         let res = match command_type {
             command::RESERVE => {
                 let (res_id, loc, resource, amount, owner) = (s("reservation_id"), s("location"), s("resource"), n("amount"), s("owner"));
+                let capacity = self.locations.get(&loc).and_then(|l| l.capacity).filter(|_| !self.has_room(&loc, &owner));
                 if amount <= 0 || self.available_stock(&loc, &resource) < amount {
                     Err(NexusError::new(ErrorCode::InsufficientResource, format!("insufficient {resource} at {loc}")))
+                } else if let Some(capacity) = capacity {
+                    // Limited capacity (spec 14.3): the place holds no more owners of reservations.
+                    Err(NexusError::new(ErrorCode::WorkLimitReached, format!("{loc} holds at most {capacity} owners")))
                 } else {
                     self.reservations.insert(
                         res_id.clone(),
@@ -410,8 +692,12 @@ impl WorldProvider for ReferenceGraphWorld {
             }
             command::TRAVEL => {
                 let (from, to) = (s("from"), s("to"));
+                let refused = opt("agent_id").filter(|who| !self.admits(&to, who));
                 if self.route_cost(&from, &to).is_none() {
                     Err(NexusError::new(ErrorCode::PreconditionFailed, format!("no open route from {from} to {to}")))
+                } else if let Some(who) = refused {
+                    // The access rule is the world's to apply (spec 14.3).
+                    Err(NexusError::new(ErrorCode::NotAuthorised, format!("{who} may not enter {to}")))
                 } else {
                     self.revision += 1;
                     let seq = self.push_event(event::AGENT_TRAVELLED, &s("agent_id"), Value::map([("from", from.as_str().into()), ("to", to.as_str().into())]), None);

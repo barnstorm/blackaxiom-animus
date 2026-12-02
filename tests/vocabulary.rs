@@ -6,7 +6,7 @@
 //! The reference graph world stands in the world slot, so its names are a vocabulary of their own.
 
 use animus::content::AgentPackage;
-use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
+use animus::world_provider::{Location, ReferenceGraphWorld, WorldProvider};
 use animus::{builtin_vocabulary, reference_world_vocabulary, REFERENCE_WORLD_OWNER, VOCABULARY_OWNER};
 use nexus::{json, ErrorCode, Reference, Symbol, SymbolKind, Value, Vocabulary};
 
@@ -233,13 +233,18 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.of_kind(Action).count(), 1);
 
     // The facts the kernel itself supplies or teaches: where the agent is, the reference sensor's `open`, and
-    // the three an opportunity is described by.
+    // the three an opportunity and the five a place are described by, and the route to a place.
     let predicates: Vec<&str> = v.of_kind(Predicate).map(|s| s.id.as_str()).collect();
-    assert_eq!(predicates, ["at", "available", "location", "offers", "open"]);
+    assert_eq!(predicates, ["access", "at", "available", "capacity", "hazard", "location", "offers", "open", "route", "within"]);
     assert_eq!(v.get(Predicate, "open").unwrap().definition.get("sensor").and_then(|s| s.get("id")).and_then(Value::as_str), Some("perception:reference_open"));
+    // A place's hazard is taught by the reference world's sensor and by the kernel's own location query: one name, one definition saying both.
+    let hazard = &v.get(Predicate, "hazard").unwrap().definition;
+    assert_eq!(hazard.get("sensor").and_then(|s| s.get("id")).and_then(Value::as_str), Some("perception:place_hazards"));
+    assert_eq!((hazard.get("query").and_then(Value::as_str), hazard.get("field").and_then(Value::as_str)), (Some("location"), Some("hazards")));
+    assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 20 + 1 + 5);
+    assert_eq!(v.len(), 20 + 1 + 10);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);
@@ -455,8 +460,11 @@ fn the_reference_world_declares_exactly_the_commands_it_accepts_and_the_events_i
     let actions: Vec<&str> = v.of_kind(Action).map(|s| s.id.as_str()).collect();
     assert_eq!(actions, ["consume_stock", "produce_stock", "release", "reserve", "travel"]);
     let events: Vec<&str> = v.of_kind(Event).map(|s| s.id.as_str()).collect();
-    assert_eq!(events, ["agent.travelled", "resource.consumed", "resource.produced", "resource.released", "resource.reserved", "route.status_changed"]);
-    assert_eq!(v.len(), 11, "it defines commands and events only");
+    assert_eq!(events, ["agent.travelled", "location.changed", "resource.consumed", "resource.produced", "resource.released", "resource.reserved", "route.status_changed"]);
+    // The kinds of topology it may serve are capability names it defines (spec 6.4).
+    let capabilities: Vec<&str> = v.of_kind(Capability).map(|s| s.id.as_str()).collect();
+    assert_eq!(capabilities, ["topology.conditions", "topology.connectivity", "topology.locations", "topology.opportunities", "topology.proximity", "topology.route"]);
+    assert_eq!(v.len(), 5 + 7 + 6, "it defines commands, events and the topology names, nothing else");
     assert_eq!(names(v.get(Action, "reserve").unwrap().definition.get("parameters")), ["reservation_id", "location", "resource", "amount", "owner"]);
 
     // It is a world's vocabulary, separate from the kernel's: the two share no name, so a project that fills the
@@ -494,6 +502,14 @@ fn the_reference_world_declares_exactly_the_commands_it_accepts_and_the_events_i
     assert_eq!(w.submit("cx", "teleport", &Value::map([])).unwrap().status, nexus::Status::Rejected, "an undeclared command is refused");
     assert!(!v.contains(Action, "teleport"));
     w.set_route_open("settlement", "market", false, None);
+    // A fully described place, so the event carries every field it declares.
+    let mut market = Location::new("market");
+    market.within = Some("valley".into());
+    market.affordances = vec!["trade".into()];
+    market.capacity = Some(4);
+    market.access = vec!["agent:1".into()];
+    market.hazards = vec!["flood".into()];
+    w.set_location(market, None);
 
     let mut emitted = std::collections::BTreeSet::new();
     for e in w.poll_events(0, 100).unwrap() {

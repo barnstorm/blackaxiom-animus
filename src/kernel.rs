@@ -14,7 +14,7 @@ use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
-use crate::vocabulary::{assignment_event, event, world};
+use crate::vocabulary::{assignment_event, event, place, world};
 use crate::world_provider::{command, WorldEvent, WorldProvider};
 use nexus::message::{req, req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
@@ -244,7 +244,7 @@ pub struct AnimusKernel {
     /// How fast each kind of belief fades (spec 8). Empty means beliefs keep their confidence until they expire.
     pub belief_decay: Vec<BeliefDecayRule>,
     /// Sensor rules that turn provider events into observations (spec 8). Starts with the reference graph
-    /// world's `open` sensor; a host replaces or extends the list for its own world.
+    /// world's `open` sensor and its place sensors; a host replaces or extends the list for its own world.
     pub perception_rules: Vec<PerceptionRule>,
     /// Archetype profiles: which goals and actions each kind of agent uses (spec A6.1). An agent whose archetype
     /// has no profile uses every registered goal and action.
@@ -340,7 +340,7 @@ impl AnimusKernel {
             actions: Vec::new(),
             inference_rules: Vec::new(),
             belief_decay: Vec::new(),
-            perception_rules: vec![PerceptionRule::reference_open()],
+            perception_rules: std::iter::once(PerceptionRule::reference_open()).chain(crate::world_provider::location_perception()).collect(),
             profiles: BTreeMap::new(),
             profile_overrides: BTreeMap::new(),
             goal_choices: BTreeMap::new(),
@@ -860,6 +860,67 @@ impl AnimusKernel {
             world::SET_DIMENSION,
             &Value::map([("from", from.as_str().into()), ("to", to.into()), ("dimension", dimension.into()), ("value", value.into())]),
         )
+    }
+
+    /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
+    /// what a location exposes through authorized queries) and tells the actor what came back: one observation
+    /// per field the answer holds (`offers`, `capacity`, `access`, `hazard`, `within`), under the predicates
+    /// `vocabulary::place` names. What the world did not say stays unknown. The query goes out under the kernel's registered observer. The answer is returned as
+    /// the world gave it; `Null` when it knows no such place.
+    pub fn ask_location(&mut self, provider_id: &str, agent_id: &str, location: &str) -> Result<Value> {
+        let query = Value::map([("kind", "location".into()), ("location", location.into())]);
+        let answer = self.ask_world(provider_id, agent_id, &query)?;
+        if let Some(fields) = answer.as_map() {
+            for (field, predicate) in [("affordances", place::OFFERS), ("capacity", place::CAPACITY), ("access", place::ACCESS), ("hazards", place::HAZARD), ("within", place::WITHIN)] {
+                if let Some(value) = fields.get(field) {
+                    self.tell(agent_id, location, predicate, value.clone(), provider_id, &query);
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Asks the world for the route from `from` to `to` for the actor (spec 6.4: estimation and validation as a
+    /// service; the ids are opaque to the kernel) and tells the actor what came back as `{to}.route`: the
+    /// estimate as the world returned it, with its duration, risk and traversal restriction. `Null` when there
+    /// is no route.
+    pub fn ask_route(&mut self, provider_id: &str, agent_id: &str, from: &str, to: &str) -> Result<Value> {
+        let who = self.agent(agent_id)?.entity_id();
+        let query = Value::map([("kind", "route".into()), ("from", from.into()), ("to", to.into()), ("who", who.into())]);
+        let answer = self.ask_world(provider_id, agent_id, &query)?;
+        if answer != Value::Null {
+            self.tell(agent_id, to, place::ROUTE, answer.clone(), provider_id, &query);
+        }
+        Ok(answer)
+    }
+
+    fn agent(&self, agent_id: &str) -> Result<&AgentRecord> {
+        self.agents.get(agent_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))
+    }
+
+    /// Puts `query` to the world `provider_id`, for an actor that must exist.
+    fn ask_world(&self, provider_id: &str, agent_id: &str, query: &Value) -> Result<Value> {
+        self.agent(agent_id)?;
+        self.providers
+            .get(provider_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?
+            .query(query)
+    }
+
+    /// Tells an actor something the world answered on its behalf: an observation of full confidence from
+    /// `query:<provider>`, carrying the query as its evidence.
+    fn tell(&mut self, agent_id: &str, subject: &str, predicate: &str, value: Value, provider_id: &str, query: &Value) {
+        let _ = self.push_observation(Observation {
+            recipient: agent_id.into(),
+            subject: subject.into(),
+            predicate: predicate.into(),
+            value,
+            tick: self.tick,
+            source: format!("query:{provider_id}"),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::map([("provider", provider_id.into()), ("query", query.clone())]),
+        });
     }
 
     fn step_one_tick(&mut self) -> Result<()> {

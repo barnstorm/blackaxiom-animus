@@ -17,7 +17,7 @@ use crate::agency::AssignmentStatus;
 use crate::beliefs::{PerceptionRule, PerceptionSource};
 use crate::content::{perception_to_value, split_fact, AgentPackage};
 use crate::kernel::AnimusKernel;
-use crate::world_provider::{REFERENCE_WORLD_COMMANDS, REFERENCE_WORLD_EVENTS};
+use crate::world_provider::{REFERENCE_WORLD_COMMANDS, REFERENCE_WORLD_EVENTS, topology};
 use nexus::{ErrorCode, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The owner of every name the kernel defines.
@@ -28,6 +28,26 @@ pub const VOCABULARY_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The fact the planner supplies from the agent record (spec 10.2): where the agent is. Content reads it like
 /// any belief; its predicate is a name the kernel defines.
 pub const LOCATION_FACT: &str = "agent.location";
+
+/// What a place exposes (spec 14.3) and the estimate of a route to it (spec 6.4): the predicates the kernel
+/// teaches from the reference world's `location.changed` events and from a world's answer to a location or a
+/// route query made on an actor's behalf (`AnimusKernel::ask_location`, `AnimusKernel::ask_route`). The place
+/// is the subject of each.
+pub mod place {
+    /// What the place offers: the affordance sensors' own predicate, for a place as for an opportunity. The
+    /// location query teaches it of a place; the sensors keep their definition of it.
+    pub const OFFERS: &str = crate::life::AFFORDANCE_OFFERS;
+    /// How many owners may hold a reservation there at once.
+    pub const CAPACITY: &str = "capacity";
+    /// Who may enter.
+    pub const ACCESS: &str = "access";
+    /// What threatens there.
+    pub const HAZARD: &str = "hazard";
+    /// The place it is inside.
+    pub const WITHIN: &str = "within";
+    /// The estimate of a route to the place, as the world returned it.
+    pub const ROUTE: &str = "route";
+}
 
 macro_rules! kernel_events {
     ($($konst:ident = $name:literal, $correlation:literal;)*) => {
@@ -88,8 +108,9 @@ fn field(name: &str, kind: &str) -> Value {
 ///
 /// - `event`: the types the kernel logs, and the one message `al_poll` returns.
 /// - `action`: the one message `al_receive` acts on.
-/// - `predicate`: where the agent is, and what the kernel's own sensors teach (the reference `open` sensor and
-///   the three an opportunity is described by).
+/// - `predicate`: where the agent is; what the kernel's own sensors teach (the reference `open` sensor, the three
+///   an opportunity is described by, and the five a place is described by); and the estimate of a route to a
+///   place, which a query teaches. A predicate taught by a sensor and by a query has one definition saying both.
 ///
 /// The kernel defines no name of any other kind. `scheduled.<kind>` events are left out: their second half is
 /// whatever the caller of `schedule_event` passed.
@@ -119,12 +140,30 @@ pub fn builtin_vocabulary() -> Vocabulary {
 
     let (_, location) = split_fact(LOCATION_FACT).expect("subject.predicate");
     define(SymbolKind::Predicate, location, Value::map([("fact", LOCATION_FACT.into()), ("type", "string".into())]));
-    // A sensor the kernel supplies teaches a fixed predicate. The rule is the definition.
-    for rule in std::iter::once(PerceptionRule::reference_open()).chain(crate::life::affordance_perception()) {
+    // A sensor the kernel supplies teaches a fixed predicate: the reference `open` sensor, the three an
+    // opportunity is described by, and the five a place is described by. The rule is the definition. Where the
+    // kernel also asks the world for the same thing on an actor's behalf (`AnimusKernel::ask_location`), the
+    // definition says so: one name, one definition.
+    // (`offers` is left as the affordance sensors define it: the location query teaches it too, and a name
+    // keeps the definition it has.)
+    let asked = |predicate: &str| match predicate {
+        place::CAPACITY => Some(("location", "capacity", "int")),
+        place::ACCESS => Some(("location", "access", "list")),
+        place::HAZARD => Some(("location", "hazards", "list")),
+        place::WITHIN => Some(("location", "within", "string")),
+        _ => None,
+    };
+    for rule in std::iter::once(PerceptionRule::reference_open()).chain(crate::life::affordance_perception()).chain(crate::world_provider::location_perception()) {
         if let PerceptionSource::Literal(Value::Str(predicate)) = &rule.predicate {
-            define(SymbolKind::Predicate, predicate, Value::map([("sensor", perception_to_value(&rule))]));
+            let mut definition = std::collections::BTreeMap::from([("sensor".to_string(), perception_to_value(&rule))]);
+            if let Some((query, field, kind)) = asked(predicate) {
+                definition.extend([("query".to_string(), query.into()), ("field".to_string(), field.into()), ("type".to_string(), kind.into())]);
+            }
+            define(SymbolKind::Predicate, predicate, Value::Map(definition));
         }
     }
+    // The estimate of a route to a place, which only a query teaches.
+    define(SymbolKind::Predicate, place::ROUTE, Value::map([("query", "route".into()), ("type", "map".into())]));
     v
 }
 
@@ -159,6 +198,22 @@ pub fn reference_world_vocabulary() -> Vocabulary {
             let symbol = Symbol::new(kind, name, REFERENCE_WORLD_OWNER, VOCABULARY_VERSION, Value::map([(list, typed(fields))])).expect("the reference world's names are valid symbols");
             v.define(symbol).expect("the reference world defines each of its names once");
         }
+    }
+    // The kinds of topology a world can serve (spec 6.4), as `capability` names a provider advertises and a
+    // consumer asks for. The names are the reference world's to define; which a world serves is its own to say
+    // (`WorldProvider::topology`), and this one does not serve proximity.
+    for (name, label) in [
+        (topology::LOCATIONS, "Semantic locations and containment"),
+        (topology::CONNECTIVITY, "Connectivity and traversal cost"),
+        (topology::ROUTE, "Route estimation and route validation"),
+        (topology::PROXIMITY, "Spatial queries and proximity"),
+        (topology::CONDITIONS, "Environmental conditions"),
+        (topology::OPPORTUNITIES, "Resource availability and interaction opportunities"),
+    ] {
+        let symbol = Symbol::new(SymbolKind::Capability, name, REFERENCE_WORLD_OWNER, VOCABULARY_VERSION, Value::Map(std::collections::BTreeMap::new()))
+            .expect("a topology name is a valid symbol")
+            .with_label(label);
+        v.define(symbol).expect("the reference world defines each of its names once");
     }
     v
 }
