@@ -32,7 +32,7 @@ pub use fidelity::{AggregateCohort, ExecutionLease, FidelityCheckpoint, Fidelity
 pub use life::{affordance_perception, CollectiveDef, FidelityPolicy, FidelityRule, ObservationDetail, ProfileSettings, DEFAULT_EXECUTOR};
 pub use kernel::{AnimusKernel, HostAdapter, KernelConfig, KernelEvent, KernelInspector, ScheduledEvent, TradeCoordinator};
 pub use modules::{assign_tasks, FactionTask, KernelModule, KernelModuleLoader, KernelModuleManifest, TaskAssignment};
-pub use motivation::{split_grounded, validate_action_dag, ActionParam, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown, UtilityInput, UtilityTerm};
+pub use motivation::{plan_verdict, split_grounded, validate_action_dag, PlanVerdict, ActionParam, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown, UtilityInput, UtilityTerm};
 pub use types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,

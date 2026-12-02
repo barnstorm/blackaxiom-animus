@@ -427,6 +427,33 @@ pub fn plan_for_agent(
     plan_for_agent_excluding(agent, beliefs, goal, actions, &BTreeSet::new(), max_expansions)
 }
 
+/// What the planner concluded, in ANIMUS's own words, so a caller (an authoring tool, a host) needs no
+/// decision library to read a verdict. Where the search itself lives is decision D1; this only reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanVerdict {
+    /// A plan with at least one step.
+    Planned,
+    /// The actor already believes the goal is met.
+    AlreadyMet,
+    /// No sequence of the actor's actions reaches the goal from what it believes.
+    ProvenInfeasible,
+    /// The search budget ran out before finding a plan or proving there is none.
+    BudgetExhausted,
+    /// The planner could not run.
+    CouldNotRun,
+}
+
+/// [`plan_for_agent`]'s result as a [`PlanVerdict`].
+pub fn plan_verdict(agent: &AgentRecord, beliefs: &BeliefStore, goal: &GoalDef, actions: &[AgentActionDef], max_expansions: u64) -> PlanVerdict {
+    match plan_for_agent(agent, beliefs, goal, actions, max_expansions) {
+        Ok(Ok(p)) if p.steps.is_empty() => PlanVerdict::AlreadyMet,
+        Ok(Ok(_)) | Ok(Err(GoapOutcome::Solved { .. })) => PlanVerdict::Planned,
+        Ok(Err(GoapOutcome::ProvenInfeasible { .. })) => PlanVerdict::ProvenInfeasible,
+        Ok(Err(GoapOutcome::BudgetExhausted { .. })) => PlanVerdict::BudgetExhausted,
+        Err(_) => PlanVerdict::CouldNotRun,
+    }
+}
+
 /// Plans as [`plan_for_agent`], leaving out the grounded actions in `excluded` (those cooling down after a failure).
 pub fn plan_for_agent_excluding(
     agent: &AgentRecord,
