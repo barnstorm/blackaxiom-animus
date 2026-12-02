@@ -72,6 +72,7 @@ kernel_events! {
     ACTION_COOLDOWN = "action.cooldown", "plan step";
     FIDELITY_CHANGED = "fidelity.changed", "fidelity profile";
     RELATIONSHIP_SUMMARIZED = "relationship.summarized", "relationship summary";
+    MEMBERSHIP_PROJECTED = "membership.projected", "institution";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.
@@ -80,8 +81,8 @@ pub fn assignment_event(status: AssignmentStatus) -> String {
 }
 
 /// The world's names the kernel uses and does not define (D6: the `core:` names are the world's). EDICT
-/// publishes both in its vocabulary under `edict:core`; a host's own world that owns relationships uses the
-/// same two names, and the kernel reads and writes no other.
+/// publishes them in its vocabulary under `edict:core`; a host's own world that owns the same state uses the
+/// same names, and the kernel reads and writes no other.
 pub mod world {
     /// The action that sets one dimension of the relationship from one entity to another. Parameters:
     /// `from`, `to`, `dimension` and `value` (addendum A8: the kernel asks, the world changes).
@@ -89,6 +90,15 @@ pub mod world {
     /// The event a world commits when a relationship dimension changes. The two parties are its subjects, in
     /// the order `from`, `to`; the payload holds `dimension` and `value`.
     pub const RELATIONSHIP_DIMENSION_CHANGED: &str = "relationship.dimension_changed";
+    /// The action that makes an individual a member of an institution. Parameters: `institution` and
+    /// `individual` (addendum A3, A5.1: membership is the world's; the kernel asks, the world changes).
+    pub const ADD_MEMBER: &str = "core:add_member";
+    /// The action that ends a membership. Parameters: `institution` and `individual`.
+    pub const REMOVE_MEMBER: &str = "core:remove_member";
+    /// The events a world commits when a membership starts or ends. The institution and the individual are
+    /// its subjects, in that order; the payload holds the membership's `id`.
+    pub const MEMBERSHIP_STARTED: &str = "membership.started";
+    pub const MEMBERSHIP_ENDED: &str = "membership.ended";
 }
 
 /// The messages of the C ABI (spec 16): what `al_receive` accepts and what `al_poll` then returns.

@@ -814,10 +814,11 @@ impl AnimusKernel {
     }
 
     /// Delivers one world event to every agent its visibility may reach, through the perception rules (V-005),
-    /// and writes each actor's relationship summary from it when it is the world committing a change to that
-    /// actor's own relationship (addendum A8, AUTH-005).
+    /// and writes each actor's projections from it when it is the world committing a change to that actor's
+    /// own relationships or memberships (addendum A3, A5.1, A8; AUTH-005).
     fn perceive_event(&mut self, pid: &str, ev: &WorldEvent, now: Tick) {
         self.project_relationship(ev);
+        self.project_membership(ev);
         // Visibility bounds every sensor (V-005): only existing agents the event may reach.
         let visible: Vec<String> = match &ev.visible_to {
             Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
@@ -861,6 +862,37 @@ impl AnimusKernel {
         }
     }
 
+    /// Writes an actor's memberships from the world's committed event: `membership.started` and
+    /// `membership.ended`, which are what `core:add_member` and `core:remove_member` commit (addendum A3,
+    /// A5.1: membership is the world's). The institution and the individual are the event's subjects, in that
+    /// order. Only an actor that is the individual, and that may see the event, takes up or lays down the
+    /// institution. Nothing is inferred: who else is a member is not the actor's projection.
+    fn project_membership(&mut self, ev: &WorldEvent) {
+        let joined = match ev.event_type.as_str() {
+            world::MEMBERSHIP_STARTED => true,
+            world::MEMBERSHIP_ENDED => false,
+            _ => return,
+        };
+        let parties = subjects_of(ev);
+        let [institution, individual] = parties.as_slice() else { return };
+        let written: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| a.entity_id() == *individual && may_see(ev, id, individual))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in written {
+            if let Some(a) = self.agents.get_mut(&id) {
+                if joined {
+                    a.memberships.insert(institution.clone());
+                } else {
+                    a.memberships.remove(institution);
+                }
+            }
+            self.record_event(&id, event::MEMBERSHIP_PROJECTED, institution, if joined { "STARTED" } else { "ENDED" });
+        }
+    }
+
     /// What every request of the world has in common: observation mode issues nothing (V-003), the actor
     /// (`agent_id`, when the request is an actor's) must exist, and so must the provider.
     fn asking(&self, provider_id: &str, agent_id: Option<&str>, command_id: &str, what: &str) -> Result<()> {
@@ -892,6 +924,23 @@ impl AnimusKernel {
             world::SET_DIMENSION,
             &Value::map([("from", from.as_str().into()), ("to", to.into()), ("dimension", dimension.into()), ("value", value.into())]),
         )
+    }
+
+    /// Asks the world to make the actor a member of `institution` (addendum A3, A5.1: membership is the world's,
+    /// so the kernel submits the world's own `core:add_member`). The projection changes only when the world
+    /// commits the change and the actor perceives it. Observation mode issues nothing (V-003).
+    pub fn request_membership(&mut self, provider_id: &str, agent_id: &str, institution: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "membership request")?;
+        let individual = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(command_id, world::ADD_MEMBER, &Value::map([("institution", institution.into()), ("individual", individual.into())]))
+    }
+
+    /// Asks the world to end the actor's membership of `institution` (`core:remove_member`), as
+    /// `request_membership` asks for it to start.
+    pub fn request_membership_end(&mut self, provider_id: &str, agent_id: &str, institution: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "membership request")?;
+        let individual = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(command_id, world::REMOVE_MEMBER, &Value::map([("institution", institution.into()), ("individual", individual.into())]))
     }
 
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers

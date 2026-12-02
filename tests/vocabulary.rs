@@ -213,14 +213,16 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
         "plan.generated",
         "action.cooldown",
         "fidelity.changed",
-        // What the kernel writes when the world's committed event moves an actor's relationship summary.
+        // What the kernel writes when the world's committed event moves an actor's relationship summary, and
+        // when it moves an actor's memberships (a projection of the world's).
         "relationship.summarized",
+        "membership.projected",
         // What `al_poll` returns after an `agent.create`.
         "agent.created",
     ] {
         assert!(v.contains(Event, event), "event {event} is missing");
     }
-    assert_eq!(v.of_kind(Event).count(), 20);
+    assert_eq!(v.of_kind(Event).count(), 21);
     let selected = v.get(Event, "goal.selected").unwrap();
     assert_eq!(selected.definition.get("correlation").and_then(Value::as_str), Some("goal"));
     let fields: Vec<&str> = selected.definition.get("fields").and_then(Value::as_list).unwrap().iter().filter_map(|f| f.get("name").and_then(Value::as_str)).collect();
@@ -244,7 +246,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 20 + 1 + 10);
+    assert_eq!(v.len(), 21 + 1 + 10);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);
