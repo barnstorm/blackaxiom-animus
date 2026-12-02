@@ -680,6 +680,12 @@ impl AnimusKernel {
         self.decision_point.take()
     }
 
+    /// Attaches a world to the kernel. A kernel that holds no cursor for it starts from the provider's snapshot
+    /// (spec 5.2 step 7). A kernel restored from its snapshot already holds the cursor it committed for a
+    /// provider of this id: it resumes the stream strictly after that cursor (spec 6.3, 17), and the provider's
+    /// own report of its first unread event does not replace it. A host that re-attaches the world after a load
+    /// puts back what lies after that cursor; the kernel then neither re-reads what it had read nor takes a
+    /// fresh feed for a gap in the stream.
     pub fn register_provider(&mut self, provider: Box<dyn WorldProvider>) -> Result<()> {
         let info = provider.describe();
         if self.providers.contains_key(&info.id) {
@@ -688,8 +694,10 @@ impl AnimusKernel {
         for sc in &info.authority_scopes {
             self.register_authority(sc, &info.id)?;
         }
-        let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
-        self.provider_cursors.insert(info.id.clone(), cursor);
+        if !self.provider_cursors.contains_key(&info.id) {
+            let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
+            self.provider_cursors.insert(info.id.clone(), cursor);
+        }
         self.providers.insert(info.id, provider);
         Ok(())
     }
