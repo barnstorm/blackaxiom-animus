@@ -132,6 +132,30 @@ subjects, places and groups (single entities).
 
 Tests: `tests/vocabulary.rs`.
 
+## Memberships and capabilities are the world's (`src/kernel.rs`)
+
+NEXUS specification 7 and addendum A3, A5.1 and A8: with a world registered, an actor's memberships and the
+capabilities that decide whether an action is allowed are the world's, and `AgentRecord.memberships` and
+`.capabilities` are a projection of them, as the relationship summaries in `BeliefStore` are. Without a world
+they are the kernel's own, and nothing touches them.
+
+- Written from what the world commits: `membership.started` and `membership.ended` (what `core:add_member` and
+  `core:remove_member` commit; the institution and the individual are the subjects) take up or lay down the
+  institution for the actor that is the individual; `authority.granted` and `authority.revoked` (what
+  `core:grant_authority` and `core:revoke_authority` commit) add or remove the `action` each names for the actor
+  that is the grant's subject. A `deny` removes. An event the actor may not see writes nothing. A grant to an
+  institution or an office is not the actor's: who inherits a grant is the world's rule.
+- A grant event must say which `action` it is about. EDICT's today carry `id` and `effect` only, and no shared
+  query reaches a grant record, so from them the kernel learns nothing and guesses nothing.
+- Changed only by asking the world, through the provider contract: `request_membership` and
+  `request_membership_end`, `request_capability_grant` and `request_capability_revoke` submit the world's own
+  commands under the actor's world entity. The projection moves when the world commits and the actor perceives
+  it, never before. Observation mode issues none of them (V-003).
+- `membership.projected` and `capability.projected` are logged, with the institution or the action as the
+  correlation id and `STARTED`, `ENDED`, `ALLOW`, `DENY` or `REVOKED` as the reason.
+
+Tests: `tests/membership.rs`, `tests/capabilities.rs`, against a world that is not EDICT.
+
 ## Calibration (`src/calibration.rs`)
 
 Spec 14.4 and A10: an action should end the same way about as often, and take about as long, whether the simulation
