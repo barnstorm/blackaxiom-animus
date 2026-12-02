@@ -73,6 +73,7 @@ kernel_events! {
     FIDELITY_CHANGED = "fidelity.changed", "fidelity profile";
     RELATIONSHIP_SUMMARIZED = "relationship.summarized", "relationship summary";
     MEMBERSHIP_PROJECTED = "membership.projected", "institution";
+    CAPABILITY_PROJECTED = "capability.projected", "capability";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.
@@ -99,6 +100,18 @@ pub mod world {
     /// its subjects, in that order; the payload holds the membership's `id`.
     pub const MEMBERSHIP_STARTED: &str = "membership.started";
     pub const MEMBERSHIP_ENDED: &str = "membership.ended";
+    /// The action that lets a subject do an action, or stops it. Parameters: `subject`, `action`, `effect`
+    /// (`allow` or `deny`) (addendum A8: the capabilities that decide whether an action is allowed are the
+    /// world's; the kernel asks, the world changes).
+    pub const GRANT_AUTHORITY: &str = "core:grant_authority";
+    /// The action that ends a grant. Parameter: `grant`, the grant's id.
+    pub const REVOKE_AUTHORITY: &str = "core:revoke_authority";
+    /// The event a world commits when it grants authority. The subject is the event's subject; the payload
+    /// holds the grant's `id` and its `effect`, and, for an actor to know what it was granted, the `action`.
+    pub const AUTHORITY_GRANTED: &str = "authority.granted";
+    /// The event a world commits when it revokes a grant. The grant and the subject are its subjects, in that
+    /// order; the payload holds the grant's `id` and, for an actor to know what it lost, the `action`.
+    pub const AUTHORITY_REVOKED: &str = "authority.revoked";
 }
 
 /// The messages of the C ABI (spec 16): what `al_receive` accepts and what `al_poll` then returns.

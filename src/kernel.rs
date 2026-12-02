@@ -815,10 +815,11 @@ impl AnimusKernel {
 
     /// Delivers one world event to every agent its visibility may reach, through the perception rules (V-005),
     /// and writes each actor's projections from it when it is the world committing a change to that actor's
-    /// own relationships or memberships (addendum A3, A5.1, A8; AUTH-005).
+    /// own relationships, memberships or capabilities (addendum A3, A5.1, A8; AUTH-005).
     fn perceive_event(&mut self, pid: &str, ev: &WorldEvent, now: Tick) {
         self.project_relationship(ev);
         self.project_membership(ev);
+        self.project_capability(ev);
         // Visibility bounds every sensor (V-005): only existing agents the event may reach.
         let visible: Vec<String> = match &ev.visible_to {
             Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
@@ -893,6 +894,41 @@ impl AnimusKernel {
         }
     }
 
+    /// Writes an actor's capabilities from the world's committed grants: `authority.granted` and
+    /// `authority.revoked`, which are what `core:grant_authority` and `core:revoke_authority` commit (addendum
+    /// A8: the capabilities that decide whether an action is allowed are the world's). The grant's subject is
+    /// the event's subject (for a revocation, which names the grant first, its last subject); the payload's
+    /// `action` is the capability. An `allow` adds it; a `deny`, and a revocation, remove it. The event must
+    /// say which action it is about: the kernel reads no grant record and does not guess. A grant to an
+    /// institution or an office is not the actor's; who inherits a grant is the world's rule (AN-A005).
+    fn project_capability(&mut self, ev: &WorldEvent) {
+        let (subject, allowed, reason) = match ev.event_type.as_str() {
+            world::AUTHORITY_GRANTED => match ev.payload.get("effect").and_then(Value::as_str) {
+                Some("deny") => (ev.subject.clone(), false, "DENY"),
+                _ => (ev.subject.clone(), true, "ALLOW"),
+            },
+            world::AUTHORITY_REVOKED => (subjects_of(ev).pop().unwrap_or_default(), false, "REVOKED"),
+            _ => return,
+        };
+        let Some(action) = ev.payload.get("action").and_then(Value::as_str).map(str::to_string) else { return };
+        let written: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| !subject.is_empty() && a.entity_id() == subject && may_see(ev, id, &subject))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in written {
+            if let Some(a) = self.agents.get_mut(&id) {
+                if allowed {
+                    a.capabilities.insert(action.clone());
+                } else {
+                    a.capabilities.remove(&action);
+                }
+            }
+            self.record_event(&id, event::CAPABILITY_PROJECTED, &action, reason);
+        }
+    }
+
     /// What every request of the world has in common: observation mode issues nothing (V-003), the actor
     /// (`agent_id`, when the request is an actor's) must exist, and so must the provider.
     fn asking(&self, provider_id: &str, agent_id: Option<&str>, command_id: &str, what: &str) -> Result<()> {
@@ -941,6 +977,23 @@ impl AnimusKernel {
         self.asking(provider_id, Some(agent_id), command_id, "membership request")?;
         let individual = self.agent(agent_id)?.entity_id();
         self.ask_provider(provider_id)?.submit(command_id, world::REMOVE_MEMBER, &Value::map([("institution", institution.into()), ("individual", individual.into())]))
+    }
+
+    /// Asks the world to let the actor do `action` (addendum A8: the capabilities that decide whether an action
+    /// is allowed are the world's, so the kernel submits the world's own `core:grant_authority`: an `allow` to
+    /// the actor's world entity). The projection changes only when the world commits the grant and the actor
+    /// perceives it. Observation mode issues nothing (V-003).
+    pub fn request_capability_grant(&mut self, provider_id: &str, agent_id: &str, action: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "capability grant")?;
+        let subject = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(command_id, world::GRANT_AUTHORITY, &Value::map([("subject", subject.into()), ("action", action.into()), ("effect", "allow".into())]))
+    }
+
+    /// Asks the world to end a grant, by the id the world gave it (`core:revoke_authority`). The grant is the
+    /// world's record: the kernel names it and holds nothing of it.
+    pub fn request_capability_revoke(&mut self, provider_id: &str, grant: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, None, command_id, "capability revocation")?;
+        self.ask_provider(provider_id)?.submit(command_id, world::REVOKE_AUTHORITY, &Value::map([("grant", grant.into())]))
     }
 
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
