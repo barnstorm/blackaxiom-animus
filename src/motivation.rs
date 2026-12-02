@@ -3,7 +3,7 @@
 use crate::beliefs::BeliefStore;
 use crate::types::AgentRecord;
 use nexus::{Result, Tick, Value};
-use oracle::algorithms::{plan_goap, GoapAction, GoapOutcome, GoapState};
+use crate::reference::{plan_goap, GoapAction, GoapOutcome, GoapState};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Linear need update rule with threshold-crossing calculation (spec 9.1).

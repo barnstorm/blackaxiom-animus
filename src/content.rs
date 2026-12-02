@@ -10,7 +10,7 @@ use crate::motivation::{ActionParam, AgentActionDef, ArchetypeProfile, GoalDef, 
 use crate::types::AgentRecord;
 use nexus::message::{req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Value};
-use oracle::algorithms::GoapState;
+use crate::reference::GoapState;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PACKAGE_FORMAT: &str = "animus.agent_package";

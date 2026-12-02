@@ -7,7 +7,7 @@ use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::{ActionOutcome, AgentRecord, IntentStatus};
 use nexus::Value;
-use oracle::algorithms::GoapState;
+use animus::GoapState;
 use std::collections::BTreeSet;
 
 fn believe(k: &mut AnimusKernel, subject: &str) {

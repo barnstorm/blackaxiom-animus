@@ -7,11 +7,7 @@ use animus::motivation::{AgentActionDef, GoalDef};
 use animus::types::AgentRecord;
 use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
 use nexus::{ErrorCode, Status, Value};
-use oracle::algorithms::{GoapAction, GoapProvider, GoapState, UtilityCandidate, UtilityEvaluator, UtilityProvider};
-use oracle::model::{CardGameModel, HypotheticalModel};
-use oracle::profile::{DecisionProfile, StageSpec};
-use oracle::protocol::{DecisionContext, DecisionResult, DecisionStage, JobStatus, ProviderDescriptor, ResultKind, WorkBudget};
-use oracle::provider::{ExternalEndpointProvider, HostCallbackProvider, RecordedProvider};
+use animus::{GoapState, UtilityCandidate, UtilityEvaluator};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn s(x: &str) -> Value {
@@ -275,56 +271,10 @@ fn an_v033_to_v043_providers_transfer_calibration_provisional_and_replay() {
     k.start_activity(act).unwrap();
     k.activities.get_mut("act:1").unwrap().record_confirmed_progress(4).unwrap();
 
-    // AN-V033, AN-V034, AN-V035: Register native callback, utility, external endpoint, and GOAP providers in one mixed profile
-    let cb = HostCallbackProvider::new("host:reflex", &[DecisionStage::ActionSelection], |ctx, _| {
-        Ok(DecisionResult::completed(ctx, &format!("r:cb:{}", ctx.job_id), ResultKind::ActionProposal, Value::map([("action_type", s("evade"))])))
-    }).unwrap();
-    let util = UtilityProvider::new("native:util", UtilityEvaluator::default()).unwrap();
-    let ext_desc = ProviderDescriptor::new("remote:planner", "1.0.0", &[DecisionStage::Planning]).unwrap();
-    let ext = ExternalEndpointProvider::new(ext_desc);
-    let goap = GoapProvider::new("native:goap", vec![
-        GoapAction { id: "step1".into(), cost: 1, preconditions: GoapState::new(), effects: GoapState::from([("a".into(), true.into())]) },
-        GoapAction { id: "step2".into(), cost: 1, preconditions: GoapState::from([("a".into(), true.into())]), effects: GoapState::from([("b".into(), true.into())]) },
-    ]).unwrap();
-
-    k.decision_runtime.register_provider(Box::new(cb)).unwrap();
-    k.decision_runtime.register_provider(Box::new(util)).unwrap();
-    k.decision_runtime.register_provider(Box::new(ext)).unwrap();
-    k.decision_runtime.register_provider(Box::new(goap)).unwrap();
-
-    let prof = DecisionProfile::new("animus:mixed", 1).unwrap()
-        .add_stage(StageSpec::new("goal", DecisionStage::GoalSelection, "native:util"))
-        .add_stage(StageSpec::new("plan", DecisionStage::Planning, "remote:planner"))
-        .add_stage(StageSpec::new("reflex", DecisionStage::ActionSelection, "host:reflex"));
-    assert_eq!(k.decision_runtime.validate_profile(&prof, &BTreeSet::new()).unwrap().len(), 3);
-
-    // AN-V036: Controller transfer increments epoch, rejects old epoch, preserves activity progress (4)
-    let l1 = k.decision_runtime.grant_lease("agent:1", "action_selection", "host:reflex").unwrap();
-    let l2 = k.decision_runtime.transfer_lease("agent:1", "action_selection", "native:util").unwrap();
-    assert!(l2.epoch > l1.epoch);
-    assert_eq!(
-        k.decision_runtime.begin_job("native:util", DecisionContext::new("j:old", "agent:1", DecisionStage::ActionSelection, 1, l1.epoch)).unwrap_err().code,
-        ErrorCode::NotAuthorised
-    );
-    assert_eq!(k.activities["act:1"].confirmed_units, 4);
-
-    // AN-V037: Bounded GOAP job returns BudgetExhausted without blocking independent work
-    let mut bctx = DecisionContext::new("j:bounded", "agent:2", DecisionStage::Planning, 1, 1);
-    bctx.budget = WorkBudget::single("node_expansion", 1);
-    bctx.payload = Value::map([
-        ("initial", Value::map([("a", false.into()), ("b", false.into())])),
-        ("goal", Value::map([("b", true.into())])),
-    ]);
-    k.decision_runtime.begin_job("native:goap", bctx).unwrap();
-    let bres = k.decision_runtime.advance_job("j:bounded", &WorkBudget::single("node_expansion", 1)).unwrap();
-    assert_eq!(bres.status, JobStatus::BudgetExhausted);
-
-    // AN-V038: Hypothetical model isolation (concealed hand hidden, live state untouched)
-    let model = CardGameModel::new(7, vec![3, 8], vec![4, 9], vec![1, 2]);
-    let obs = model.observe(0);
-    assert_eq!(obs.get("opponent_hand_count"), Some(&Value::Int(2)));
-    assert!(obs.get("opponent_hand").is_none());
-
+    // AN-V033, AN-V034, AN-V035 (native callback, external provider, mixed profile) are proven at the decision
+    // point: tests/decision_point.rs (decision D1 (a), 2026-12-02). AN-V036, AN-V037, AN-V038 (controller
+    // transfer, budget exhaustion, hypothetical isolation) are ORACLE runtime requirements and are proven in
+    // blackaxiom-oracle/tests/oracle_acceptance.rs; ANIMUS no longer holds an ORACLE runtime.
     // AN-V039: Same-tick provisional abort discards provisional activity/adaptation state cleanly
     k.prepare_provisional("tick:5").unwrap();
     k.activities.get_mut("act:1").unwrap().record_confirmed_progress(2).unwrap();
@@ -340,12 +290,7 @@ fn an_v033_to_v043_providers_transfer_calibration_provisional_and_replay() {
     assert!(fix.verify(&abs_sample, &emb_ok).passed);
     assert!(!fix.verify(&abs_sample, &emb_bad).passed);
 
-    // AN-V043: Recorded replay produces matching result with no live dispatch
-    let mut rec = RecordedProvider::new("remote:rec", &[DecisionStage::ActionSelection]).unwrap();
-    let rctx = DecisionContext::new("j:r1", "agent:3", DecisionStage::ActionSelection, 3, 1);
-    rec.record(&rctx.context_hash(), DecisionResult::completed(&rctx, "rr:1", ResultKind::ActionProposal, Value::map([("action_type", s("hold"))])));
-    k.decision_runtime.register_provider(Box::new(rec)).unwrap();
-    k.decision_runtime.begin_job("remote:rec", rctx).unwrap();
-    let rr = k.decision_runtime.advance_job("j:r1", &WorkBudget::default()).unwrap();
-    assert_eq!(rr.proposal.get("action_type"), Some(&s("hold")));
+    // AN-V043 (recorded replay with no live dispatch) is an ORACLE recorded-provider requirement and is proven in
+    // blackaxiom-oracle/tests/oracle_acceptance.rs; the kernel's own save/restore replay is covered by the
+    // acceptance suite (animus_100pct_..._full_restore).
 }

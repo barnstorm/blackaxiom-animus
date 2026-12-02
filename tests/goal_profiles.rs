@@ -6,7 +6,7 @@ use animus::motivation::{AgentActionDef, ArchetypeProfile, GoalDef, UtilityInput
 use animus::types::AgentRecord;
 use animus::AgentPackage;
 use nexus::Value;
-use oracle::algorithms::GoapState;
+use animus::GoapState;
 use std::collections::BTreeSet;
 
 fn goal(id: &str, fact: &str) -> GoalDef {

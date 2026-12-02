@@ -12,7 +12,7 @@ use crate::types::{AgentLifecycle, FidelityProfile};
 use crate::vocabulary::event;
 use nexus::message::req_str;
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
-use oracle::algorithms::{UtilityCandidate, UtilityEvaluator};
+use crate::reference::{UtilityCandidate, UtilityEvaluator};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The executor every agent starts with: the abstract one, whose intents the kernel's owner routes itself.

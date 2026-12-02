@@ -276,7 +276,9 @@ pub struct AnimusKernel {
     pub fidelity_released: BTreeSet<String>,
     pub adaptation: AdaptationEngine,
     /// Addendum 01: Embedded ORACLE decision runtime for scoped controllers, epochs, and transfers (A6.5).
-    pub decision_runtime: oracle::DecisionRuntime,
+    /// Prepared provisional transactions (addendum A11): tx id -> the tick it was prepared at. The decision
+    /// state itself is the kernel's own (activities, intents, adaptation), kept in `provisional_backup`.
+    pub provisional_tx: BTreeMap<String, Tick>,
     /// Same-tick provisional transaction snapshot (A11, AN-V039).
     provisional_backup: Option<(String, BTreeMap<String, ActivityInstance>, BTreeMap<String, ActionIntent>, AdaptationEngine)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
@@ -290,7 +292,6 @@ pub struct AnimusKernel {
 impl AnimusKernel {
     pub fn new(cfg: KernelConfig) -> Self {
         let min_res = cfg.min_fidelity_residence_ticks;
-        let seed = cfg.seed;
         AnimusKernel {
             cfg,
             state: InstanceState::Created,
@@ -344,7 +345,7 @@ impl AnimusKernel {
             fidelity_requests: BTreeMap::new(),
             fidelity_released: BTreeSet::new(),
             adaptation: AdaptationEngine::default(),
-            decision_runtime: oracle::DecisionRuntime::new(seed),
+            provisional_tx: BTreeMap::new(),
             provisional_backup: None,
             nexus_receipts: BTreeMap::new(),
             resync_count: 0,
@@ -508,7 +509,9 @@ impl AnimusKernel {
     // ---------------------------------------------------------------- Addendum 01: Same-Tick Provisional Transactions (A11, AN-V039)
 
     pub fn prepare_provisional(&mut self, tx_id: &str) -> Result<()> {
-        self.decision_runtime.prepare_tick(tx_id)?;
+        if self.provisional_tx.insert(tx_id.into(), self.tick).is_some() {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("transaction {tx_id} is already prepared")));
+        }
         self.provisional_backup = Some((
             tx_id.into(),
             self.activities.clone(),
@@ -519,7 +522,9 @@ impl AnimusKernel {
     }
 
     pub fn commit_provisional(&mut self, tx_id: &str) -> Result<()> {
-        self.decision_runtime.commit_tick(tx_id)?;
+        if self.provisional_tx.remove(tx_id).is_none() {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
+        }
         if self.provisional_backup.as_ref().map_or(false, |(id, _, _, _)| id == tx_id) {
             self.provisional_backup = None;
         }
@@ -527,7 +532,9 @@ impl AnimusKernel {
     }
 
     pub fn abort_provisional(&mut self, tx_id: &str) -> Result<()> {
-        self.decision_runtime.abort_tick(tx_id)?;
+        if self.provisional_tx.remove(tx_id).is_none() {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
+        }
         if let Some((id, acts, ints, adapt)) = self.provisional_backup.take() {
             if id == tx_id {
                 self.activities = acts;

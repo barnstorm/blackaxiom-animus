@@ -7,7 +7,7 @@ use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::AgentRecord;
 use animus::split_grounded;
 use nexus::Value;
-use oracle::algorithms::GoapState;
+use animus::GoapState;
 use std::collections::BTreeSet;
 
 fn s(x: &str) -> Value {

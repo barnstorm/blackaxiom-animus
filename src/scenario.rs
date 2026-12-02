@@ -10,7 +10,7 @@ use crate::motivation::{AgentActionDef, GoalDef, NeedRule};
 use crate::types::{ActionIntent, ActionOutcome, AgentRecord, FidelityProfile, IntentStatus};
 use crate::world_provider::ReferenceGraphWorld;
 use nexus::{Result, Value};
-use oracle::algorithms::GoapState;
+use crate::reference::GoapState;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn run_reference_scenario(seed: u64) -> Result<Value> {

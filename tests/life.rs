@@ -9,7 +9,7 @@ use animus::types::{ActionOutcome, AgentRecord, FidelityProfile, IntentStatus};
 use animus::world_provider::{ProviderInfo, WorldEvent, WorldProvider, WorldSnapshot};
 use animus::{CollectiveDef, FidelityPolicy, DEFAULT_EXECUTOR};
 use nexus::{json, Value};
-use oracle::algorithms::GoapState;
+use animus::GoapState;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 

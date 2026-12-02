@@ -9,7 +9,7 @@ use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{AgentActionDef, GoalDef, UtilityInput, UtilityTerm};
 use animus::types::AgentRecord;
 use animus::vocabulary::event;
-use oracle::algorithms::GoapState;
+use animus::GoapState;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;

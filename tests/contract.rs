@@ -157,5 +157,6 @@ fn advance_and_checkpoint_round_trip_and_the_kernel_sits_in_a_composition() {
     assert_eq!(rep.tick, 4);
     assert_eq!(k.tick(), 4);
     // A failed world tick aborts the provisional decision state and leaves the kernel where it was.
-    assert!(DecisionCollector::commit_decisions(&mut k, "none").is_ok());
+    // The kernel keeps its own provisional record now (D1 (a)): committing a transaction that was never prepared is refused.
+    assert_eq!(DecisionCollector::commit_decisions(&mut k, "none").unwrap_err().code, ErrorCode::UnknownReference);
 }

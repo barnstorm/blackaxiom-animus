@@ -10,7 +10,7 @@ use animus::scenario::run_reference_scenario;
 use animus::types::*;
 use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
 use nexus::{json, ErrorCode, Intent, Observer, Status, Value};
-use oracle::algorithms::{GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator};
+use animus::{GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn s(x: &str) -> Value {

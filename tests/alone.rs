@@ -1,6 +1,5 @@
 //! AN-V044: the crate builds and passes its tests with no other engine in its cargo tree (AGENTS.md boundaries;
-//! NEXUS ARC-001, ARC-007). The link to blackaxiom-oracle (condition 2) is decision D1 and is
-//! checked by its own test once that is answered.
+//! NEXUS ARC-001, ARC-007).
 
 #[test]
 fn an_v044_no_other_engine_in_cargo_tree() {
