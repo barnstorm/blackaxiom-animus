@@ -213,6 +213,22 @@ fn candidate_for(bs: &BeliefStore, step: &str) -> crate::decision::ActionCandida
     crate::decision::ActionCandidate { step: step.to_string(), beliefs, memory }
 }
 
+/// The parties a world event names: its `subjects`, as `to_world_event` carries them for an event about
+/// several, else its one subject.
+fn subjects_of(ev: &WorldEvent) -> Vec<String> {
+    ev.payload
+        .get("subjects")
+        .and_then(Value::as_list)
+        .map(|l| l.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+        .unwrap_or_else(|| vec![ev.subject.clone()])
+}
+
+/// Whether an actor may see an event, by agent id or by its entity: a public event reaches everyone; any other
+/// reaches the entities it names.
+fn may_see(ev: &WorldEvent, agent_id: &str, entity: &str) -> bool {
+    ev.visible_to.as_ref().map_or(true, |set| set.contains(agent_id) || set.contains(entity))
+}
+
 /// Default ticks before an agent retries an action that failed on the same targets.
 pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
 
@@ -828,14 +844,13 @@ impl AnimusKernel {
         }
         let Some(dimension) = ev.payload.get("dimension").and_then(Value::as_str) else { return };
         let Some(value) = ev.payload.get("value").and_then(Value::as_int) else { return };
-        let parties: Vec<String> = ev.payload.get("subjects").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let parties = subjects_of(ev);
         let [from, to] = parties.as_slice() else { return };
-        let may_see = |agent_id: &str, entity: &str| ev.visible_to.as_ref().map_or(true, |set| set.contains(agent_id) || set.contains(entity));
         // (actor, the key its summary is written under)
         let written: Vec<(String, String)> = self
             .agents
             .iter()
-            .filter(|(id, a)| a.entity_id() == *from && may_see(id, from))
+            .filter(|(id, a)| a.entity_id() == *from && may_see(ev, id, from))
             .map(|(id, _)| (id.clone(), format!("{to}.{dimension}")))
             .collect();
         for (id, key) in written {
@@ -846,24 +861,33 @@ impl AnimusKernel {
         }
     }
 
+    /// What every request of the world has in common: observation mode issues nothing (V-003), the actor
+    /// (`agent_id`, when the request is an actor's) must exist, and so must the provider.
+    fn asking(&self, provider_id: &str, agent_id: Option<&str>, command_id: &str, what: &str) -> Result<()> {
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode issues no {what} for {command_id}")));
+        }
+        if let Some(agent_id) = agent_id {
+            self.agent(agent_id)?;
+        }
+        if !self.providers.contains_key(provider_id) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")));
+        }
+        Ok(())
+    }
+
+    fn ask_provider(&mut self, provider_id: &str) -> Result<&mut (dyn WorldProvider + 'static)> {
+        self.providers.get_mut(provider_id).map(|b| b.as_mut()).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))
+    }
+
     /// Asks the world to set one dimension of the actor's relationship to `to` (addendum A8: the world owns
     /// relationships, so the kernel submits a permitted update instead of mutating its copy). The summary
     /// changes only when the world commits the change and the actor perceives it. Observation mode issues
     /// nothing (V-003).
     pub fn request_relationship_update(&mut self, provider_id: &str, agent_id: &str, to: &str, dimension: &str, value: i64, command_id: &str) -> Result<nexus::Receipt> {
-        if self.cfg.deployment_mode == DeploymentMode::Observation {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode issues no relationship update for {command_id}")));
-        }
-        let from = self
-            .agents
-            .get(agent_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?
-            .entity_id();
-        let provider = self
-            .providers
-            .get_mut(provider_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?;
-        provider.submit(
+        self.asking(provider_id, Some(agent_id), command_id, "relationship update")?;
+        let from = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(
             command_id,
             world::SET_DIMENSION,
             &Value::map([("from", from.as_str().into()), ("to", to.into()), ("dimension", dimension.into()), ("value", value.into())]),
