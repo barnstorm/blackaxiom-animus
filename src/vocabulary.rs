@@ -89,7 +89,7 @@ pub fn builtin_vocabulary() -> Vocabulary {
 
     // As `read_events` delivers them: the affected entity is the actor and the subject, the payload holds the
     // reason code, and the correlation id identifies what the event is about.
-    let logged = |correlation: &str| Value::map([("fields", Value::List(vec![field("reason", "text")])), ("correlation", correlation.into())]);
+    let logged = |correlation: &str| Value::map([("fields", Value::List(vec![field("reason", "string")])), ("correlation", correlation.into())]);
     for (name, correlation) in KERNEL_EVENTS {
         define(SymbolKind::Event, name, logged(correlation));
     }
@@ -100,12 +100,12 @@ pub fn builtin_vocabulary() -> Vocabulary {
     define(
         SymbolKind::Action,
         message::AGENT_CREATE,
-        Value::map([("parameters", Value::List(vec![field(message::AGENT_ID, "text"), Value::map([("name", message::ARCHETYPE.into()), ("type", "text".into()), ("optional", true.into())])]))]),
+        Value::map([("parameters", Value::List(vec![field(message::AGENT_ID, "string"), Value::map([("name", message::ARCHETYPE.into()), ("type", "string".into()), ("optional", true.into())])]))]),
     );
-    define(SymbolKind::Event, message::AGENT_CREATED, Value::map([("fields", Value::List(vec![field(message::AGENT_ID, "text")]))]));
+    define(SymbolKind::Event, message::AGENT_CREATED, Value::map([("fields", Value::List(vec![field(message::AGENT_ID, "string")]))]));
 
     let (_, location) = split_fact(LOCATION_FACT).expect("subject.predicate");
-    define(SymbolKind::Predicate, location, Value::map([("fact", LOCATION_FACT.into()), ("type", "text".into())]));
+    define(SymbolKind::Predicate, location, Value::map([("fact", LOCATION_FACT.into()), ("type", "string".into())]));
     // A sensor the kernel supplies teaches a fixed predicate. The rule is the definition.
     for rule in std::iter::once(PerceptionRule::reference_open()).chain(crate::life::affordance_perception()) {
         if let PerceptionSource::Literal(Value::Str(predicate)) = &rule.predicate {

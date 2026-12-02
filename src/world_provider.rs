@@ -55,22 +55,22 @@ reference_names! {
     /// The commands the reference graph world accepts (spec 6.1 `submit`, 14.1). The kernel's trade coordinator
     /// sends four of them to whichever providers it is given.
     command, REFERENCE_WORLD_COMMANDS:
-    RESERVE = "reserve" { "reservation_id": "text"; "location": "text"; "resource": "text"; "amount": "int"; "owner": "text"; }
-    RELEASE = "release" { "reservation_id": "text"; }
-    CONSUME_STOCK = "consume_stock" { "reservation_id": "text", optional: true; "location": "text", optional: true; "resource": "text", optional: true; "amount": "int", optional: true; }
-    PRODUCE_STOCK = "produce_stock" { "location": "text"; "resource": "text"; "amount": "int"; }
-    TRAVEL = "travel" { "agent_id": "text"; "from": "text"; "to": "text"; }
+    RESERVE = "reserve" { "reservation_id": "string"; "location": "string"; "resource": "string"; "amount": "int"; "owner": "string"; }
+    RELEASE = "release" { "reservation_id": "string"; }
+    CONSUME_STOCK = "consume_stock" { "reservation_id": "string", optional: true; "location": "string", optional: true; "resource": "string", optional: true; "amount": "int", optional: true; }
+    PRODUCE_STOCK = "produce_stock" { "location": "string"; "resource": "string"; "amount": "int"; }
+    TRAVEL = "travel" { "agent_id": "string"; "from": "string"; "to": "string"; }
 }
 
 reference_names! {
     /// The event types the reference graph world emits, with the payload each carries.
     event, REFERENCE_WORLD_EVENTS:
-    ROUTE_STATUS_CHANGED = "route.status_changed" { "from": "text"; "to": "text"; "open": "bool"; }
-    RESOURCE_RESERVED = "resource.reserved" { "reservation_id": "text"; "amount": "int"; }
-    RESOURCE_RELEASED = "resource.released" { "reservation_id": "text"; }
-    RESOURCE_CONSUMED = "resource.consumed" { "resource": "text"; "amount": "int"; }
-    RESOURCE_PRODUCED = "resource.produced" { "resource": "text"; "amount": "int"; }
-    AGENT_TRAVELLED = "agent.travelled" { "from": "text"; "to": "text"; }
+    ROUTE_STATUS_CHANGED = "route.status_changed" { "from": "string"; "to": "string"; "open": "bool"; }
+    RESOURCE_RESERVED = "resource.reserved" { "reservation_id": "string"; "amount": "int"; }
+    RESOURCE_RELEASED = "resource.released" { "reservation_id": "string"; }
+    RESOURCE_CONSUMED = "resource.consumed" { "resource": "string"; "amount": "int"; }
+    RESOURCE_PRODUCED = "resource.produced" { "resource": "string"; "amount": "int"; }
+    AGENT_TRAVELLED = "agent.travelled" { "from": "string"; "to": "string"; }
 }
 
 /// Abstract world provider contract (spec 6.1). External or reference providers implement this trait.
