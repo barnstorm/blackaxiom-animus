@@ -28,7 +28,7 @@ pub use agency::{
 };
 pub use beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 pub use content::{AgentPackage, AgentSpec, ContentIssue, InitialBelief};
-pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, GoalCandidate};
+pub use decision::{ActionCandidate, DecisionAnswer, DecisionPoint, DecisionRequest, GoalCandidate, RelationshipSummaries};
 pub use reference::{plan_goap, GoapAction, GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator, UtilityRanking};
 pub use fidelity::{AggregateCohort, ExecutionLease, FidelityCheckpoint, FidelityManager};
 pub use life::{affordance_perception, CollectiveDef, FidelityPolicy, FidelityRule, ObservationDetail, ProfileSettings, DEFAULT_EXECUTOR};

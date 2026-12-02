@@ -55,6 +55,43 @@ impl Belief {
     }
 }
 
+impl Observation {
+    pub fn to_value(&self) -> Value {
+        // `evidence` is written only when present, like a belief's.
+        let mut v = Value::map([
+            ("recipient", self.recipient.as_str().into()),
+            ("subject", self.subject.as_str().into()),
+            ("predicate", self.predicate.as_str().into()),
+            ("value", self.value.clone()),
+            ("tick", self.tick.into()),
+            ("source", self.source.as_str().into()),
+            ("confidence", self.confidence.into()),
+            ("expiry_tick", self.expiry_tick.map_or(Value::Null, Value::from)),
+        ]);
+        if self.evidence != Value::Null {
+            if let Value::Map(m) = &mut v {
+                m.insert("evidence".into(), self.evidence.clone());
+            }
+        }
+        v
+    }
+
+    /// Reads an observation as `to_value` wrote it; `Null` when it does not name a recipient, subject and predicate.
+    pub fn from_value(v: &Value) -> Option<Self> {
+        Some(Observation {
+            recipient: v.get("recipient")?.as_str()?.to_string(),
+            subject: v.get("subject")?.as_str()?.to_string(),
+            predicate: v.get("predicate")?.as_str()?.to_string(),
+            value: v.get("value").cloned().unwrap_or(Value::Unknown),
+            tick: v.get("tick").and_then(Value::as_int).unwrap_or(0),
+            source: v.get("source").and_then(Value::as_str).unwrap_or("").to_string(),
+            confidence: v.get("confidence").and_then(Value::as_int).unwrap_or(0),
+            expiry_tick: v.get("expiry_tick").and_then(Value::as_int),
+            evidence: v.get("evidence").cloned().unwrap_or(Value::Null),
+        })
+    }
+}
+
 /// Declarative inference rule: derives an output belief from input predicates without cyclic confidence inflation (spec 8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InferenceRule {
@@ -138,7 +175,15 @@ impl BeliefDecayRule {
     }
 }
 
-/// Per-agent belief store, bounded episodic memory, and relationship summary.
+/// Per-agent belief store, bounded episodic memory, and relationship summaries (spec 8).
+///
+/// Episodic memory is every observation the agent received, newest last, bounded to `max_episodes`. It is read
+/// with `recall`, saved with the store, and put to the decision point with the candidates it bears on.
+///
+/// A relationship summary is a projection of what the world committed about the agent's own relationships
+/// (addendum A8: the world owns them). The key is `<other>.<dimension>`; the value is the dimension's value as
+/// the world last committed it. The kernel writes it from the world's committed events and never from a local
+/// estimate; the agent asks the world to change one (`AnimusKernel::request_relationship_update`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BeliefStore {
     pub beliefs: BTreeMap<(String, String), Belief>,
@@ -160,6 +205,14 @@ impl BeliefStore {
     /// Applies an observation to the belief store.
     /// Conflicting values reconcile by preferring higher confidence (or fresher tick on ties).
     /// Repeated observations from the same source do not corroborate confidence.
+    /// Keeps `obs` in episodic memory, dropping the oldest episode over the bound.
+    fn observe_memory(&mut self, obs: Observation) {
+        if self.episodes.len() >= self.max_episodes {
+            self.episodes.pop_front();
+        }
+        self.episodes.push_back(obs);
+    }
+
     pub fn observe(&mut self, obs: Observation) {
         let conf = obs.confidence.clamp(0, 1000);
         let key = (obs.subject.clone(), obs.predicate.clone());
@@ -206,10 +259,7 @@ impl BeliefStore {
                 );
             }
         }
-        if self.episodes.len() >= self.max_episodes {
-            self.episodes.pop_front();
-        }
-        self.episodes.push_back(obs);
+        self.observe_memory(obs);
     }
 
     /// Queries a belief; unknown facts remain `Value::Unknown` (never fabricated from world state).
@@ -306,6 +356,16 @@ impl BeliefStore {
     }
 
     /// Converts beliefs to a flat symbolic map (`subject.predicate -> value`) for GOAP planning.
+    /// What the agent remembers about `subject.predicate`: each episode, oldest first, as data.
+    pub fn recall(&self, subject: &str, predicate: &str) -> Vec<Value> {
+        self.episodes.iter().filter(|e| e.subject == subject && e.predicate == predicate).map(Observation::to_value).collect()
+    }
+
+    /// Everything the agent remembers about `subject`, whatever the predicate, oldest first.
+    pub fn recall_about(&self, subject: &str) -> Vec<Value> {
+        self.episodes.iter().filter(|e| e.subject == subject).map(Observation::to_value).collect()
+    }
+
     /// Subjects for which a belief about `predicate` is held (with exactly `equals`, if given), in canonical order.
     /// An unknown value never counts as a candidate.
     pub fn subjects_with(&self, predicate: &str, equals: Option<&Value>) -> Vec<String> {
@@ -314,6 +374,11 @@ impl BeliefStore {
             .filter(|((_, p), b)| p == predicate && b.value != Value::Unknown && equals.map_or(true, |e| &b.value == e))
             .map(|((s, _), _)| s.clone())
             .collect()
+    }
+
+    /// Every belief the agent holds about `subject`, cited as `cite` does, in canonical order.
+    pub fn cite_all(&self, subject: &str) -> Vec<Value> {
+        self.beliefs.iter().filter(|((s, _), _)| s == subject).map(|((s, p), _)| self.cite(&format!("{s}.{p}"))).collect()
     }
 
     /// A belief as an explanation cites it: `subject.predicate`, value, confidence, tick and evidence. An unheld
@@ -341,20 +406,26 @@ impl BeliefStore {
     }
 
     pub fn to_value(&self) -> Value {
-        Value::map([
-            (
-                "beliefs",
-                Value::List(self.beliefs.values().map(Belief::to_value).collect()),
-            ),
-            (
-                "relationships",
-                Value::Map(self.relationships.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect()),
-            ),
-        ])
+        let mut m = BTreeMap::new();
+        m.insert("beliefs".to_string(), Value::List(self.beliefs.values().map(Belief::to_value).collect()));
+        m.insert(
+            "relationships".to_string(),
+            Value::Map(self.relationships.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect()),
+        );
+        // Written only when there is any, so a snapshot from before memory was saved keeps its hash.
+        if !self.episodes.is_empty() {
+            m.insert("episodes".to_string(), Value::List(self.episodes.iter().map(Observation::to_value).collect()));
+        }
+        Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Self {
         let mut bs = BeliefStore::new(64);
+        for e in v.get("episodes").and_then(Value::as_list).into_iter().flatten() {
+            if let Some(obs) = Observation::from_value(e) {
+                bs.observe_memory(obs);
+            }
+        }
         if let Some(list) = v.get("beliefs").and_then(Value::as_list) {
             for item in list {
                 let Some(subject) = item.get("subject").and_then(Value::as_str) else { continue };

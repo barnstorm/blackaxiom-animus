@@ -51,11 +51,24 @@ kernel_events! {
     PLAN_GENERATED = "plan.generated", "goal";
     ACTION_COOLDOWN = "action.cooldown", "plan step";
     FIDELITY_CHANGED = "fidelity.changed", "fidelity profile";
+    RELATIONSHIP_SUMMARIZED = "relationship.summarized", "relationship summary";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.
 pub fn assignment_event(status: AssignmentStatus) -> String {
     format!("assignment.{}", status.as_str())
+}
+
+/// The world's names the kernel uses and does not define (D6: the `core:` names are the world's). EDICT
+/// publishes both in its vocabulary under `edict:core`; a host's own world that owns relationships uses the
+/// same two names, and the kernel reads and writes no other.
+pub mod world {
+    /// The action that sets one dimension of the relationship from one entity to another. Parameters:
+    /// `from`, `to`, `dimension` and `value` (addendum A8: the kernel asks, the world changes).
+    pub const SET_DIMENSION: &str = "core:set_dimension";
+    /// The event a world commits when a relationship dimension changes. The two parties are its subjects, in
+    /// the order `from`, `to`; the payload holds `dimension` and `value`.
+    pub const RELATIONSHIP_DIMENSION_CHANGED: &str = "relationship.dimension_changed";
 }
 
 /// The messages of the C ABI (spec 16): what `al_receive` accepts and what `al_poll` then returns.

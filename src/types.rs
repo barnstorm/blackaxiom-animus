@@ -115,6 +115,12 @@ pub struct AgentRecord {
 }
 
 impl AgentRecord {
+    /// The actor's id in the world: its world entity's `namespace:local_id`, or its own id when it has none
+    /// (in the reference world an actor is its own entity).
+    pub fn entity_id(&self) -> String {
+        self.world_entity.as_ref().map(|r| format!("{}:{}", r.namespace, r.local_id)).unwrap_or_else(|| self.agent_id.clone())
+    }
+
     pub fn new(agent_id: &str, archetype: &str) -> Self {
         AgentRecord {
             agent_id: agent_id.into(),

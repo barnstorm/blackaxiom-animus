@@ -11,7 +11,7 @@ use animus::types::AgentRecord;
 use animus::vocabulary::event;
 use animus::GoapState;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 fn goal(id: &str, fact: &str) -> GoalDef {
@@ -111,7 +111,7 @@ fn a_declined_action_sends_nothing_and_taking_the_point_away_restores_the_refere
     let next = log.iter().find(|r| matches!(r, DecisionRequest::NextAction { .. })).expect("the action choice was put");
     let DecisionRequest::NextAction { goal_id, candidates, .. } = next else { unreachable!() };
     assert_eq!(goal_id, "goal:hunt");
-    assert_eq!(candidates.first().map(String::as_str), Some("action:hunt"));
+    assert_eq!(candidates.first().map(|c| c.step.as_str()), Some("action:hunt"));
     drop(log);
 
     assert!(k.take_decision_point().is_some());
@@ -122,11 +122,11 @@ fn a_declined_action_sends_nothing_and_taking_the_point_away_restores_the_refere
 #[test]
 fn the_request_is_data_and_its_default_is_the_fixed_order() {
     let two = DecisionRequest::SelectGoal { agent_id: "agent:a".into(), tick: 3, current_goal: None, candidates: vec![
-        animus::decision::GoalCandidate { goal_id: "goal:hunt".into(), utility: 900, eligible: true, terms: Vec::new(), beliefs: Vec::new() },
-        animus::decision::GoalCandidate { goal_id: "goal:guard".into(), utility: 300, eligible: true, terms: Vec::new(), beliefs: Vec::new() },
-    ] };
+        animus::decision::GoalCandidate { goal_id: "goal:hunt".into(), utility: 900, eligible: true, terms: Vec::new(), beliefs: Vec::new(), memory: Vec::new() },
+        animus::decision::GoalCandidate { goal_id: "goal:guard".into(), utility: 300, eligible: true, terms: Vec::new(), beliefs: Vec::new(), memory: Vec::new() },
+    ], relationships: BTreeMap::new() };
     assert_eq!(two.default_answer(), DecisionAnswer::Choose(0));
-    let none = DecisionRequest::NextAction { agent_id: "agent:a".into(), tick: 3, goal_id: "goal:hunt".into(), candidates: vec![] };
+    let none = DecisionRequest::NextAction { agent_id: "agent:a".into(), tick: 3, goal_id: "goal:hunt".into(), candidates: vec![], relationships: BTreeMap::new() };
     assert_eq!(none.default_answer(), DecisionAnswer::Decline);
     // A host reads the request as data, with no kernel types.
     let v = two.to_value();

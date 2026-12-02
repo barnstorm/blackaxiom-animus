@@ -14,7 +14,7 @@ use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
-use crate::vocabulary::{assignment_event, event};
+use crate::vocabulary::{assignment_event, event, world};
 use crate::world_provider::{command, WorldEvent, WorldProvider};
 use nexus::message::{req, req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
@@ -184,6 +184,33 @@ pub const MAX_INTENT_BASIS: usize = 1024;
 
 fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key).and_then(Value::as_list).unwrap_or(&[])
+}
+
+/// What the actor remembers behind the cited beliefs of a goal: for each citation `subject.predicate`, the
+/// episodes about it, oldest first. A lookup, not a score.
+fn memory_behind(bs: &BeliefStore, cited: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for c in cited {
+        if let Some((subject, predicate)) = c.get("belief").and_then(Value::as_str).and_then(crate::content::split_fact) {
+            out.extend(bs.recall(subject, predicate));
+        }
+    }
+    out
+}
+
+/// A plan step as offered to the decision point: itself, every belief the actor holds about each entity it
+/// names, and every episode it remembers about them.
+fn candidate_for(bs: &BeliefStore, step: &str) -> crate::decision::ActionCandidate {
+    let (_, params) = crate::motivation::split_grounded(step);
+    let mut beliefs = Vec::new();
+    let mut memory = Vec::new();
+    if let Some(m) = params.as_map() {
+        for subject in m.values().filter_map(Value::as_str) {
+            beliefs.extend(bs.cite_all(subject));
+            memory.extend(bs.recall_about(subject));
+        }
+    }
+    crate::decision::ActionCandidate { step: step.to_string(), beliefs, memory }
 }
 
 /// Default ticks before an agent retries an action that failed on the same targets.
@@ -762,8 +789,11 @@ impl AnimusKernel {
         Ok(self.tick)
     }
 
-    /// Delivers one world event to every agent its visibility may reach, through the perception rules (V-005).
+    /// Delivers one world event to every agent its visibility may reach, through the perception rules (V-005),
+    /// and writes each actor's relationship summary from it when it is the world committing a change to that
+    /// actor's own relationship (addendum A8, AUTH-005).
     fn perceive_event(&mut self, pid: &str, ev: &WorldEvent, now: Tick) {
+        self.project_relationship(ev);
         // Visibility bounds every sensor (V-005): only existing agents the event may reach.
         let visible: Vec<String> = match &ev.visible_to {
             Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
@@ -777,6 +807,59 @@ impl AnimusKernel {
         for obs in observed {
             let _ = self.push_observation(obs);
         }
+    }
+
+    /// Writes an actor's relationship summaries from the world's committed event. The event is the world's
+    /// `relationship.dimension_changed`: its parties are `subjects: [from, to]` and it carries `dimension` and
+    /// `value`. Only an actor that is `from`, and that may see the event, writes `<to>.<dimension>`; what
+    /// others feel about the actor, a stranger's relationship, and a concealed dealing (addendum A8) are not
+    /// its summary. Nothing is estimated: the value is the world's.
+    fn project_relationship(&mut self, ev: &WorldEvent) {
+        if ev.event_type != world::RELATIONSHIP_DIMENSION_CHANGED {
+            return;
+        }
+        let Some(dimension) = ev.payload.get("dimension").and_then(Value::as_str) else { return };
+        let Some(value) = ev.payload.get("value").and_then(Value::as_int) else { return };
+        let parties: Vec<String> = ev.payload.get("subjects").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let [from, to] = parties.as_slice() else { return };
+        let may_see = |agent_id: &str, entity: &str| ev.visible_to.as_ref().map_or(true, |set| set.contains(agent_id) || set.contains(entity));
+        // (actor, the key its summary is written under)
+        let written: Vec<(String, String)> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| a.entity_id() == *from && may_see(id, from))
+            .map(|(id, _)| (id.clone(), format!("{to}.{dimension}")))
+            .collect();
+        for (id, key) in written {
+            if let Some(bs) = self.beliefs.get_mut(&id) {
+                bs.relationships.insert(key.clone(), value);
+            }
+            self.record_event(&id, event::RELATIONSHIP_SUMMARIZED, &key, "COMMITTED");
+        }
+    }
+
+    /// Asks the world to set one dimension of the actor's relationship to `to` (addendum A8: the world owns
+    /// relationships, so the kernel submits a permitted update instead of mutating its copy). The summary
+    /// changes only when the world commits the change and the actor perceives it. Observation mode issues
+    /// nothing (V-003).
+    pub fn request_relationship_update(&mut self, provider_id: &str, agent_id: &str, to: &str, dimension: &str, value: i64, command_id: &str) -> Result<nexus::Receipt> {
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode issues no relationship update for {command_id}")));
+        }
+        let from = self
+            .agents
+            .get(agent_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?
+            .entity_id();
+        let provider = self
+            .providers
+            .get_mut(provider_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?;
+        provider.submit(
+            command_id,
+            world::SET_DIMENSION,
+            &Value::map([("from", from.as_str().into()), ("to", to.into()), ("dimension", dimension.into()), ("value", value.into())]),
+        )
     }
 
     fn step_one_tick(&mut self) -> Result<()> {
@@ -936,7 +1019,8 @@ impl AnimusKernel {
                     Some(point) => {
                         goal_reason = "HOST";
                         // Candidates in the reference order: what utility selection chose, then the other eligible
-                        // goals by utility.
+                        // goals by utility. Each carries the beliefs it rests on, what the actor remembers behind
+                        // them, and the request the actor's summaries of its dealings (spec 8).
                         let mut ranked: Vec<(GoalDef, UtilityBreakdown)> = goals
                             .iter()
                             .zip(breakdowns.iter())
@@ -948,13 +1032,14 @@ impl AnimusKernel {
                             .iter()
                             .map(|r| (r.clone(), breakdowns.iter().find(|b| b.goal_id == r.id).cloned().unwrap_or_else(|| r.breakdown(a, &bs))))
                             .chain(ranked)
-                            .map(|(g, b)| crate::decision::GoalCandidate { goal_id: g.id, utility: b.utility, eligible: b.eligible, terms: b.terms, beliefs: b.beliefs })
+                            .map(|(g, b)| crate::decision::GoalCandidate { goal_id: g.id, utility: b.utility, eligible: b.eligible, terms: b.terms, memory: memory_behind(&bs, &b.beliefs), beliefs: b.beliefs })
                             .collect();
                         let request = crate::decision::DecisionRequest::SelectGoal {
                             agent_id: aid.clone(),
                             tick: now,
                             current_goal: a.current_goal.clone(),
                             candidates,
+                            relationships: bs.relationships.clone(),
                         };
                         let chosen = match point.decide(&request) {
                             crate::decision::DecisionAnswer::Choose(i) => match &request {
@@ -1003,8 +1088,16 @@ impl AnimusKernel {
             let offered: Option<String> = match self.decision_point.as_mut() {
                 None => self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }),
                 Some(point) => {
-                    let candidates: Vec<String> = self.plans.get(&aid).filter(|p| p.valid).map(|p| p.steps[p.next_step.min(p.steps.len())..].to_vec()).unwrap_or_default();
-                    let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.clone(), tick: now, goal_id: goal.id.clone(), candidates };
+                    // Each step goes with what the actor believes and remembers of the entities it names (spec 8,
+                    // 14.3: a hazard, an access rule or a route it has learned is among them).
+                    let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
+                    let candidates: Vec<crate::decision::ActionCandidate> = self
+                        .plans
+                        .get(&aid)
+                        .filter(|p| p.valid)
+                        .map(|p| p.steps[p.next_step.min(p.steps.len())..].iter().map(|step| candidate_for(&bs, step)).collect())
+                        .unwrap_or_default();
+                    let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.clone(), tick: now, goal_id: goal.id.clone(), candidates, relationships: bs.relationships.clone() };
                     match point.decide(&request) {
                         crate::decision::DecisionAnswer::Choose(i) => {
                             match self.plans.get_mut(&aid).filter(|p| p.valid) {
@@ -1324,6 +1417,9 @@ impl AnimusKernel {
         }
         let st = req(&body, "state")?;
         self.tick = req_int(st, "tick")?;
+        // The snapshot replaces the kernel's state. Observations queued before the restore belonged to the state
+        // being replaced; kept, they would be delivered a second time on top of the restored memory.
+        self.observation_queue.clear();
         // Additions to schema 1; a snapshot without them restores them empty.
         self.failure_cooldowns = list_of(&body, "failure_cooldowns")
             .iter()

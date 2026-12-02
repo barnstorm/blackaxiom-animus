@@ -32,6 +32,10 @@ impl std::fmt::Debug for NexusWorld {
 
 /// Converts a NEXUS event into the kernel's world event. The subject is the first named subject, else the
 /// actor. A `public` event reaches everyone; any other policy reaches the entities the event names.
+///
+/// An event about several parties (a dealing between two) carries them all in its payload under `subjects`, in
+/// the event's order: the kernel's world event has one `subject`, and a summary of the actor's dealings needs
+/// to know who the other party was.
 pub fn to_world_event(e: &Event) -> WorldEvent {
     let subject = e.subject_ids.first().cloned().or_else(|| e.actor_id.clone()).unwrap_or_default();
     let visible_to = if e.visibility == PUBLIC_POLICY {
@@ -39,7 +43,16 @@ pub fn to_world_event(e: &Event) -> WorldEvent {
     } else {
         Some(e.subject_ids.iter().chain(e.actor_id.iter()).cloned().collect::<BTreeSet<_>>())
     };
-    WorldEvent { sequence: e.sequence, tick: e.tick, event_type: e.event_type.clone(), subject, payload: e.payload.clone(), visible_to }
+    let payload = match (&e.payload, e.subject_ids.len() > 1) {
+        (Value::Map(m), true) => {
+            let mut m = m.clone();
+            m.insert("subjects".into(), Value::List(e.subject_ids.iter().map(|s| Value::from(s.as_str())).collect()));
+            Value::Map(m)
+        }
+        (Value::Null, true) => Value::map([("subjects", Value::List(e.subject_ids.iter().map(|s| Value::from(s.as_str())).collect()))]),
+        _ => e.payload.clone(),
+    };
+    WorldEvent { sequence: e.sequence, tick: e.tick, event_type: e.event_type.clone(), subject, payload, visible_to }
 }
 
 impl NexusWorld {
