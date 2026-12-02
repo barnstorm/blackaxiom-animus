@@ -1698,8 +1698,20 @@ impl nexus::DecisionCollector for AnimusKernel {
     /// it in the committed-frontier profile, so nothing is returned for the composition to submit. Without
     /// one, the intents it dispatched are returned as NEXUS intents for the composition to submit at B3.
     /// Either way the cycle's state is provisional under `tx_id` until `commit_decisions`.
-    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn nexus::Provider, _observer: &nexus::Observer, budget: usize) -> Result<Vec<nexus::Intent>> {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn nexus::Provider, observer: &nexus::Observer, budget: usize) -> Result<Vec<nexus::Intent>> {
         self.prepare_provisional(tx_id)?;
+        if self.providers.is_empty() {
+            // With no world of its own, perceive what the world committed since the last collection through the
+            // contract: the phase view carries the journal up to the phase, observer-scoped.
+            let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
+            if let Ok(page) = world.read_events(cursor, 256, observer) {
+                for e in &page.events {
+                    let we = crate::nexus_world::to_world_event(e);
+                    self.perceive_event("nexus", &we, tick);
+                }
+                self.provider_cursors.insert("nexus".into(), page.next_cursor);
+            }
+        }
         AnimusKernel::step(self, tick, budget)?;
         if !self.providers.is_empty() {
             return Ok(Vec::new());
