@@ -15,7 +15,7 @@ use crate::types::{
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
 use crate::vocabulary::{assignment_event, event};
-use crate::world_provider::{command, WorldProvider};
+use crate::world_provider::{command, WorldEvent, WorldProvider};
 use nexus::message::{req, req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -740,6 +740,23 @@ impl AnimusKernel {
         Ok(self.tick)
     }
 
+    /// Delivers one world event to every agent its visibility may reach, through the perception rules (V-005).
+    fn perceive_event(&mut self, pid: &str, ev: &WorldEvent, now: Tick) {
+        // Visibility bounds every sensor (V-005): only existing agents the event may reach.
+        let visible: Vec<String> = match &ev.visible_to {
+            Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
+            None => self.agents.keys().filter(|a| self.hears_broadcasts(a)).cloned().collect(),
+        };
+        let observed: Vec<Observation> = self
+            .perception_rules
+            .iter()
+            .flat_map(|rule| rule.observe(&ev.event_type, &ev.subject, &ev.payload, &visible, now, pid))
+            .collect();
+        for obs in observed {
+            let _ = self.push_observation(obs);
+        }
+    }
+
     fn step_one_tick(&mut self) -> Result<()> {
         let now = self.tick;
 
@@ -769,20 +786,8 @@ impl AnimusKernel {
                     } else if let Some(last) = events.last() {
                         self.provider_cursors.insert(pid.clone(), last.sequence);
                         // 3. Deliver permitted observations to eligible agents (V-005).
-                        for ev in events {
-                            // Visibility bounds every sensor (V-005): only existing agents the event may reach.
-                            let visible: Vec<String> = match &ev.visible_to {
-                                Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
-                                None => self.agents.keys().filter(|a| self.hears_broadcasts(a)).cloned().collect(),
-                            };
-                            let observed: Vec<Observation> = self
-                                .perception_rules
-                                .iter()
-                                .flat_map(|rule| rule.observe(&ev.event_type, &ev.subject, &ev.payload, &visible, now, &pid))
-                                .collect();
-                            for obs in observed {
-                                let _ = self.push_observation(obs);
-                            }
+                        for ev in &events {
+                            self.perceive_event(&pid, ev, now);
                         }
                     }
                 }
@@ -1393,8 +1398,12 @@ impl AnimusKernel {
 impl nexus::Provider for AnimusKernel {
     fn describe(&self) -> nexus::ServiceDescriptor {
         let id = format!("animus:{}", self.cfg.instance_id);
-        let mut d = nexus::ServiceDescriptor::new(&id, "animus", "0.1.0");
-        d.authority_scopes = vec![format!("{id}.motivations"), format!("{id}.plans"), format!("{id}.activities")];
+        let mut d = nexus::ServiceDescriptor::new(&id, "animus", env!("CARGO_PKG_VERSION"));
+        // Shared family names (NEXUS §7): what the kernel owns, whoever else is present.
+        d.authority_scopes = [nexus::ownership::family::MOTIVATION, nexus::ownership::family::WORKING_MEMORY, nexus::ownership::family::PLANS, nexus::ownership::family::ACTIVITIES]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         d.capabilities = [
             nexus::cap::STATE_QUERY,
             nexus::cap::HISTORY_READ,
@@ -1474,13 +1483,64 @@ impl nexus::Provider for AnimusKernel {
             }
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with different payload", intent.operation_id)));
         }
-        let mut r = nexus::Receipt::new(&intent.operation_id, Status::Accepted);
+        // What the kernel does with a submitted intent: it creates an agent on its one message (spec 16), or
+        // takes an actor's intent for an action it knows into its durable operation journal. Anything else is
+        // refused with a receipt, not accepted and dropped.
+        let mut r = nexus::Receipt::new(&intent.operation_id, Status::Rejected);
         r.authority_revision = Some(format!("r{}", self.tick));
+        if intent.action_type == crate::vocabulary::message::AGENT_CREATE {
+            let id = req_str(&intent.parameters, crate::vocabulary::message::AGENT_ID)?;
+            let archetype = intent.parameters.get(crate::vocabulary::message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
+            match self.create_agent(AgentRecord::new(&id, archetype)) {
+                Err(e) => {
+                    r.code = Some(e.code);
+                    r.message = e.message;
+                }
+                Ok(()) => {
+                    self.record_event(&id, crate::vocabulary::message::AGENT_CREATED, &intent.operation_id, "created");
+                    r.status = Status::Completed;
+                    r.message = format!("agent {id} created");
+                }
+            }
+        } else if let Some(agent) = intent.actor_ref.clone() {
+            if self.actions.iter().any(|a| a.id == intent.action_type) {
+                let kernel_intent = ActionIntent {
+                    intent_id: intent.operation_id.clone(),
+                    agent_id: agent,
+                    action_type: intent.action_type.clone(),
+                    parameters: intent.parameters.clone(),
+                    requested_tick: intent.effective_tick.unwrap_or(self.tick),
+                    deadline_tick: None,
+                    expected_revisions: BTreeMap::new(),
+                    idempotency_key: hash.clone(),
+                    execution_epoch: intent.execution_epoch.unwrap_or(0),
+                    status: IntentStatus::Dispatched,
+                    executor_id: crate::life::DEFAULT_EXECUTOR.into(),
+                    progress: 0,
+                    reservations: Vec::new(),
+                };
+                self.submit_intent(kernel_intent)?;
+                r.status = Status::Accepted;
+                r.message = format!("intent {} taken into the journal", intent.operation_id);
+            } else {
+                r.code = Some(ErrorCode::Unsupported);
+                r.message = format!("animus takes agent.create and its own actions; not {}", intent.action_type);
+            }
+        } else {
+            r.code = Some(ErrorCode::Unsupported);
+            r.message = format!("animus takes agent.create and an actor's own actions; not {}", intent.action_type);
+        }
         self.nexus_receipts.insert(intent.operation_id.clone(), (hash, r.clone()));
         Ok(r)
     }
 
     fn status(&self, operation_id: &str) -> Result<nexus::Receipt> {
+        if let Some(i) = self.intents.get(operation_id) {
+            let mut r = nexus::Receipt::new(operation_id, intent_status(i.status));
+            r.authority_revision = Some(format!("r{}", self.tick));
+            r.message = format!("{} on {}", i.action_type, i.executor_id);
+            return Ok(r);
+        }
         self.nexus_receipts
             .get(operation_id)
             .map(|(_, r)| r.clone())
@@ -1488,6 +1548,11 @@ impl nexus::Provider for AnimusKernel {
     }
 
     fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<nexus::Receipt> {
+        if let Some(i) = self.intents.get_mut(operation_id) {
+            if !i.status.is_terminal() {
+                i.status = IntentStatus::Cancelled;
+            }
+        }
         let (_, r) = self
             .nexus_receipts
             .get_mut(operation_id)
@@ -1495,5 +1560,128 @@ impl nexus::Provider for AnimusKernel {
         r.status = Status::Cancelled;
         r.message = reason.into();
         Ok(r.clone())
+    }
+}
+
+/// Maps the kernel's intent states onto NEXUS receipt statuses.
+fn intent_status(s: IntentStatus) -> Status {
+    match s {
+        IntentStatus::Rejected => Status::Rejected,
+        IntentStatus::Dispatched | IntentStatus::Reserved | IntentStatus::Proposed | IntentStatus::Validating => Status::Queued,
+        IntentStatus::Running | IntentStatus::Cancelling => Status::Running,
+        IntentStatus::Reconciling => Status::Reconciling,
+        IntentStatus::Committed => Status::Completed,
+        IntentStatus::Failed => Status::Failed,
+        IntentStatus::Cancelled => Status::Cancelled,
+    }
+}
+
+impl AnimusKernel {
+    /// Registers any NEXUS provider (EDICT, the game's own world, an external service) as this kernel's
+    /// world (ARC-005). Everything the kernel does with it goes through `nexus::Provider`.
+    pub fn register_nexus_provider(&mut self, provider: Box<dyn nexus::Provider>, observer: nexus::Observer) -> Result<()> {
+        self.register_provider(Box::new(crate::nexus_world::NexusWorld::new(provider, observer)))
+    }
+}
+
+impl nexus::Advance for AnimusKernel {
+    fn advance_to(&mut self, target: Tick, budget: usize) -> Result<nexus::Frontier> {
+        AnimusKernel::step(self, target, budget)?;
+        Ok(nexus::Frontier { revision: nexus::Revision(format!("r{}", self.tick)), cursor: self.event_log.len() as u64, tick: self.tick })
+    }
+}
+
+impl nexus::Checkpoint for AnimusKernel {
+    fn state_hash(&self) -> String {
+        AnimusKernel::state_hash(self)
+    }
+
+    fn export_checkpoint(&self) -> Result<Value> {
+        Ok(AnimusKernel::export_snapshot(self))
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
+        AnimusKernel::restore_snapshot(self, checkpoint)
+    }
+}
+
+impl nexus::DecisionCollector for AnimusKernel {
+    /// Runs the kernel's decision cycle for `tick` against a read-only view of the world (NEXUS §11, B2).
+    ///
+    /// With a world of its own (registered through `NexusWorld`), the kernel dispatches its intents through
+    /// it in the committed-frontier profile, so nothing is returned for the composition to submit. Without
+    /// one, the intents it dispatched are returned as NEXUS intents for the composition to submit at B3.
+    /// Either way the cycle's state is provisional under `tx_id` until `commit_decisions`.
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn nexus::Provider, _observer: &nexus::Observer, budget: usize) -> Result<Vec<nexus::Intent>> {
+        self.prepare_provisional(tx_id)?;
+        AnimusKernel::step(self, tick, budget)?;
+        if !self.providers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let instance = self.cfg.instance_id.clone();
+        Ok(self
+            .take_dispatched()
+            .into_iter()
+            .map(|i| nexus::Intent {
+                operation_id: i.intent_id,
+                issuer_id: format!("animus:{instance}"),
+                actor_ref: Some(i.agent_id),
+                action_type: i.action_type,
+                schema_version: 1,
+                effective_tick: Some(i.requested_tick),
+                expected_revision: None,
+                execution_epoch: Some(i.execution_epoch),
+                parameters: i.parameters,
+            })
+            .collect())
+    }
+
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.commit_provisional(tx_id)
+    }
+
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.abort_provisional(tx_id)
+    }
+
+    /// Delivers committed world events (B4). A kernel with its own world has already polled them; otherwise
+    /// they go through the perception rules like polled events.
+    fn observe_events(&mut self, events: &[nexus::Event]) -> Result<()> {
+        if !self.providers.is_empty() {
+            return Ok(());
+        }
+        let now = self.tick;
+        for e in events {
+            let we = crate::nexus_world::to_world_event(e);
+            self.perceive_event("nexus", &we, now);
+        }
+        Ok(())
+    }
+
+    /// Applies a terminal receipt for an intent the kernel took (`Provider::submit`) to that intent.
+    fn apply_outcome(&mut self, receipt: &nexus::Receipt) -> Result<()> {
+        if !self.intents.contains_key(&receipt.operation_id) {
+            return Ok(());
+        }
+        let status = match receipt.status {
+            Status::Completed => IntentStatus::Committed,
+            Status::Failed => IntentStatus::Failed,
+            Status::Rejected => IntentStatus::Rejected,
+            Status::Cancelled => IntentStatus::Cancelled,
+            _ => return Ok(()),
+        };
+        AnimusKernel::apply_outcome(
+            self,
+            ActionOutcome {
+                intent_id: receipt.operation_id.clone(),
+                outcome_id: format!("{}:outcome", receipt.operation_id),
+                status,
+                completion_tick: self.tick,
+                effects: Value::Map(BTreeMap::new()),
+                event_refs: receipt.event_refs.clone(),
+                reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),
+            },
+        )?;
+        Ok(())
     }
 }

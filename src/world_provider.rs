@@ -3,15 +3,8 @@
 use nexus::{ErrorCode, NexusError, Receipt, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorldFact {
-    pub subject: String,
-    pub predicate: String,
-    pub value: Value,
-    pub effective_tick: Tick,
-    pub revision: String,
-    pub authority: String,
-}
+/// One authoritative fact from the world. This is NEXUS's `Fact` (NEXUS §8; ANIMUS §6.2): one shape, one name.
+pub type WorldFact = nexus::Fact;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldEvent {
@@ -260,6 +253,7 @@ impl WorldProvider for ReferenceGraphWorld {
             facts.push(WorldFact {
                 subject: loc.clone(),
                 predicate: format!("stock.{res}"),
+                arguments: Vec::new(),
                 value: Value::Int(*qty),
                 effective_tick: self.tick,
                 revision: rev.clone(),
@@ -270,6 +264,7 @@ impl WorldProvider for ReferenceGraphWorld {
             facts.push(WorldFact {
                 subject: format!("route:{f}>{t}"),
                 predicate: "open".into(),
+                arguments: Vec::new(),
                 value: Value::Bool(edge.open),
                 effective_tick: self.tick,
                 revision: rev.clone(),

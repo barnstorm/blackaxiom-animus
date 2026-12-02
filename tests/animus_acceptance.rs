@@ -616,18 +616,22 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
     assert_eq!(assigned[0].agent_id, "agent:1");
 
     // 7. NEXUS common protocol conformance (LocalBus + submission contract + stale/filtered cursor)
+    // ANIMUS acts on its one message (agent.create) and refuses what it does not know, so the contract is
+    // checked on a real action.
     let intent = Intent {
         operation_id: "animus:op:1".into(),
         issuer_id: "host:test".into(),
         actor_ref: None,
-        action_type: "animus:ping".into(),
+        action_type: "agent.create".into(),
         schema_version: 1,
         effective_tick: None,
         expected_revision: None,
         execution_epoch: None,
-        parameters: Value::map([("k", 1.into())]),
+        parameters: Value::map([("agent_id", "agent:conformance".into())]),
     };
     nexus::conformance::check_submission_contract(&mut k, &intent).unwrap();
+    assert!(k.agents.contains_key("agent:conformance"));
+    assert_eq!(nexus::Provider::submit(&mut k, &Intent { action_type: "animus:ping".into(), operation_id: "animus:op:2".into(), ..intent }).unwrap().status, Status::Rejected);
     nexus::conformance::check_stale_cursor(&k).unwrap();
     nexus::conformance::check_filtered_cursor(&k, "restricted").unwrap();
 }

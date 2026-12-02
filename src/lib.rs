@@ -13,6 +13,7 @@ pub mod calibration;
 pub mod life;
 pub mod modules;
 pub mod motivation;
+pub mod nexus_world;
 pub mod scenario;
 pub mod types;
 pub mod vocabulary;
@@ -35,4 +36,5 @@ pub use types::{
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
 pub use vocabulary::{builtin_vocabulary, reference_world_vocabulary, REFERENCE_WORLD_OWNER, VOCABULARY_OWNER, VOCABULARY_VERSION};
+pub use nexus_world::NexusWorld;
 pub use world_provider::{ReferenceGraphWorld, WorldEvent, WorldFact, WorldProvider, WorldSnapshot};

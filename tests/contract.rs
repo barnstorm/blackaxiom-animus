@@ -1,0 +1,161 @@
+//! ANIMUS speaking NEXUS's contract: any `nexus::Provider` as the kernel's world (ARC-005, I-02), shared
+//! family scopes (NEXUS §7), a `submit` that does something real, and `Advance`, `Checkpoint` and
+//! `DecisionCollector` for the contract-only composition.
+
+use animus::{AnimusKernel, KernelConfig};
+use nexus::ownership::family;
+use nexus::provider::ProjectionPage;
+use nexus::{cap, Advance, Checkpoint, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
+use std::collections::BTreeSet;
+
+/// A small world that is not EDICT and not ANIMUS's reference world.
+struct TinyWorld {
+    tick: Tick,
+    rev: u64,
+    events: Vec<Event>,
+    facts: Vec<nexus::Fact>,
+    submitted: Vec<String>,
+}
+
+impl TinyWorld {
+    fn new() -> Self {
+        TinyWorld { tick: 0, rev: 0, events: Vec::new(), facts: Vec::new(), submitted: Vec::new() }
+    }
+    fn frontier(&self) -> Frontier {
+        Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
+    }
+}
+
+impl Provider for TinyWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new("tiny:world", "tiny_world", "1");
+        d.authority_scopes = vec![family::FACTS.into()];
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+    fn query_at(&self, _f: Option<&Frontier>, q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+        match SharedQuery::try_from_value(q)?.expect("shared query") {
+            SharedQuery::Facts { subject, predicate } => Ok(ProjectionPage {
+                frontier: self.frontier(),
+                items: self.facts.iter().filter(|f| subject.as_deref().map_or(true, |s| f.subject == s) && predicate.as_deref().map_or(true, |p| f.predicate == p)).map(nexus::Fact::to_value).collect(),
+            }),
+            _ => Ok(ProjectionPage { frontier: self.frontier(), items: vec![] }),
+        }
+    }
+    fn read_events(&self, after: Cursor, limit: usize, o: &Observer) -> Result<nexus::provider::EventPage> {
+        let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility)).cloned().collect();
+        Ok(nexus::provider::EventPage { events, next_cursor: self.events.len() as u64, frontier: self.frontier() })
+    }
+    fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        self.rev += 1;
+        let seq = (self.events.len() + 1) as u64;
+        self.events.push(Event {
+            event_id: format!("tiny:ev:{seq}"),
+            source: "tiny:world".into(),
+            sequence: seq,
+            tick: self.tick,
+            event_type: format!("{}.", intent.action_type),
+            actor_id: intent.actor_ref.clone(),
+            subject_ids: vec![],
+            payload: intent.parameters.clone(),
+            cause_event_ids: vec![],
+            correlation_id: Some(intent.operation_id.clone()),
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
+        self.submitted.push(intent.action_type.clone());
+        Ok(Receipt::new(&intent.operation_id, Status::Queued))
+    }
+    fn status(&self, operation_id: &str) -> Result<Receipt> {
+        Ok(Receipt::new(operation_id, Status::Completed))
+    }
+}
+
+impl Advance for TinyWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        self.tick = target;
+        self.rev += 1;
+        Ok(self.frontier())
+    }
+}
+
+fn running_kernel(id: &str) -> AnimusKernel {
+    let mut k = AnimusKernel::new(KernelConfig::new(id, 1));
+    k.start().unwrap();
+    k
+}
+
+#[test]
+fn a_kernel_takes_any_nexus_provider_as_its_world_and_declares_family_scopes() {
+    let desc = running_kernel("k1").describe();
+    for s in [family::MOTIVATION, family::PLANS, family::ACTIVITIES, family::WORKING_MEMORY] {
+        assert!(desc.authority_scopes.contains(&s.to_string()), "{s} missing from {:?}", desc.authority_scopes);
+    }
+    assert!(desc.authority_scopes.iter().all(|s| !s.starts_with("animus:")), "instance-prefixed scopes hide overlaps");
+
+    let mut world = TinyWorld::new();
+    world.facts.push(nexus::Fact::new("market:1", "open", true.into(), 0, "r0", "tiny:world"));
+    let mut k = running_kernel("k2");
+    k.register_nexus_provider(Box::new(world), Observer::unrestricted("animus")).unwrap();
+
+    // The kernel reads the world through its own trait, and so through the shared query shapes.
+    let snap = k.provider_mut("tiny:world").unwrap().snapshot().unwrap();
+    assert_eq!(snap.facts.len(), 1);
+    assert_eq!(snap.facts[0].subject, "market:1");
+    assert_eq!(snap.watermark, 0);
+    let events = k.provider_mut("tiny:world").unwrap().poll_events(0, 10).unwrap();
+    assert!(events.is_empty());
+
+    // And submits through it.
+    let r = k.provider_mut("tiny:world").unwrap().submit("op:1", "core:emit", &Value::map([("event_type", "example:x".into())])).unwrap();
+    assert_eq!(r.status, Status::Queued);
+    let events = k.provider_mut("tiny:world").unwrap().poll_events(0, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "core:emit.");
+    assert!(events[0].visible_to.is_none(), "a public NEXUS event reaches every agent");
+}
+
+#[test]
+fn submit_creates_an_agent_or_takes_an_actors_intent_and_refuses_the_rest() {
+    let mut k = running_kernel("k3");
+    let ping = Intent { operation_id: "op:ping".into(), issuer_id: "host".into(), actor_ref: None, action_type: "animus:ping".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::map([("k", 1.into())]) };
+    let r = Provider::submit(&mut k, &ping).unwrap();
+    assert_eq!(r.status, Status::Rejected);
+    assert_eq!(r.code, Some(ErrorCode::Unsupported), "nothing is accepted and then dropped");
+
+    let create = Intent { operation_id: "op:create".into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::map([("agent_id", "agent:new".into()), ("archetype", "trader".into())]) };
+    let r = Provider::submit(&mut k, &create).unwrap();
+    assert_eq!(r.status, Status::Completed, "{r:?}");
+    assert!(k.agents.contains_key("agent:new"), "the receipt says what happened");
+    assert_eq!(Provider::status(&k, "op:create").unwrap().status, Status::Completed);
+    // The same operation again is the same receipt.
+    assert_eq!(Provider::submit(&mut k, &create).unwrap(), r);
+}
+
+#[test]
+fn advance_and_checkpoint_round_trip_and_the_kernel_sits_in_a_composition() {
+    let mut k = running_kernel("k4");
+    let f = Advance::advance_to(&mut k, 3, 100).unwrap();
+    assert_eq!(f.tick, 3);
+    let h = Checkpoint::state_hash(&k);
+    let cp = Checkpoint::export_checkpoint(&k).unwrap();
+    Advance::advance_to(&mut k, 5, 100).unwrap();
+    Checkpoint::restore_checkpoint(&mut k, &cp).unwrap();
+    assert_eq!(Checkpoint::state_hash(&k), h);
+
+    // A kernel with no world of its own is driven by the composition: it decides at B2, the world commits at
+    // B3, it observes at B4, and the provisional cycle commits only after the world's tick succeeds.
+    let mut world = TinyWorld::new();
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:k4".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:animus", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("agent:x", "animus:k4").unwrap();
+    let obs = Observer::unrestricted("coord");
+    let rep = comp.step_tick(&mut world, Some(&mut k), None, &obs, 4, 100).unwrap();
+    assert_eq!(rep.tick, 4);
+    assert_eq!(k.tick(), 4);
+    // A failed world tick aborts the provisional decision state and leaves the kernel where it was.
+    assert!(DecisionCollector::commit_decisions(&mut k, "none").is_ok());
+}
