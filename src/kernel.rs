@@ -198,6 +198,9 @@ pub struct AnimusKernel {
     /// Authority map: mutable field scope -> owner provider/service ID (V-004).
     authority_map: BTreeMap<String, String>,
     providers: BTreeMap<String, Box<dyn WorldProvider>>,
+    /// Whoever answers the kernel's choices in place of its reference stages (AN-A002, AN-V033). Not saved: a
+    /// host sets it again after a restore.
+    decision_point: Option<Box<dyn crate::decision::DecisionPoint>>,
     provider_cursors: BTreeMap<String, u64>,
     failed_providers: BTreeSet<String>,
     executors: BTreeSet<String>,
@@ -296,6 +299,7 @@ impl AnimusKernel {
             authority_map: BTreeMap::new(),
             providers: BTreeMap::new(),
             provider_cursors: BTreeMap::new(),
+            decision_point: None,
             failed_providers: BTreeSet::new(),
             executors: BTreeSet::new(),
             modules: Vec::new(),
@@ -631,6 +635,17 @@ impl AnimusKernel {
         Ok(())
     }
 
+    /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
+    /// candidates are still the reference mechanisms' (utility order, GOAP plan); the answer picks one or declines.
+    pub fn set_decision_point(&mut self, point: impl crate::decision::DecisionPoint + 'static) {
+        self.decision_point = Some(Box::new(point));
+    }
+
+    /// Removes the decision point; the reference order stands again.
+    pub fn take_decision_point(&mut self) -> Option<Box<dyn crate::decision::DecisionPoint>> {
+        self.decision_point.take()
+    }
+
     pub fn register_provider(&mut self, provider: Box<dyn WorldProvider>) -> Result<()> {
         let info = provider.describe();
         if self.providers.contains_key(&info.id) {
@@ -901,18 +916,64 @@ impl AnimusKernel {
             if goals.is_empty() {
                 continue;
             }
+            // The goal choice: the reference utility order, put to the decision point when one holds it.
+            let mut goal_reason = "UTILITY";
             let chosen_goal = {
                 let a = &self.agents[&aid];
                 let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
-                self.goal_choices.insert(aid.clone(), goals.iter().map(|g| g.breakdown(a, &bs)).collect());
-                select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis).cloned()
+                let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(a, &bs)).collect();
+                let reference = select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+                self.goal_choices.insert(aid.clone(), breakdowns.clone());
+                match self.decision_point.as_mut() {
+                    None => reference,
+                    Some(point) => {
+                        goal_reason = "HOST";
+                        // Candidates in the reference order: what utility selection chose, then the other eligible
+                        // goals by utility.
+                        let mut ranked: Vec<(GoalDef, UtilityBreakdown)> = goals
+                            .iter()
+                            .zip(breakdowns.iter())
+                            .filter(|(g, b)| b.eligible && reference.as_ref().map_or(true, |r| r.id != g.id))
+                            .map(|(g, b)| (g.clone(), b.clone()))
+                            .collect();
+                        ranked.sort_by(|x, y| y.1.utility.cmp(&x.1.utility));
+                        let candidates: Vec<crate::decision::GoalCandidate> = reference
+                            .iter()
+                            .map(|r| (r.clone(), breakdowns.iter().find(|b| b.goal_id == r.id).cloned().unwrap_or_else(|| r.breakdown(a, &bs))))
+                            .chain(ranked)
+                            .map(|(g, b)| crate::decision::GoalCandidate { goal_id: g.id, utility: b.utility, eligible: b.eligible, terms: b.terms, beliefs: b.beliefs })
+                            .collect();
+                        let request = crate::decision::DecisionRequest::SelectGoal {
+                            agent_id: aid.clone(),
+                            tick: now,
+                            current_goal: a.current_goal.clone(),
+                            candidates,
+                        };
+                        let chosen = match point.decide(&request) {
+                            crate::decision::DecisionAnswer::Choose(i) => match &request {
+                                crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id).cloned()),
+                                _ => None,
+                            },
+                            crate::decision::DecisionAnswer::Decline => None,
+                        };
+                        if chosen.is_none() {
+                            goal_reason = "HOST_DECLINED";
+                        }
+                        chosen
+                    }
+                }
             };
-            let Some(goal) = chosen_goal else { continue };
+            let Some(goal) = chosen_goal else {
+                if goal_reason == "HOST_DECLINED" {
+                    self.record_event(&aid, event::GOAL_SELECTED, "", goal_reason);
+                }
+                continue;
+            };
             if let Some(a) = self.agents.get_mut(&aid) {
                 if a.current_goal.as_deref() != Some(goal.id.as_str()) {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
-                    self.record_event(&aid, event::GOAL_SELECTED, &goal.id, "UTILITY");
+                    self.record_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason);
                 }
             }
             let needs_plan = self
@@ -931,7 +992,32 @@ impl AnimusKernel {
             if awaiting_outcome {
                 continue;
             }
-            if let Some(step) = self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }) {
+            // The action choice: the plan's remaining steps in order, put to the decision point when one holds it.
+            let offered: Option<String> = match self.decision_point.as_mut() {
+                None => self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }),
+                Some(point) => {
+                    let candidates: Vec<String> = self.plans.get(&aid).filter(|p| p.valid).map(|p| p.steps[p.next_step.min(p.steps.len())..].to_vec()).unwrap_or_default();
+                    let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.clone(), tick: now, goal_id: goal.id.clone(), candidates };
+                    match point.decide(&request) {
+                        crate::decision::DecisionAnswer::Choose(i) => {
+                            match self.plans.get_mut(&aid).filter(|p| p.valid) {
+                                None => None,
+                                Some(plan) => {
+                                    let at = plan.next_step + i;
+                                    if at < plan.steps.len() {
+                                        plan.next_step = at;
+                                        Some(plan.steps[at].clone())
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                        crate::decision::DecisionAnswer::Decline => None,
+                    }
+                }
+            };
+            if let Some(step) = offered {
                 // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
                 let (action_id, parameters) = crate::motivation::split_grounded(&step);
                 let epoch = self.fidelity.leases.get(&aid).map_or(1, |l| l.epoch);
