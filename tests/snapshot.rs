@@ -6,9 +6,9 @@ use animus::beliefs::Observation;
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::{ActionIntent, AgentRecord, IntentStatus};
-use animus::world_provider::{ProviderInfo, WorldEvent, WorldProvider, WorldSnapshot};
+use animus::world_provider::{ProviderInfo, WorldProvider, WorldSnapshot};
 use animus::GoapState;
-use nexus::{ErrorCode, NexusError, Receipt, Result, Status, Tick, Value};
+use nexus::{ErrorCode, Event, NexusError, Receipt, Result, Status, Tick, Value};
 use std::collections::BTreeSet;
 
 fn tell(k: &mut AnimusKernel, agent: &str, subject: &str, predicate: &str, value: Value) {
@@ -67,7 +67,7 @@ impl WorldProvider for World {
     fn watermark(&self) -> Tick {
         1000
     }
-    fn poll_events(&self, _after_cursor: u64, _limit: usize) -> Result<Vec<WorldEvent>> {
+    fn poll_events(&self, _after_cursor: u64, _limit: usize) -> Result<Vec<Event>> {
         Ok(vec![])
     }
     fn query(&self, _query: &Value) -> Result<Value> {

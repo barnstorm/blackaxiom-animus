@@ -41,4 +41,4 @@ pub use types::{
 };
 pub use vocabulary::{builtin_vocabulary, reference_world_vocabulary, REFERENCE_WORLD_OWNER, VOCABULARY_OWNER, VOCABULARY_VERSION};
 pub use nexus_world::NexusWorld;
-pub use world_provider::{Location, ReferenceGraphWorld, RouteEstimate, WorldEvent, WorldFact, WorldProvider, WorldSnapshot};
+pub use world_provider::{Location, ReferenceGraphWorld, RouteEstimate, WorldFact, WorldProvider, WorldSnapshot};

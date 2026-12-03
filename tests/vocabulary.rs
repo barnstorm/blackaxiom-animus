@@ -542,7 +542,7 @@ fn a_package_run_against_the_reference_world_takes_its_event_names_from_it() {
     world.set_route_open("settlement", "market", false, None);
     let event = world.poll_events(0, 10).unwrap().pop().unwrap();
     assert!(v.contains(Event, &event.event_type));
-    let seen = reference().perception_rules[0].observe(&event.event_type, &event.subject, &event.payload, &["agent:1".to_string()], 1, "world");
+    let seen = reference().perception_rules[0].observe(&event.event_type, &event.subject_ids[0], &event.payload, &["agent:1".to_string()], 1, "world");
     assert_eq!(seen.len(), 1);
     assert_eq!((seen[0].subject.as_str(), seen[0].predicate.as_str(), &seen[0].value), ("route:settlement>market", "passable", &Value::Bool(false)));
 }

@@ -5,11 +5,9 @@
 //! The adapter reads facts and events through the shared query shapes (`nexus::SharedQuery`) and never
 //! looks at another engine's types. This module links only NEXUS.
 
-use crate::world_provider::{ProviderInfo, WorldEvent, WorldFact, WorldProvider, WorldSnapshot};
-use nexus::provider::PUBLIC_POLICY;
-use nexus::{cap, ErrorCode, Event, Intent, NexusError, Observer, Provider, Receipt, Result, SharedQuery, Value};
+use crate::world_provider::{ProviderInfo, WorldFact, WorldProvider, WorldSnapshot};
+use nexus::{cap, ErrorCode, Intent, NexusError, Observer, Provider, Receipt, Result, SharedQuery, Value};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// A `nexus::Provider` as the kernel's world. Shared so the kernel can hold it as `Box<dyn WorldProvider>`
@@ -30,31 +28,6 @@ impl std::fmt::Debug for NexusWorld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NexusWorld").field("id", &self.id).finish()
     }
-}
-
-/// Converts a NEXUS event into the kernel's world event. The subject is the first named subject, else the
-/// actor. A `public` event reaches everyone; any other policy reaches the entities the event names.
-///
-/// An event about several parties (a dealing between two) carries them all in its payload under `subjects`, in
-/// the event's order: the kernel's world event has one `subject`, and a summary of the actor's dealings needs
-/// to know who the other party was.
-pub fn to_world_event(e: &Event) -> WorldEvent {
-    let subject = e.subject_ids.first().cloned().or_else(|| e.actor_id.clone()).unwrap_or_default();
-    let visible_to = if e.visibility == PUBLIC_POLICY {
-        None
-    } else {
-        Some(e.subject_ids.iter().chain(e.actor_id.iter()).cloned().collect::<BTreeSet<_>>())
-    };
-    let payload = match (&e.payload, e.subject_ids.len() > 1) {
-        (Value::Map(m), true) => {
-            let mut m = m.clone();
-            m.insert("subjects".into(), Value::List(e.subject_ids.iter().map(|s| Value::from(s.as_str())).collect()));
-            Value::Map(m)
-        }
-        (Value::Null, true) => Value::map([("subjects", Value::List(e.subject_ids.iter().map(|s| Value::from(s.as_str())).collect()))]),
-        _ => e.payload.clone(),
-    };
-    WorldEvent { sequence: e.sequence, tick: e.tick, event_type: e.event_type.clone(), subject, payload, visible_to }
 }
 
 impl NexusWorld {
@@ -114,9 +87,11 @@ impl WorldProvider for NexusWorld {
         self.borrowed().get_frontier("world").map(|f| f.tick).unwrap_or(0)
     }
 
-    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<WorldEvent>> {
+    /// The provider's events as they are: NEXUS's `Event` is the kernel's event too, and the kernel reads
+    /// each one's parties and visibility off it (`subject_ids`, `actor_id`, `visibility`, `witnesses`).
+    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<nexus::Event>> {
         let page = self.borrowed().read_events(after_cursor, limit, &self.observer)?;
-        Ok(page.events.iter().map(to_world_event).collect())
+        Ok(page.events)
     }
 
     fn query(&self, query: &Value) -> Result<Value> {

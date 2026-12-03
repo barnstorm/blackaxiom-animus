@@ -6,8 +6,9 @@
 use animus::beliefs::{PerceptionRecipients, PerceptionRule, PerceptionSource};
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::types::AgentRecord;
-use animus::world_provider::{ProviderInfo, WorldEvent, WorldSnapshot, WorldProvider};
-use nexus::{ErrorCode, NexusError, Receipt, Result, Tick, Value};
+use animus::world_provider::{ProviderInfo, WorldSnapshot, WorldProvider};
+use nexus::provider::PUBLIC_POLICY;
+use nexus::{ErrorCode, Event, NexusError, Receipt, Result, Tick, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +20,7 @@ struct Feed(Arc<Mutex<Inner>>);
 
 #[derive(Default)]
 struct Inner {
-    events: VecDeque<WorldEvent>,
+    events: VecDeque<Event>,
     next_seq: u64,
     watermark: Tick,
 }
@@ -34,17 +35,30 @@ impl Feed {
         let mut f = self.0.lock().unwrap();
         let sequence = f.next_seq;
         f.next_seq += 1;
-        f.events.push_back(WorldEvent { sequence, tick, event_type: event_type.into(), subject: subject.into(), payload, visible_to: None });
+        f.events.push_back(Event {
+            event_id: format!("provider:world:event:{sequence}"),
+            source: "provider:world".into(),
+            sequence,
+            tick,
+            event_type: event_type.into(),
+            actor_id: None,
+            subject_ids: vec![subject.into()],
+            payload,
+            cause_event_ids: vec![],
+            correlation_id: None,
+            visibility: PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
         f.watermark = tick;
     }
 
     /// What a host saves with the kernel between ticks: the unread events, the next sequence number, the watermark.
-    fn checkpoint(&self) -> (Vec<WorldEvent>, u64, Tick) {
+    fn checkpoint(&self) -> (Vec<Event>, u64, Tick) {
         let f = self.0.lock().unwrap();
         (f.events.iter().cloned().collect(), f.next_seq, f.watermark)
     }
 
-    fn restore(&self, (events, next_seq, watermark): (Vec<WorldEvent>, u64, Tick)) {
+    fn restore(&self, (events, next_seq, watermark): (Vec<Event>, u64, Tick)) {
         let mut f = self.0.lock().unwrap();
         f.events = events.into();
         f.next_seq = next_seq;
@@ -68,7 +82,7 @@ impl WorldProvider for Feed {
     fn watermark(&self) -> Tick {
         self.0.lock().unwrap().watermark
     }
-    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<WorldEvent>> {
+    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<Event>> {
         let mut f = self.0.lock().unwrap();
         while f.events.front().map_or(false, |e| e.sequence <= after_cursor) {
             f.events.pop_front();

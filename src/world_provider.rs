@@ -1,22 +1,15 @@
 //! World provider contract and standalone `ReferenceGraphWorld` provider (spec 6, 14, V-001, V-002, V-008, V-016, V-018).
 
 use crate::beliefs::{PerceptionRecipients, PerceptionRule, PerceptionSource};
-use nexus::{ErrorCode, NexusError, Receipt, Result, Status, Tick, Value};
+use nexus::provider::{PUBLIC_POLICY, WITNESSED};
+use nexus::{ErrorCode, Event, NexusError, Receipt, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One authoritative fact from the world. This is NEXUS's `Fact` (NEXUS §8; ANIMUS §6.2): one shape, one name.
 pub type WorldFact = nexus::Fact;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorldEvent {
-    pub sequence: u64,
-    pub tick: Tick,
-    pub event_type: String,
-    pub subject: String,
-    pub payload: Value,
-    /// When `None`, event is public; when `Some(set)`, only listed recipients may observe it (V-005).
-    pub visible_to: Option<BTreeSet<String>>,
-}
+// One committed event from the world is NEXUS's `Event` (NEXUS §8): the kernel has no event type of its own, and
+// reads an event's visibility by NEXUS's one rule, `nexus::provider::event_readable` (V-005).
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldSnapshot {
@@ -180,7 +173,8 @@ pub trait WorldProvider {
     }
     fn snapshot(&self) -> Result<WorldSnapshot>;
     fn watermark(&self) -> Tick;
-    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<WorldEvent>>;
+    /// The events committed after `after_cursor`, in sequence order: the provider's `nexus::Event`s as they are.
+    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<Event>>;
     fn query(&self, query: &Value) -> Result<Value>;
     fn validate(&self, command_type: &str, params: &Value) -> Result<bool>;
     fn submit(&mut self, command_id: &str, command_type: &str, params: &Value) -> Result<Receipt>;
@@ -294,7 +288,8 @@ pub struct ReferenceGraphWorld {
     pub stocks: BTreeMap<(String, String), i64>,
     /// `reservation_id -> ResourceReservation`
     pub reservations: BTreeMap<String, ResourceReservation>,
-    pub events: Vec<WorldEvent>,
+    /// The committed events, each numbered once under the world's own ids (`<id>:event:<sequence>`).
+    pub events: Vec<Event>,
     pub receipts: BTreeMap<String, Receipt>,
     next_seq: u64,
     /// Optional fault injection: skip this event sequence to test V-016 gap detection.
@@ -471,13 +466,30 @@ impl ReferenceGraphWorld {
             self.inject_gap_at = None;
         }
         self.next_seq = seq + 1;
-        self.events.push(WorldEvent {
+        // A change everyone may see is `public`; a change only some may see is `witnessed` and names them under
+        // `witnesses` (NEXUS §8), as the ids the kernel's observers carry. Who may read it is NEXUS's one rule.
+        let (visibility, payload) = match visible_to {
+            None => (PUBLIC_POLICY.to_string(), payload),
+            Some(recipients) => {
+                // A witnessed event's payload is a map: it carries `witnesses`.
+                let mut fields = payload.as_map().cloned().unwrap_or_default();
+                fields.insert("witnesses".into(), Value::List(recipients.iter().map(|r| Value::from(r.as_str())).collect()));
+                (WITNESSED.to_string(), Value::Map(fields))
+            }
+        };
+        self.events.push(Event {
+            event_id: format!("{}:event:{}", self.id, seq),
+            source: self.id.clone(),
             sequence: seq,
             tick: self.tick,
             event_type: event_type.into(),
-            subject: subject.into(),
+            actor_id: None,
+            subject_ids: vec![subject.into()],
             payload,
-            visible_to,
+            cause_event_ids: Vec::new(),
+            correlation_id: None,
+            visibility,
+            schema_version: 1,
         });
         seq
     }
@@ -558,7 +570,7 @@ impl WorldProvider for ReferenceGraphWorld {
         self.watermark_tick
     }
 
-    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<WorldEvent>> {
+    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<Event>> {
         if self.unavailable {
             return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("provider {} unavailable", self.id)));
         }

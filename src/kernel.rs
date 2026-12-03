@@ -15,8 +15,9 @@ use crate::types::{
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
 use crate::vocabulary::{assignment_event, event, place, world};
-use crate::world_provider::{command, WorldEvent, WorldProvider};
+use crate::world_provider::{command, WorldProvider};
 use nexus::message::{req, req_int, req_str};
+use nexus::provider::{event_readable, PUBLIC_POLICY};
 use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -213,20 +214,23 @@ fn candidate_for(bs: &BeliefStore, step: &str) -> crate::decision::ActionCandida
     crate::decision::ActionCandidate { step: step.to_string(), beliefs, memory }
 }
 
-/// The parties a world event names: its `subjects`, as `to_world_event` carries them for an event about
-/// several, else its one subject.
-fn subjects_of(ev: &WorldEvent) -> Vec<String> {
-    ev.payload
-        .get("subjects")
-        .and_then(Value::as_list)
-        .map(|l| l.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
-        .unwrap_or_else(|| vec![ev.subject.clone()])
+/// The parties a world event names: its subjects, in the event's order (a dealing between two names both).
+fn subjects_of(ev: &nexus::Event) -> Vec<String> {
+    ev.subject_ids.clone()
 }
 
-/// Whether an actor may see an event, by agent id or by its entity: a public event reaches everyone; any other
-/// reaches the entities it names.
-fn may_see(ev: &WorldEvent, agent_id: &str, entity: &str) -> bool {
-    ev.visible_to.as_ref().map_or(true, |set| set.contains(agent_id) || set.contains(entity))
+/// The one subject a perception rule or a projection reads an event under: its first subject, else its actor,
+/// else nothing.
+fn subject_of(ev: &nexus::Event) -> String {
+    ev.subject_ids.first().cloned().or_else(|| ev.actor_id.clone()).unwrap_or_default()
+}
+
+/// Whether an actor may see an event: NEXUS's one rule (`event_readable`), asked for the actor's agent id and
+/// for its world entity. A public event is readable by every observer; a witnessed one by the observers it
+/// names under `witnesses`; one under any other policy by an observer holding that policy, which an agent
+/// never does.
+fn may_see(ev: &nexus::Event, agent_id: &str, entity: &str) -> bool {
+    event_readable(ev, &nexus::Observer::scoped(agent_id, &[])) || event_readable(ev, &nexus::Observer::scoped(entity, &[]))
 }
 
 /// Default ticks before an agent retries an action that failed on the same targets.
@@ -813,22 +817,29 @@ impl AnimusKernel {
         Ok(self.tick)
     }
 
-    /// Delivers one world event to every agent its visibility may reach, through the perception rules (V-005),
-    /// and writes each actor's projections from it when it is the world committing a change to that actor's
-    /// own relationships, memberships or capabilities (addendum A3, A5.1, A8; AUTH-005).
-    fn perceive_event(&mut self, pid: &str, ev: &WorldEvent, now: Tick) {
+    /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
+    /// each actor's projections from it when it is the world committing a change to that actor's own
+    /// relationships, memberships or capabilities (addendum A3, A5.1, A8; AUTH-005).
+    ///
+    /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
+    /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
+    fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, now: Tick) {
         self.project_relationship(ev);
         self.project_membership(ev);
         self.project_capability(ev);
         // Visibility bounds every sensor (V-005): only existing agents the event may reach.
-        let visible: Vec<String> = match &ev.visible_to {
-            Some(set) => set.iter().filter(|r| self.agents.contains_key(*r)).cloned().collect(),
-            None => self.agents.keys().filter(|a| self.hears_broadcasts(a)).cloned().collect(),
-        };
+        let public = ev.visibility == PUBLIC_POLICY;
+        let visible: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| may_see(ev, id, &a.entity_id()))
+            .filter(|(id, _)| !public || self.hears_broadcasts(id))
+            .map(|(id, _)| id.clone())
+            .collect();
         let observed: Vec<Observation> = self
             .perception_rules
             .iter()
-            .flat_map(|rule| rule.observe(&ev.event_type, &ev.subject, &ev.payload, &visible, now, pid))
+            .flat_map(|rule| rule.observe(&ev.event_type, &subject_of(ev), &ev.payload, &visible, now, pid))
             .collect();
         for obs in observed {
             let _ = self.push_observation(obs);
@@ -843,7 +854,9 @@ impl AnimusKernel {
             }
         }
         for event in events {
-            let mut view = crate::nexus_world::to_world_event(event);
+            // The event as it was committed, with the actor ids of the entities it names added under `agents`
+            // for the perception rules. Its payload, its parties and its visibility are its own.
+            let mut view = event.clone();
             if let Some(actors) = bindings.get(&event.source) {
                 let fields = event.actor_fields(|entity| actors.get(entity).cloned());
                 if !fields.is_empty() {
@@ -861,7 +874,7 @@ impl AnimusKernel {
     /// `value`. Only an actor that is `from`, and that may see the event, writes `<to>.<dimension>`; what
     /// others feel about the actor, a stranger's relationship, and a concealed dealing (addendum A8) are not
     /// its summary. Nothing is estimated: the value is the world's.
-    fn project_relationship(&mut self, ev: &WorldEvent) {
+    fn project_relationship(&mut self, ev: &nexus::Event) {
         if ev.event_type != world::RELATIONSHIP_DIMENSION_CHANGED {
             return;
         }
@@ -889,7 +902,7 @@ impl AnimusKernel {
     /// A5.1: membership is the world's). The institution and the individual are the event's subjects, in that
     /// order. Only an actor that is the individual, and that may see the event, takes up or lays down the
     /// institution. Nothing is inferred: who else is a member is not the actor's projection.
-    fn project_membership(&mut self, ev: &WorldEvent) {
+    fn project_membership(&mut self, ev: &nexus::Event) {
         let joined = match ev.event_type.as_str() {
             world::MEMBERSHIP_STARTED => true,
             world::MEMBERSHIP_ENDED => false,
@@ -922,11 +935,12 @@ impl AnimusKernel {
     /// `action` is the capability. An `allow` adds it; a `deny`, and a revocation, remove it. The event must
     /// say which action it is about: the kernel reads no grant record and does not guess. A grant to an
     /// institution or an office is not the actor's; who inherits a grant is the world's rule (AN-A005).
-    fn project_capability(&mut self, ev: &WorldEvent) {
+    fn project_capability(&mut self, ev: &nexus::Event) {
+        let subject = subject_of(ev);
         let (subject, allowed, reason) = match ev.event_type.as_str() {
             world::AUTHORITY_GRANTED => match ev.payload.get("effect").and_then(Value::as_str) {
-                Some("deny") => (ev.subject.clone(), false, "DENY"),
-                _ => (ev.subject.clone(), true, "ALLOW"),
+                Some("deny") => (subject, false, "DENY"),
+                _ => (subject, true, "ALLOW"),
             },
             world::AUTHORITY_REVOKED => (subjects_of(ev).pop().unwrap_or_default(), false, "REVOKED"),
             _ => return,

@@ -14,7 +14,7 @@ use animus::types::AgentRecord;
 use animus::world_provider::{Location, ReferenceGraphWorld, RouteEdge, WorldProvider, topology};
 use animus::life::AFFORDANCE_OFFERS;
 use animus::{builtin_vocabulary, reference_world_vocabulary, GoapState};
-use nexus::provider::ProjectionPage;
+use nexus::provider::{ProjectionPage, PUBLIC_POLICY};
 use nexus::{cap, Cursor, ErrorCode, Frontier, Observer, Provider, RecordRef, Result, Revision, ServiceDescriptor, Status, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,9 +61,9 @@ fn a_location_exposes_affordances_capacity_access_rules_hazards_and_containment(
     // The change is published, with everything the place now exposes.
     let events = w.poll_events(0, 10).unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!((events[0].event_type.as_str(), events[0].subject.as_str()), ("location.changed", "mine"));
+    assert_eq!((events[0].event_type.as_str(), events[0].subject_ids[0].as_str()), ("location.changed", "mine"));
     assert_eq!(strs(events[0].payload.get("hazards")), vec!["collapse", "gas"]);
-    assert!(events[0].visible_to.is_none());
+    assert_eq!(events[0].visibility, PUBLIC_POLICY);
     // And exposed as facts, under the topology authority.
     let facts: BTreeMap<(String, String), Value> = w.snapshot().unwrap().facts.into_iter().map(|f| ((f.subject.clone(), f.predicate.clone()), f.value)).collect();
     for predicate in [AFFORDANCE_OFFERS, "capacity", "access", "hazard", "within"] {

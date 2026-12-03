@@ -6,8 +6,9 @@ use animus::content::AgentPackage;
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::{ActionOutcome, AgentRecord, FidelityProfile, IntentStatus};
-use animus::world_provider::{ProviderInfo, WorldEvent, WorldProvider, WorldSnapshot};
+use animus::world_provider::{ProviderInfo, WorldProvider, WorldSnapshot};
 use animus::{CollectiveDef, FidelityPolicy, DEFAULT_EXECUTOR};
+use nexus::provider::{PUBLIC_POLICY, WITNESSED};
 use nexus::{json, Value};
 use animus::GoapState;
 use std::collections::BTreeSet;
@@ -62,6 +63,27 @@ fn outcome(k: &mut AnimusKernel, intent_id: &str, ok: bool) {
 }
 
 // ------------------------------------------------------------------------------------------------- fidelity
+
+/// The visibility NEXUS gives an event by who may see it: a change everyone may see is `public`; one only some
+/// may see is `witnessed` and names them under `witnesses` (NEXUS §8).
+fn visibility_of(visible_to: &Option<BTreeSet<String>>) -> String {
+    match visible_to {
+        None => PUBLIC_POLICY.to_string(),
+        Some(_) => WITNESSED.to_string(),
+    }
+}
+
+/// The event's payload as a witnessed event carries it: the given fields, and `witnesses` when only some may see it.
+fn payload_of(fields: Value, visible_to: &Option<BTreeSet<String>>) -> Value {
+    match visible_to {
+        None => fields,
+        Some(recipients) => {
+            let mut m = fields.as_map().cloned().unwrap_or_default();
+            m.insert("witnesses".into(), Value::List(recipients.iter().map(|r| Value::from(r.as_str())).collect()));
+            Value::Map(m)
+        }
+    }
+}
 
 const POLICY: &str = r#"{
   "default": "event_based", "hysteresis": 100, "min_residence_ticks": 2,
@@ -127,7 +149,7 @@ fn a_profile_sets_how_often_an_agent_decides_and_an_outcome_wakes_it() {
 }
 
 /// A provider that only reports the events a test hands it.
-struct Events(Arc<Mutex<Vec<WorldEvent>>>);
+struct Events(Arc<Mutex<Vec<nexus::Event>>>);
 
 impl WorldProvider for Events {
     fn describe(&self) -> ProviderInfo {
@@ -139,7 +161,7 @@ impl WorldProvider for Events {
     fn watermark(&self) -> nexus::Tick {
         1_000_000
     }
-    fn poll_events(&self, after_cursor: u64, limit: usize) -> nexus::Result<Vec<WorldEvent>> {
+    fn poll_events(&self, after_cursor: u64, limit: usize) -> nexus::Result<Vec<nexus::Event>> {
         Ok(self.0.lock().unwrap().iter().filter(|e| e.sequence > after_cursor).take(limit).cloned().collect())
     }
     fn query(&self, _query: &Value) -> nexus::Result<Value> {
@@ -162,13 +184,19 @@ impl WorldProvider for Events {
 #[test]
 fn an_agent_held_at_low_detail_hears_only_what_is_addressed_to_it() {
     let mut k = watched_kernel();
-    let gate = |sequence: u64, subject: &str, visible_to: Option<BTreeSet<String>>| WorldEvent {
+    let gate = |sequence: u64, subject: &str, visible_to: Option<BTreeSet<String>>| nexus::Event {
+        event_id: format!("world:event:{sequence}"),
+        source: "world".into(),
         sequence,
         tick: 1,
         event_type: "gate.changed".into(),
-        subject: subject.into(),
-        payload: Value::map([("open", false.into())]),
-        visible_to,
+        actor_id: None,
+        subject_ids: vec![subject.into()],
+        payload: payload_of(Value::map([("open", false.into())]), &visible_to),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: visibility_of(&visible_to),
+        schema_version: 1,
     };
     let events = vec![gate(1, "route:a>b", None), gate(2, "route:c>d", Some(BTreeSet::from(["agent:1".to_string()])))];
     k.register_provider(Box::new(Events(Arc::new(Mutex::new(events))))).unwrap();

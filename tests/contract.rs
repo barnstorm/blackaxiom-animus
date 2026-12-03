@@ -2,9 +2,10 @@
 //! family scopes (NEXUS §7), a `submit` that does something real, and `Advance`, `Checkpoint` and
 //! `DecisionCollector` for the contract-only composition.
 
-use animus::{AnimusKernel, KernelConfig};
+use animus::world_provider::WorldProvider;
+use animus::{AnimusKernel, KernelConfig, ReferenceGraphWorld};
 use nexus::ownership::family;
-use nexus::provider::ProjectionPage;
+use nexus::provider::{ProjectionPage, PUBLIC_POLICY, WITNESSED};
 use nexus::{cap, Advance, Checkpoint, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
 use std::collections::BTreeSet;
 
@@ -173,7 +174,7 @@ fn a_kernel_takes_any_nexus_provider_as_its_world_and_declares_family_scopes() {
     let events = k.provider_mut("tiny:world").unwrap().poll_events(0, 10).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, "core:emit.");
-    assert!(events[0].visible_to.is_none(), "a public NEXUS event reaches every agent");
+    assert_eq!(events[0].visibility, PUBLIC_POLICY, "a public NEXUS event reaches every agent");
 }
 
 #[test]
@@ -217,4 +218,130 @@ fn advance_and_checkpoint_round_trip_and_the_kernel_sits_in_a_composition() {
     // A failed world tick aborts the provisional decision state and leaves the kernel where it was.
     // The kernel keeps its own provisional record now (D1 (a)): committing a transaction that was never prepared is refused.
     assert_eq!(DecisionCollector::commit_decisions(&mut k, "none").unwrap_err().code, ErrorCode::UnknownReference);
+}
+
+// ---------------------------------------------------------------- one event type (AGENTS.md rule 2)
+
+/// ANIMUS has no world-event type of its own: the kernel reads its world through `nexus::Event`, and the
+/// adapter hands the provider's page through unchanged. No second reading of the visibility, no key injected.
+#[test]
+fn nexus_world_passes_events_through_unchanged() {
+    let original = Event {
+        event_id: "tiny:ev:7".into(),
+        source: "tiny:world".into(),
+        sequence: 7,
+        tick: 3,
+        event_type: "example:dealing".into(),
+        actor_id: Some("person:a".into()),
+        subject_ids: vec!["person:a".into(), "person:b".into()],
+        payload: Value::map([("witnesses", Value::List(vec!["person:c".into()])), ("amount", 3.into())]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: WITNESSED.into(),
+        schema_version: 1,
+    };
+    let mut world = TinyWorld::new();
+    world.events.push(original.clone());
+    let mut k = running_kernel("passthrough");
+    k.register_nexus_provider(Box::new(world), Observer::unrestricted("animus")).unwrap();
+    let events = k.provider_mut("tiny:world").unwrap().poll_events(0, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0], original, "the provider's event, as it was");
+    assert_eq!(events[0].event_id, "tiny:ev:7");
+    assert_eq!(events[0].subject_ids, vec!["person:a", "person:b"]);
+    assert_eq!(events[0].actor_id.as_deref(), Some("person:a"));
+    assert_eq!(events[0].visibility, WITNESSED);
+    assert_eq!(events[0].witnesses(), vec!["person:c"]);
+    assert!(events[0].payload.get("subjects").is_none(), "no `subjects` key is injected: the parties are the event's own subject_ids");
+}
+
+/// V-005 through the contract: which agents a committed event may reach is NEXUS's one rule (`event_readable`),
+/// applied to each agent by its id or by its world entity. A witnessed event reaches the agents it lists under
+/// `witnesses` and nobody else: not a third agent, nor a party to the event that was not a witness. A public
+/// event reaches everyone.
+#[test]
+fn a_witnessed_event_reaches_only_its_witnesses_through_the_contract() {
+    use animus::{AgentRecord, PerceptionRecipients, PerceptionRule, PerceptionSource};
+
+    let mut kernel = running_kernel("witnessed");
+    for (actor, entity) in [("agent:x", "x"), ("agent:y", "y"), ("agent:z", "z")] {
+        let mut record = AgentRecord::new(actor, "default");
+        record.world_entity = Some(nexus::RecordRef::new("tiny:world", "party", entity).unwrap());
+        kernel.create_agent(record).unwrap();
+    }
+    kernel.perception_rules.push(PerceptionRule {
+        id: "example:note".into(),
+        event_type: "example:note".into(),
+        subject: PerceptionSource::EventSubject,
+        predicate: PerceptionSource::Payload("kind".into()),
+        value: PerceptionSource::Payload("note".into()),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: Vec::new(),
+    });
+    // The witnesses name the agents as the world knows them: their entities `party:x`, `party:y`.
+    let note = |sequence: u64, visibility: &str, witnesses: &[&str], kind: &str, text: &str| Event {
+        event_id: format!("tiny:ev:{sequence}"),
+        source: "tiny:world".into(),
+        sequence,
+        tick: 0,
+        event_type: "example:note".into(),
+        actor_id: None,
+        subject_ids: vec!["party:x".into()],
+        payload: Value::map([
+            ("kind", kind.into()),
+            ("note", text.into()),
+            ("witnesses", Value::List(witnesses.iter().map(|w| Value::from(format!("party:{w}"))).collect())),
+        ]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: visibility.into(),
+        schema_version: 1,
+    };
+    let events = vec![
+        note(1, WITNESSED, &["x", "y"], "seen", "between them"),
+        note(2, WITNESSED, &["y"], "private", "y alone saw"),
+        note(3, PUBLIC_POLICY, &[], "public", "out loud"),
+    ];
+    DecisionCollector::observe_events(&mut kernel, &events).unwrap();
+    kernel.step(1, 100).unwrap();
+
+    let heard = |agent: &str, kind: &str| kernel.beliefs[agent].get("party:x", kind).clone();
+    assert_eq!(heard("agent:x", "seen"), "between them".into(), "x is a witness");
+    assert_eq!(heard("agent:y", "seen"), "between them".into(), "y is a witness");
+    assert_eq!(heard("agent:z", "seen"), Value::Unknown, "z was not there");
+    assert_eq!(heard("agent:y", "private"), "y alone saw".into());
+    assert_eq!(heard("agent:x", "private"), Value::Unknown, "a party to the event that was not a witness does not learn of it (V-005)");
+    assert_eq!(heard("agent:z", "private"), Value::Unknown);
+    for agent in ["agent:x", "agent:y", "agent:z"] {
+        assert_eq!(heard(agent, "public"), "out loud".into(), "a public event reaches {agent}");
+    }
+}
+
+/// The reference world publishes a change not everyone may see as a `witnessed` NEXUS event: the recipients it
+/// was given are the event's `witnesses`, and the event's id and source are the world's own.
+#[test]
+fn reference_world_restricted_events_are_witnessed_nexus_events() {
+    let mut world = ReferenceGraphWorld::new("world");
+    world.add_route("settlement", "market", 2, true);
+    world.set_route_open("settlement", "market", false, Some(BTreeSet::from(["agent:1".to_string(), "agent:2".to_string()])));
+    let events = world.poll_events(0, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    let e = &events[0];
+    assert_eq!(e.visibility, WITNESSED);
+    assert_eq!(e.witnesses(), vec!["agent:1", "agent:2"], "the recipients it was given, sorted");
+    assert_eq!(e.event_id, "world:event:1");
+    assert_eq!(e.source, "world");
+    assert_eq!(e.sequence, 1);
+    assert_eq!(e.subject_ids, vec!["route:settlement>market"]);
+    assert_eq!(e.payload.get("from"), Some(&Value::from("settlement")));
+    assert_eq!(e.payload.get("to"), Some(&Value::from("market")));
+    assert_eq!(e.payload.get("open"), Some(&Value::from(false)));
+    // And what everyone may see is public, and names no witnesses.
+    world.set_route_open("settlement", "market", true, None);
+    let e = &world.poll_events(1, 10).unwrap()[0];
+    assert_eq!(e.visibility, PUBLIC_POLICY);
+    assert!(e.witnesses().is_empty());
 }
