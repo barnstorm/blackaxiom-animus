@@ -252,7 +252,7 @@ pub const MAX_BELIEF_RECEIPTS: usize = 1024;
 /// The channel an observation came through: the one its sensor recorded (a world that grades what was learned
 /// names it under `channel`), else the perception rule that taught it, else that it was an observation.
 fn channel_of(obs: &Observation) -> String {
-    ["channel", "rule"].iter().find_map(|k| obs.evidence.get(*k).and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "observation".into())
+    ["channel", "rule"].into_iter().find_map(|k| obs.evidence.get(k).and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "observation".into())
 }
 
 pub struct AnimusKernel {
@@ -746,7 +746,7 @@ impl AnimusKernel {
         }
         // A world that owns beliefs holds the actors' beliefs already: they are taken up beside the stream the
         // cursor resumes (spec 6.3).
-        let takes_beliefs = provider.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS);
+        let takes_beliefs = info.authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS);
         self.providers.insert(info.id.clone(), provider);
         if takes_beliefs {
             let agents: Vec<String> = self.agents.keys().cloned().collect();

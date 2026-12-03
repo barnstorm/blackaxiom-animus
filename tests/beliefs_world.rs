@@ -92,7 +92,7 @@ impl BeliefWorld {
             event_id: format!("tiny:ev:{seq}"),
             source: "tiny:world".into(),
             sequence: seq,
-            tick: tick,
+            tick,
             event_type: event_type.into(),
             actor_id: None,
             subject_ids: subjects.into_iter().map(str::to_string).collect(),

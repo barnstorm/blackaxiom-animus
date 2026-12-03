@@ -42,8 +42,8 @@ until they expire, as before.
 - `per_tick: 0` exempts a predicate from a wider rule.
 - Inferred beliefs do not fade; they stand on their premises.
 
-A snapshot now also restores each agent's capabilities, memberships, preferences, lifecycle (a retired agent stays
-retired after a load) and the tick its goal and fidelity were set.
+A snapshot now also restores each agent's capabilities, memberships, observer policies, preferences, lifecycle (a
+retired agent stays retired after a load) and the tick its goal and fidelity were set.
 
 ## Level of detail, collectives and work on offer (`src/life.rs`)
 
@@ -155,6 +155,36 @@ they are the kernel's own, and nothing touches them.
   correlation id and `STARTED`, `ENDED`, `ALLOW`, `DENY` or `REVOKED` as the reason.
 
 Tests: `tests/membership.rs`, `tests/capabilities.rs`, against a world that is not EDICT.
+
+## Persistent beliefs are the world's (`src/kernel.rs`)
+
+NEXUS specification 7 and addendum A3, A6.2 and A11: a world whose descriptor declares the `agent.beliefs` family
+owns every actor's persistent beliefs, and the kernel's belief store is then a projection of them. Without such a
+world (the reference graph world, a world of facts, no world at all) the store is the kernel's own, as it always
+was, and nothing is put anywhere.
+
+- Asked, not copied: `request_belief_update` submits the world's own `core:set_belief` (the holder is the actor's
+  world entity; the proposition is `{subject, predicate, value}`, with the confidence, the source and the channel).
+  The kernel puts it itself when an observation forms or confirms an actor's belief (source: the observation's
+  source; channel: the perception rule, or the channel its sensor recorded) and when an inference rule forms or
+  changes one (source: the rule id; channel: `inference`), under `<instance>:belief:<agent>:<subject>:<predicate>:
+  <tick>`, so a replay resubmits the same id and the world answers from its receipts (NEXUS §9). The answers are
+  kept in `belief_receipts`; a refused one leaves the local belief as it is and is not asked again in the tick.
+  Belief fade is not put: it is the kernel's working state, and the world's record keeps the last committed
+  confidence. Observation mode issues none of them (V-003).
+- Written from what the world commits: `belief.updated`, scoped to the holder's `belief:<entity>` policy, rewrites
+  the holder's belief for its subject and predicate with the world's value, confidence, sources, tick (sources are
+  kept when the event carries none, as EDICT's today do). A changed value marks the plan for validation.
+  `belief.projected` is logged, `CHANGED` or `CONFIRMED`.
+- Taken up beside the stream (spec 6.3): when such a world is registered, when an actor with a world entity is
+  created while one is registered, and on a restore with one present, each actor's beliefs are read from the
+  world's answer to `SharedQuery::Beliefs` through the kernel's registered observer. Where that observer may not
+  read the holder's policy, nothing is written.
+- Who an event may reach is decided per actor (I-06): its observer holds its own `belief:<entity>` policy and the
+  policies the host granted (`AgentRecord::observer_policies`, set with `set_agent_observer_policies` or given to
+  `agent.create`), and nothing else.
+
+Tests: `tests/beliefs_world.rs`, against a world that is not EDICT.
 
 ## Calibration (`src/calibration.rs`)
 
