@@ -9,7 +9,7 @@
 //! `belief:<entity>` policy and whatever policies the host granted it. Without such a world (the reference graph
 //! world, no world at all) the belief store is the kernel's own, as it always was.
 
-use animus::beliefs::{InferenceRule, PerceptionRecipients, PerceptionRule, PerceptionSource};
+use animus::beliefs::{InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::types::{AgentRecord, DeploymentMode};
 use animus::vocabulary::{event, world};
@@ -169,6 +169,10 @@ impl BeliefWorld {
         self.0.lock().unwrap().refuse = true;
     }
 
+    fn accept(&self) {
+        self.0.lock().unwrap().refuse = false;
+    }
+
     fn records(&self) -> Vec<Record> {
         self.0.lock().unwrap().beliefs.values().cloned().collect()
     }
@@ -245,12 +249,6 @@ fn actor(id: &str, entity: &str) -> AgentRecord {
     let mut a = AgentRecord::new(id, "trader");
     a.world_entity = Some(RecordRef::new("tiny:world", "person", entity).unwrap());
     a
-}
-
-fn running(id: &str) -> AnimusKernel {
-    let mut k = AnimusKernel::new(KernelConfig::new(id, 1));
-    k.start().unwrap();
-    k
 }
 
 /// A kernel with one actor (`agent:a`, `person:a` in the world) beside the beliefs world.
@@ -399,4 +397,174 @@ fn observer_policies_are_granted_by_the_host_and_saved_with_the_agent() {
         assert!(old.agents[id].to_value().get("observer_policies").is_none(), "{id}: and none is written back");
     }
     assert_ne!(nexus::json::hash(&written), old.state_hash(), "a granted policy is part of the state");
+}
+
+// ------------------------------------------------------------- the world is asked (NEXUS §7, §9)
+
+/// The id under which the kernel puts an actor's belief to the world at `tick`: one a replay resubmits, so the
+/// world answers from its receipts.
+fn belief_command(instance: &str, agent: &str, subject: &str, predicate: &str, tick: Tick) -> String {
+    format!("{instance}:belief:{agent}:{subject}:{predicate}:{tick}")
+}
+
+fn proposition(subject: &str, predicate: &str, value: Value) -> Value {
+    Value::map([("subject", subject.into()), ("predicate", predicate.into()), ("value", value)])
+}
+
+fn belief_request(holder: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str) -> Value {
+    Value::map([
+        ("holder", holder.into()),
+        ("proposition", proposition(subject, predicate, value)),
+        ("confidence", confidence.into()),
+        ("source", source.into()),
+        ("channel", channel.into()),
+    ])
+}
+
+/// An observation drained for an actor that has a world entity is put to the world as the actor's own belief
+/// (`core:set_belief`: the holder, the proposition, the confidence it was observed at, the observation's source
+/// and the perception rule as the channel). The kernel keeps the belief locally: it is the projection (NEXUS
+/// §7, §9). An observation the store keeps nothing from (a weaker conflicting value) puts nothing.
+#[test]
+fn an_observation_is_put_to_the_world_as_the_actors_belief_and_kept_locally() {
+    let (world, mut k) = with_world("observed");
+    k.perception_rules.push(stock_rule(700));
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into(), "kept locally");
+    let command = belief_command("observed", "agent:a", "market:1", "stock", 1);
+    assert_eq!(world.submitted(), vec![(command.clone(), belief_request("person:a", "market:1", "stock", 120.into(), 700, "tiny:world", "example:stock"))]);
+    assert_eq!(k.belief_receipts[&command].status, Status::Accepted, "the world's answer is recorded");
+
+    // A weaker conflicting observation changes nothing the actor believes, so nothing is put.
+    let mut hearsay = stock_rule(100);
+    hearsay.id = "example:hearsay".into();
+    hearsay.event_type = "example:hearsay".into();
+    k.perception_rules.push(hearsay);
+    let (event_type, subjects, payload) = stock_event();
+    world.publish("example:hearsay", subjects, Value::map([("market", "market:1".into()), ("amount", 99.into())]), PUBLIC_POLICY);
+    k.step(2, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into());
+    assert_eq!(world.submitted().len(), 1, "nothing is put for what the actor did not come to believe");
+    let _ = (event_type, payload);
+}
+
+/// A refused request leaves the local belief as it is, records the receipt, and is not asked again in the same
+/// tick. The next observation of the same belief is asked under its own id.
+#[test]
+fn a_refused_request_leaves_the_local_belief_as_it_is_and_is_not_retried_in_the_tick() {
+    let (world, mut k) = with_world("refused");
+    k.perception_rules.push(stock_rule(700));
+    world.refuse();
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects.clone(), payload.clone(), PUBLIC_POLICY);
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into(), "the local belief stands");
+    assert_eq!(world.submitted().len(), 1, "the same belief in the same tick is asked once");
+    assert_eq!(k.belief_receipts[&belief_command("refused", "agent:a", "market:1", "stock", 1)].status, Status::Rejected);
+    world.accept();
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.step(2, 100).unwrap();
+    assert_eq!(k.belief_receipts[&belief_command("refused", "agent:a", "market:1", "stock", 2)].status, Status::Accepted);
+}
+
+/// A belief update is asked of the world through the provider contract (`request_belief_update`, addendum A11):
+/// nothing is copied into the kernel's own store, which changes only when the world commits. An unknown world or
+/// actor is refused.
+#[test]
+fn a_belief_update_is_asked_of_the_world_and_nothing_is_copied_locally() {
+    let (world, mut k) = with_world("asked");
+    let r = k.request_belief_update("tiny:world", "agent:a", "market:1", "stock", 90.into(), 600, "rumour", "hearsay", "op:b:1").unwrap();
+    assert_eq!(r.status, Status::Accepted);
+    assert_eq!(world.submitted(), vec![("op:b:1".to_string(), belief_request("person:a", "market:1", "stock", 90.into(), 600, "rumour", "hearsay"))]);
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), Value::Unknown, "a request is not a local copy");
+    assert_eq!(k.request_belief_update("nowhere", "agent:a", "market:1", "stock", 90.into(), 600, "rumour", "hearsay", "op:x").unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(k.request_belief_update("tiny:world", "agent:nobody", "market:1", "stock", 90.into(), 600, "rumour", "hearsay", "op:y").unwrap_err().code, ErrorCode::UnknownReference);
+}
+
+/// A world that does not declare the beliefs family (the reference graph world, a world of facts) is asked
+/// nothing: the belief store is the kernel's own, as it always was.
+#[test]
+fn with_a_world_that_owns_no_beliefs_nothing_is_put_to_it() {
+    let world = BeliefWorld::without_beliefs();
+    let mut k = AnimusKernel::new(KernelConfig::new("facts", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    k.perception_rules.push(stock_rule(700));
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into());
+    assert!(world.submitted().is_empty());
+    assert!(k.belief_receipts.is_empty());
+
+    // The reference graph world, read-only here: anything put to it would come back refused and be recorded.
+    let mut reference = ReferenceGraphWorld::new("world");
+    reference.read_only = true;
+    reference.add_route("settlement", "market", 2, true);
+    let mut k = AnimusKernel::new(KernelConfig::new("reference", 1));
+    let mut a = AgentRecord::new("agent:a", "trader");
+    a.world_entity = Some(RecordRef::new("world", "person", "a").unwrap());
+    k.create_agent(a).unwrap();
+    k.register_provider(Box::new(reference)).unwrap();
+    k.push_observation(Observation { recipient: "agent:a".into(), subject: "route:settlement>market".into(), predicate: "open".into(), value: false.into(), tick: 1, source: "world".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("route:settlement>market", "open").clone(), false.into(), "the belief is formed as before");
+    assert!(k.belief_receipts.is_empty(), "nothing was put to a world that owns no beliefs");
+}
+
+/// Observation mode issues no belief update, neither the kernel's own request nor a host's (V-003). The actor
+/// still learns.
+#[test]
+fn observation_mode_issues_no_belief_update() {
+    let (world, mut k) = with_world("watching");
+    k.cfg.deployment_mode = DeploymentMode::Observation;
+    k.perception_rules.push(stock_rule(700));
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into(), "the actor still learns");
+    assert!(world.submitted().is_empty());
+    assert!(k.belief_receipts.is_empty(), "nothing was issued, so nothing came back");
+    assert_eq!(k.request_belief_update("tiny:world", "agent:a", "market:1", "stock", 90.into(), 600, "rumour", "hearsay", "op:x").unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(world.submitted().is_empty());
+}
+
+/// A belief an inference rule forms is put to the world with the rule as its source and `inference` as the
+/// channel (addendum A6.2: inference proposes belief updates with provenance). The same rule firing again on
+/// the same evidence changes nothing, and puts nothing.
+#[test]
+fn an_inferred_belief_is_put_to_the_world_with_the_rule_as_its_source() {
+    let (world, mut k) = with_world("inferred");
+    k.perception_rules.push(stock_rule(1000));
+    k.inference_rules.push(InferenceRule {
+        id: "infer:cheap".into(),
+        premises: vec![("market:1".into(), "stock".into(), 120.into())],
+        output_subject: "market:1".into(),
+        output_predicate: "cheap".into(),
+        output_value: true.into(),
+        confidence_factor: 800,
+    });
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "cheap").clone(), true.into());
+    assert_eq!(
+        world.submitted(),
+        vec![
+            (belief_command("inferred", "agent:a", "market:1", "stock", 1), belief_request("person:a", "market:1", "stock", 120.into(), 1000, "tiny:world", "example:stock")),
+            (belief_command("inferred", "agent:a", "market:1", "cheap", 1), belief_request("person:a", "market:1", "cheap", true.into(), 800, "infer:cheap", "inference")),
+        ]
+    );
+    k.step(2, 100).unwrap();
+    assert_eq!(world.submitted().len(), 2, "the same inference on the same evidence puts nothing");
 }

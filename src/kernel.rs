@@ -246,6 +246,15 @@ fn may_see(ev: &nexus::Event, agent_id: &str, agent: &AgentRecord) -> bool {
 /// Default ticks before an agent retries an action that failed on the same targets.
 pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
 
+/// Belief receipts kept (oldest dropped first).
+pub const MAX_BELIEF_RECEIPTS: usize = 1024;
+
+/// The channel an observation came through: the one its sensor recorded (a world that grades what was learned
+/// names it under `channel`), else the perception rule that taught it, else that it was an observation.
+fn channel_of(obs: &Observation) -> String {
+    ["channel", "rule"].iter().find_map(|k| obs.evidence.get(*k).and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "observation".into())
+}
+
 pub struct AnimusKernel {
     pub cfg: KernelConfig,
     pub state: InstanceState,
@@ -339,6 +348,11 @@ pub struct AnimusKernel {
     /// Same-tick provisional transaction snapshot (A11, AN-V039).
     provisional_backup: Option<(String, BTreeMap<String, ActivityInstance>, BTreeMap<String, ActionIntent>, AdaptationEngine)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
+    /// Belief updates the kernel itself put to the world for an actor (an observation or an inference that formed
+    /// or confirmed a belief): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Not
+    /// saved: the world's record is the world's, and a replay resubmits the same id (spec 17).
+    pub belief_receipts: BTreeMap<String, nexus::Receipt>,
+    belief_receipt_order: VecDeque<String>,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
     next_intent_seq: u64,
@@ -405,6 +419,8 @@ impl AnimusKernel {
             provisional_tx: BTreeMap::new(),
             provisional_backup: None,
             nexus_receipts: BTreeMap::new(),
+            belief_receipts: BTreeMap::new(),
+            belief_receipt_order: VecDeque::new(),
             resync_count: 0,
             backpressure_rejections: 0,
             next_intent_seq: 1,
@@ -1053,6 +1069,60 @@ impl AnimusKernel {
         self.ask_provider(provider_id)?.submit(command_id, world::REVOKE_AUTHORITY, &Value::map([("grant", grant.into())]))
     }
 
+    /// The world that owns persistent beliefs, when there is one: the first registered provider, in id order,
+    /// whose descriptor declares `nexus::ownership::family::BELIEFS` (NEXUS §7). `None` when the kernel runs
+    /// alone or beside a world of another kind: its own belief store is then the record (addendum A3).
+    fn beliefs_provider(&self) -> Option<&str> {
+        self.providers.iter().find(|(_, p)| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS)).map(|(id, _)| id.as_str())
+    }
+
+    /// Asks the world to record what the actor believes (NEXUS §7: persistent beliefs are the world's in the
+    /// integrated profile, so the kernel submits the world's own `core:set_belief` instead of keeping the only
+    /// copy; addendum A3, A11). `holder` is the actor's world entity and `proposition` is `{subject, predicate,
+    /// value}`; `source` and `channel` say where the actor learned it. The kernel's own store does not change: it
+    /// is rewritten when the world commits `belief.updated` and the actor perceives it. Observation mode issues
+    /// nothing (V-003).
+    pub fn request_belief_update(&mut self, provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "belief update")?;
+        let holder = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(
+            command_id,
+            world::SET_BELIEF,
+            &Value::map([
+                ("holder", holder.as_str().into()),
+                ("proposition", Value::map([("subject", subject.into()), ("predicate", predicate.into()), ("value", value)])),
+                ("confidence", confidence.clamp(0, 1000).into()),
+                ("source", source.into()),
+                ("channel", channel.into()),
+            ]),
+        )
+    }
+
+    /// Puts a belief the actor has just formed or confirmed to the world that owns beliefs, as the actor's own
+    /// `core:set_belief` under the id a replay would resubmit (NEXUS §9), and records the world's answer. An
+    /// actor with no world entity has no beliefs in the world; a belief already put this tick is not put again;
+    /// in observation mode nothing is issued (V-003). A refused or failed request leaves the local belief as it is.
+    fn offer_belief(&mut self, provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, tick: Tick) {
+        if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
+            return;
+        }
+        let command_id = format!("{}:belief:{}:{}:{}:{}", self.cfg.instance_id, agent_id, subject, predicate, tick);
+        if self.belief_receipts.contains_key(&command_id) {
+            return;
+        }
+        let receipt = match self.request_belief_update(provider_id, agent_id, subject, predicate, value, confidence, source, channel, &command_id) {
+            Ok(r) => r,
+            Err(e) => nexus::Receipt::rejected(&command_id, &e),
+        };
+        self.belief_receipt_order.push_back(command_id.clone());
+        while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
+            if let Some(old) = self.belief_receipt_order.pop_front() {
+                self.belief_receipts.remove(&old);
+            }
+        }
+        self.belief_receipts.insert(command_id, receipt);
+    }
+
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
     /// what a location exposes through authorized queries) and tells the actor what came back: one observation
     /// per field the answer holds (`offers`, `capacity`, `access`, `hazard`, `within`), under the predicates
@@ -1156,10 +1226,20 @@ impl AnimusKernel {
         }
 
         // 3-4. Drain queued observations into agent belief stores, invalidate dependent plans, apply inferences.
+        // Persistent beliefs are the world's when a world declares the beliefs family (NEXUS §7; addendum A3, A11):
+        // an observation that forms or confirms an actor's belief is put to that world as the actor's own
+        // `core:set_belief`, and so is each belief an inference rule forms or changes. The local store keeps the
+        // belief either way: it is the projection, rewritten when the world commits (`project_belief`). Standalone,
+        // the store is the record and nothing is put anywhere.
+        let beliefs_world = self.beliefs_provider().map(str::to_string);
         while let Some(obs) = self.observation_queue.pop_front() {
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
+            let key = (obs.subject.clone(), obs.predicate.clone());
+            let mut formed_or_confirmed = false;
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
+                let before = bs.beliefs.get(&key).cloned();
                 bs.observe(obs.clone());
+                formed_or_confirmed = before != bs.beliefs.get(&key).cloned();
             }
             if let Some(plan) = self.plans.get_mut(&obs.recipient) {
                 plan.notify_fact_changed(&fact_key);
@@ -1167,6 +1247,11 @@ impl AnimusKernel {
             // Observation delivery is a decision event (spec 13): an agent that decides only now and then is woken.
             if let Some(a) = self.agents.get_mut(&obs.recipient) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            if formed_or_confirmed {
+                if let Some(pid) = &beliefs_world {
+                    self.offer_belief(pid, &obs.recipient, &obs.subject, &obs.predicate, obs.value.clone(), obs.confidence, &obs.source, &channel_of(&obs), obs.tick);
+                }
             }
         }
         let agent_ids: Vec<String> = self
@@ -1177,12 +1262,29 @@ impl AnimusKernel {
             .collect();
         for aid in &agent_ids {
             let archetype = self.agents.get(aid).map(|a| a.archetype.clone()).unwrap_or_default();
+            let mut inferred: Vec<(String, String, String)> = Vec::new();
             if let Some(bs) = self.beliefs.get_mut(aid) {
+                // Fading is the kernel's own working state (spec 8) and is not put to the world: the world's record
+                // keeps the last confidence committed for the belief.
                 let gone = bs.fade(now, &archetype, &self.belief_decay);
-                bs.apply_inferences(now, &self.inference_rules);
+                inferred = bs
+                    .apply_inferences(now, &self.inference_rules)
+                    .into_iter()
+                    .map(|r| (r.id.clone(), r.output_subject.clone(), r.output_predicate.clone()))
+                    .collect();
                 if let Some(plan) = self.plans.get_mut(aid) {
                     for key in &gone {
                         plan.notify_fact_changed(key);
+                    }
+                }
+            }
+            if let Some(pid) = &beliefs_world {
+                // What a rule formed or changed goes to the world as the actor's belief, with the rule as its source
+                // (addendum A6.2: inference proposes belief updates with provenance).
+                for (rule, subject, predicate) in &inferred {
+                    let formed = self.beliefs.get(aid).and_then(|bs| bs.beliefs.get(&(subject.clone(), predicate.clone()))).map(|b| (b.value.clone(), b.confidence));
+                    if let Some((value, confidence)) = formed {
+                        self.offer_belief(pid, aid, subject, predicate, value, confidence, rule, "inference", now);
                     }
                 }
             }
@@ -1675,6 +1777,10 @@ impl AnimusKernel {
         // The snapshot replaces the kernel's state. Observations queued before the restore belonged to the state
         // being replaced; kept, they would be delivered a second time on top of the restored memory.
         self.observation_queue.clear();
+        // What the kernel put to the world for an actor's beliefs belongs to the state being replaced; the replay
+        // resubmits each id, and the world answers from its receipts (NEXUS §9).
+        self.belief_receipts.clear();
+        self.belief_receipt_order.clear();
         // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
         self.provisional_backup = None;
         // Additions to schema 1; a snapshot without them restores them empty.

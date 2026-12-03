@@ -303,8 +303,11 @@ impl BeliefStore {
     }
 
     /// Evaluates inference rules once per tick, recording provenance (`infer:<rule_id>`)
-    /// so cyclic inference cannot inflate confidence without new evidence (spec 8).
-    pub fn apply_inferences(&mut self, tick: Tick, rules: &[InferenceRule]) {
+    /// so cyclic inference cannot inflate confidence without new evidence (spec 8). Returns the rules that
+    /// formed or changed a belief this tick, in rule order: what an owner of the beliefs elsewhere is told
+    /// (addendum A6.2: inference proposes belief updates with provenance).
+    pub fn apply_inferences<'a>(&mut self, tick: Tick, rules: &'a [InferenceRule]) -> Vec<&'a InferenceRule> {
+        let mut fired = Vec::new();
         for r in rules {
             let mut min_conf = 1000i64;
             let mut ok = true;
@@ -333,8 +336,10 @@ impl BeliefStore {
                     b.sources.insert(prov);
                     b.confidence = b.confidence.max(derived_conf);
                     b.updated_tick = tick;
+                    fired.push(r);
                 }
                 None => {
+                    fired.push(r);
                     self.beliefs.insert(
                         key,
                         Belief {
@@ -353,6 +358,7 @@ impl BeliefStore {
                 _ => {}
             }
         }
+        fired
     }
 
     /// Converts beliefs to a flat symbolic map (`subject.predicate -> value`) for GOAP planning.
