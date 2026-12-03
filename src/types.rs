@@ -217,6 +217,24 @@ impl IntentStatus {
         }
     }
 
+    /// The state a snapshot writes under `as_str`; `None` for any other name.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "proposed" => Some(IntentStatus::Proposed),
+            "validating" => Some(IntentStatus::Validating),
+            "reserved" => Some(IntentStatus::Reserved),
+            "rejected" => Some(IntentStatus::Rejected),
+            "dispatched" => Some(IntentStatus::Dispatched),
+            "running" => Some(IntentStatus::Running),
+            "cancelling" => Some(IntentStatus::Cancelling),
+            "reconciling" => Some(IntentStatus::Reconciling),
+            "committed" => Some(IntentStatus::Committed),
+            "failed" => Some(IntentStatus::Failed),
+            "cancelled" => Some(IntentStatus::Cancelled),
+            _ => None,
+        }
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, IntentStatus::Rejected | IntentStatus::Committed | IntentStatus::Failed | IntentStatus::Cancelled)
     }

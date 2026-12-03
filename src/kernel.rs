@@ -1730,14 +1730,11 @@ impl AnimusKernel {
         if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
             self.intents.clear();
             for (id, iv) in intents_map {
-                let status = match iv.get("status").and_then(Value::as_str).unwrap_or("dispatched") {
-                    "proposed" => IntentStatus::Proposed,
-                    "committed" => IntentStatus::Committed,
-                    "failed" => IntentStatus::Failed,
-                    "cancelled" => IntentStatus::Cancelled,
-                    "reconciling" => IntentStatus::Reconciling,
-                    _ => IntentStatus::Dispatched,
-                };
+                // Each intent comes back in the state it was saved in. A name the kernel does not know is refused, not read
+                // as dispatched: a running or refused intent used to come back queued, and the restored kernel's state
+                // hash was not the saved one's.
+                let status = IntentStatus::parse(iv.get("status").and_then(Value::as_str).unwrap_or("dispatched"))
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("intent {id} has an unknown status")))?;
                 self.intents.insert(
                     id.clone(),
                     ActionIntent {
