@@ -1583,6 +1583,9 @@ impl AnimusKernel {
             ),
             ("intent_steps", Value::Map(self.intent_steps.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect())),
             ("intent_basis", Value::List(self.intent_basis_order.iter().filter_map(|id| self.intent_basis.get(id).map(|b| Value::map([("intent", id.as_str().into()), ("basis", b.clone())]))).collect())),
+            // The transaction the kernel is in (addendum A11, A12: provisional transaction status). The decision state
+            // itself is the kernel's own and is saved as it stands.
+            ("provisional_tx", Value::Map(self.provisional_tx.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
         ]);
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
@@ -1615,7 +1618,10 @@ impl AnimusKernel {
         // The snapshot replaces the kernel's state. Observations queued before the restore belonged to the state
         // being replaced; kept, they would be delivered a second time on top of the restored memory.
         self.observation_queue.clear();
+        // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
+        self.provisional_backup = None;
         // Additions to schema 1; a snapshot without them restores them empty.
+        self.provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
         self.failure_cooldowns = list_of(&body, "failure_cooldowns")
             .iter()
             .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))

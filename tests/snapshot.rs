@@ -1,6 +1,6 @@
 //! A kernel restored from its snapshot is the kernel that was saved (spec 17; V-015): each intent in the state it
 //! was saved in, and what the kernel keeps to explain an open intent and to go on with it (the basis, the plan
-//! step, each provider's cursor; addendum A12).
+//! step, each provider's cursor, the provisional transaction it is in; addendum A11, A12).
 
 use animus::beliefs::Observation;
 use animus::kernel::{AnimusKernel, KernelConfig};
@@ -127,6 +127,7 @@ fn statuses(k: &AnimusKernel) -> Vec<(String, IntentStatus)> {
 fn kept(snapshot: &Value, key: &str) -> Value {
     snapshot.get("body").and_then(|b| b.get(key)).cloned().unwrap_or(Value::Null)
 }
+
 fn cursor(k: &AnimusKernel) -> Option<i64> {
     k.canonical_state().get("provider_cursors").and_then(|c| c.get("provider:world")).and_then(Value::as_int)
 }
@@ -146,6 +147,8 @@ fn every_intent_status_survives_a_snapshot() {
         let id = format!("intent.other.{i}");
         k.intents.insert(id.clone(), intent(&id, *status));
     }
+    // A decision cycle is provisional until the world's tick commits (A11).
+    k.prepare_provisional("sess:tx:1").unwrap();
     assert_eq!(cursor(&k), Some(41), "the kernel holds its world's cursor");
     let before = k.canonical_state();
 
@@ -157,6 +160,7 @@ fn every_intent_status_survives_a_snapshot() {
     assert_eq!(statuses(&restored), statuses(&k), "each intent is in the state it was saved in");
     assert_eq!(restored.intents.len(), 12);
     assert_eq!(restored.intent_basis, k.intent_basis, "the basis of each open intent travels");
+    assert_eq!(restored.provisional_tx, k.provisional_tx, "the transaction the kernel is in travels");
     assert_eq!(cursor(&restored), Some(41), "the cursor travels");
     assert_eq!(restored.canonical_state(), before);
     assert_eq!(restored.state_hash(), k.state_hash());
@@ -174,10 +178,21 @@ fn every_intent_status_survives_a_snapshot() {
 }
 
 #[test]
-fn an_unknown_status_is_refused() {
+fn a_snapshot_written_before_the_transaction_was_saved_still_loads_and_an_unknown_status_is_refused() {
     let mut k = kernel();
     k.step(1, 100).unwrap();
     k.take_dispatched();
+    let Value::Map(mut top) = k.export_snapshot() else { unreachable!() };
+    {
+        let Value::Map(body) = top.get_mut("body").unwrap() else { unreachable!() };
+        body.remove("provisional_tx");
+    }
+    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let mut old = kernel();
+    old.restore_snapshot(&Value::Map(top)).unwrap();
+    assert!(old.provisional_tx.is_empty(), "a snapshot from before has no transaction, and loads");
+    assert_eq!(old.state_hash(), k.state_hash(), "the state is the same: a transaction is not part of it");
+
     // A status the kernel does not know is not another state in disguise: the snapshot is refused, as it is.
     let Value::Map(mut top) = k.export_snapshot() else { unreachable!() };
     {
