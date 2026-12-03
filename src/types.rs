@@ -152,6 +152,9 @@ impl AgentRecord {
             AgentLifecycle::Retired => Some("retired"),
         };
         if let Value::Map(m) = &mut v {
+            if let Some(entity) = &self.world_entity {
+                m.insert("world_entity".into(), entity.to_value());
+            }
             if let Some(l) = lifecycle {
                 m.insert("lifecycle".into(), l.into());
             }

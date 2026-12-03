@@ -89,6 +89,64 @@ fn running_kernel(id: &str) -> AnimusKernel {
 }
 
 #[test]
+fn committed_world_events_address_the_bound_actor_after_restore() {
+    use animus::{AgentRecord, PerceptionRecipients, PerceptionRule, PerceptionSource};
+
+    let mut kernel = running_kernel("bindings");
+    for (actor, entity) in [("agent:listener", "listener"), ("agent:bystander", "bystander")] {
+        let mut record = AgentRecord::new(actor, "default");
+        record.world_entity = Some(nexus::RecordRef::new("tiny:world", "person", entity).unwrap());
+        kernel.create_agent(record).unwrap();
+    }
+    let checkpoint = Checkpoint::export_checkpoint(&kernel).unwrap();
+    let mut restored = running_kernel("bindings");
+    Checkpoint::restore_checkpoint(&mut restored, &checkpoint).unwrap();
+    for (field, predicate) in [("agents.recipient", "heard"), ("agents.actor", "spoke")] {
+        restored.perception_rules.push(PerceptionRule {
+            id: format!("example:{predicate}"),
+            event_type: "example:message.".into(),
+            subject: PerceptionSource::EventSubject,
+            predicate: PerceptionSource::Literal(predicate.into()),
+            value: PerceptionSource::Payload("message".into()),
+            confidence: 1000,
+            confidence_from: None,
+            recipients: PerceptionRecipients::Payload(field.into()),
+            expires_after: None,
+            evidence_fields: Vec::new(),
+        });
+    }
+
+    let mut world = TinyWorld::new();
+    world.submit(&Intent {
+        operation_id: "example:send".into(),
+        issuer_id: "tiny:world".into(),
+        actor_ref: Some("person:bystander".into()),
+        action_type: "example:message".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revision: None,
+        execution_epoch: None,
+        parameters: Value::map([("recipient", "person:listener".into()), ("message", "news".into())]),
+    }).unwrap();
+    world.events[0].subject_ids.push("person:listener".into());
+    let page = world.read_events(0, 10, &Observer::unrestricted("example:observer")).unwrap();
+    DecisionCollector::observe_events(&mut restored, &page.events).unwrap();
+    restored.step(1, 100).unwrap();
+
+    assert_eq!(restored.beliefs["agent:listener"].get("person:listener", "heard"), &"news".into());
+    assert_eq!(restored.beliefs["agent:bystander"].get("person:listener", "spoke"), &"news".into());
+    assert_eq!(restored.beliefs["agent:bystander"].get("person:listener", "heard"), &Value::Unknown);
+    assert!(world.events[0].payload.get("agents").is_none());
+
+    // Learning the local actor's identity must not grant access to a restricted event.
+    world.events[0].visibility = "restricted".into();
+    world.events[0].payload = Value::map([("recipient", "person:listener".into()), ("message", "private".into())]);
+    DecisionCollector::observe_events(&mut restored, &world.events).unwrap();
+    restored.step(2, 100).unwrap();
+    assert_eq!(restored.beliefs["agent:listener"].get("person:listener", "heard"), &"news".into());
+}
+
+#[test]
 fn a_kernel_takes_any_nexus_provider_as_its_world_and_declares_family_scopes() {
     let desc = running_kernel("k1").describe();
     for s in [family::MOTIVATION, family::PLANS, family::ACTIVITIES, family::WORKING_MEMORY] {

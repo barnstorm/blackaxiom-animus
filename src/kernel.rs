@@ -835,6 +835,27 @@ impl AnimusKernel {
         }
     }
 
+    fn perceive_nexus_events(&mut self, events: &[nexus::Event], now: Tick) {
+        let mut bindings = BTreeMap::<String, BTreeMap<String, String>>::new();
+        for agent in self.agents.values() {
+            if let Some(entity) = &agent.world_entity {
+                bindings.entry(entity.instance_id.clone()).or_default().insert(agent.entity_id(), agent.agent_id.clone());
+            }
+        }
+        for event in events {
+            let mut view = crate::nexus_world::to_world_event(event);
+            if let Some(actors) = bindings.get(&event.source) {
+                let fields = event.actor_fields(|entity| actors.get(entity).cloned());
+                if !fields.is_empty() {
+                    let mut payload = view.payload.as_map().cloned().unwrap_or_default();
+                    payload.insert("agents".into(), Value::Map(fields));
+                    view.payload = Value::Map(payload);
+                }
+            }
+            self.perceive_event("nexus", &view, now);
+        }
+    }
+
     /// Writes an actor's relationship summaries from the world's committed event. The event is the world's
     /// `relationship.dimension_changed`: its parties are `subjects: [from, to]` and it carries `dimension` and
     /// `value`. Only an actor that is `from`, and that may see the event, writes `<to>.<dimension>`; what
@@ -1655,6 +1676,7 @@ impl AnimusKernel {
             for (id, av) in agents_map {
                 let arch = av.get("archetype").and_then(Value::as_str).unwrap_or("default");
                 let mut a = AgentRecord::new(id, arch);
+                a.world_entity = av.get("world_entity").map(nexus::RecordRef::from_value).transpose()?;
                 a.location = av.get("location").and_then(Value::as_str).map(str::to_string);
                 a.current_goal = av.get("current_goal").and_then(Value::as_str).map(str::to_string);
                 a.next_decision_tick = av.get("next_decision_tick").and_then(Value::as_int).unwrap_or(0);
@@ -2006,10 +2028,7 @@ impl nexus::DecisionCollector for AnimusKernel {
             // contract: the phase view carries the journal up to the phase, observer-scoped.
             let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
             if let Ok(page) = world.read_events(cursor, 256, observer) {
-                for e in &page.events {
-                    let we = crate::nexus_world::to_world_event(e);
-                    self.perceive_event("nexus", &we, tick);
-                }
+                self.perceive_nexus_events(&page.events, tick);
                 self.provider_cursors.insert("nexus".into(), page.next_cursor);
             }
         }
@@ -2049,11 +2068,7 @@ impl nexus::DecisionCollector for AnimusKernel {
         if !self.providers.is_empty() {
             return Ok(());
         }
-        let now = self.tick;
-        for e in events {
-            let we = crate::nexus_world::to_world_event(e);
-            self.perceive_event("nexus", &we, now);
-        }
+        self.perceive_nexus_events(events, self.tick);
         Ok(())
     }
 
