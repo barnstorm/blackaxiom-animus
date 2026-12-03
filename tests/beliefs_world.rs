@@ -1,0 +1,402 @@
+//! Persistent beliefs are the world's when a world is present (NEXUS §7; addendum A3, A11; AUTH-005).
+//!
+//! A world that declares the `agent.beliefs` family in its descriptor owns every actor's persistent beliefs, and
+//! the kernel's belief store is then a projection. It asks the world to change a belief (`core:set_belief`
+//! through the provider contract: `AnimusKernel::request_belief_update`, and the kernel's own request when an
+//! observation or an inference forms or confirms one), rewrites the belief from the world's committed
+//! `belief.updated`, and takes the beliefs up from the world's answer to `SharedQuery::Beliefs` when a snapshot
+//! is restored beside the stream (spec 6.3). Who an event may reach is decided per actor (I-06): its own
+//! `belief:<entity>` policy and whatever policies the host granted it. Without such a world (the reference graph
+//! world, no world at all) the belief store is the kernel's own, as it always was.
+
+use animus::beliefs::{InferenceRule, PerceptionRecipients, PerceptionRule, PerceptionSource};
+use animus::kernel::{AnimusKernel, KernelConfig};
+use animus::types::{AgentRecord, DeploymentMode};
+use animus::vocabulary::{event, world};
+use animus::world_provider::ReferenceGraphWorld;
+use nexus::ownership::family;
+use nexus::provider::{event_readable, ProjectionPage, PUBLIC_POLICY};
+use nexus::{cap, Advance, Cursor, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+/// One belief as the world keeps it: the record `core:set_belief` writes, in EDICT's shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Record {
+    id: String,
+    holder: String,
+    subject: String,
+    predicate: String,
+    value: Value,
+    confidence: i64,
+    sources: Vec<String>,
+}
+
+impl Record {
+    fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("holder", self.holder.as_str().into()),
+            ("subject", self.subject.as_str().into()),
+            ("predicate", self.predicate.as_str().into()),
+            ("value", self.value.clone()),
+            ("confidence", self.confidence.into()),
+            ("sources", Value::List(self.sources.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+}
+
+/// A world that is neither EDICT nor the reference world, reached only through `nexus::Provider`. It owns
+/// beliefs (it declares the `agent.beliefs` family): it takes `core:set_belief` into a map, combines the
+/// confidence as EDICT does (a new source corroborates, a known one does not), answers `SharedQuery::Beliefs`
+/// to the holder's belief policy or an unrestricted observer, and commits `belief.updated` on advance.
+#[derive(Clone, Default)]
+struct BeliefWorld(Arc<Mutex<Inner>>);
+
+#[derive(Default)]
+struct Inner {
+    tick: Tick,
+    events: Vec<Event>,
+    /// belief id -> the record.
+    beliefs: BTreeMap<String, Record>,
+    receipts: BTreeMap<String, Receipt>,
+    /// `(command id, parameters)` of every `core:set_belief` taken, in order.
+    submitted: Vec<(String, Value)>,
+    /// Taken but not committed; committed on advance.
+    pending: Vec<(String, Value)>,
+    /// Refuse every `core:set_belief` (a refused request leaves the local belief as it is).
+    refuse: bool,
+    /// Declare the beliefs family (else the world owns facts only, and nothing is put to it).
+    owns_beliefs: bool,
+}
+
+impl BeliefWorld {
+    fn new() -> Self {
+        BeliefWorld(Arc::new(Mutex::new(Inner { owns_beliefs: true, ..Inner::default() })))
+    }
+
+    /// A world of the same kind that declares no beliefs family.
+    fn without_beliefs() -> Self {
+        BeliefWorld::default()
+    }
+
+    fn frontier(&self) -> Frontier {
+        let inner = self.0.lock().unwrap();
+        Frontier { revision: Revision(format!("r{}", inner.events.len())), cursor: inner.events.len() as u64, tick: 1_000_000 }
+    }
+
+    fn push_event(&self, event_type: &str, subjects: Vec<&str>, payload: Value, visibility: &str) {
+        let mut inner = self.0.lock().unwrap();
+        let (seq, tick) = (inner.events.len() as u64 + 1, inner.tick);
+        inner.events.push(Event {
+            event_id: format!("tiny:ev:{seq}"),
+            source: "tiny:world".into(),
+            sequence: seq,
+            tick: tick,
+            event_type: event_type.into(),
+            actor_id: None,
+            subject_ids: subjects.into_iter().map(str::to_string).collect(),
+            payload,
+            cause_event_ids: Vec::new(),
+            correlation_id: None,
+            visibility: visibility.into(),
+            schema_version: 1,
+        });
+    }
+
+    /// The world publishes an event the kernel's perception rules may turn into observations.
+    fn publish(&self, event_type: &str, subjects: Vec<&str>, payload: Value, visibility: &str) {
+        self.push_event(event_type, subjects, payload, visibility);
+    }
+
+    /// A belief the world held before the kernel knew: the record is written, no event is committed.
+    fn seed(&self, holder: &str, subject: &str, predicate: &str, value: Value, confidence: i64, sources: &[&str]) {
+        let mut inner = self.0.lock().unwrap();
+        let id = format!("belief:{holder}:{subject}:{predicate}");
+        inner.beliefs.insert(
+            id.clone(),
+            Record { id, holder: holder.into(), subject: subject.into(), predicate: predicate.into(), value, confidence, sources: sources.iter().map(|s| s.to_string()).collect() },
+        );
+    }
+
+    /// A world rule revises what the holder believes, as EDICT's `mode: revise` does, and commits it.
+    fn revise(&self, holder: &str, subject: &str, predicate: &str, value: Value, confidence: i64, sources: &[&str]) {
+        self.seed(holder, subject, predicate, value, confidence, sources);
+        let record = self.0.lock().unwrap().beliefs[&format!("belief:{holder}:{subject}:{predicate}")].clone();
+        self.push_event(world::BELIEF_UPDATED, vec![&record.holder, &record.subject], record.to_value(), &world::belief_policy(&record.holder));
+    }
+
+    /// Commits every `core:set_belief` taken since the last commit, as `advance_to` does.
+    fn commit(&self) {
+        let pending = std::mem::take(&mut self.0.lock().unwrap().pending);
+        for (_command_id, p) in pending {
+            let (holder, conf) = (p.get("holder").and_then(Value::as_str).unwrap_or("").to_string(), p.get("confidence").and_then(Value::as_int).unwrap_or(0));
+            let source = p.get("source").and_then(Value::as_str).unwrap_or("self").to_string();
+            let proposition = p.get("proposition").cloned().unwrap_or(Value::Null);
+            let (subject, predicate) = (proposition.get("subject").and_then(Value::as_str).unwrap_or("").to_string(), proposition.get("predicate").and_then(Value::as_str).unwrap_or("").to_string());
+            let id = format!("belief:{holder}:{subject}:{predicate}");
+            let (record, new) = {
+                let mut inner = self.0.lock().unwrap();
+                match inner.beliefs.get_mut(&id) {
+                    Some(b) => {
+                        b.value = proposition.get("value").cloned().unwrap_or(Value::Null);
+                        let known = b.sources.contains(&source);
+                        let combined = if known { b.confidence.max(conf) } else { (b.confidence + (1000 - b.confidence) * conf / 1000).clamp(0, 1000) };
+                        if !known {
+                            b.sources.push(source);
+                        }
+                        b.confidence = combined;
+                        (b.clone(), combined)
+                    }
+                    None => {
+                        let record = Record { id: id.clone(), holder: holder.clone(), subject: subject.clone(), predicate: predicate.clone(), value: proposition.get("value").cloned().unwrap_or(Value::Null), confidence: conf, sources: vec![source] };
+                        inner.beliefs.insert(id.clone(), record.clone());
+                        (record, conf)
+                    }
+                }
+            };
+            let mut payload = record.to_value().as_map().cloned().unwrap_or_default();
+            payload.insert("confidence".into(), new.into());
+            self.push_event(world::BELIEF_UPDATED, vec![&record.holder, &record.subject], Value::Map(payload), &world::belief_policy(&record.holder));
+        }
+    }
+
+    fn submitted(&self) -> Vec<(String, Value)> {
+        self.0.lock().unwrap().submitted.clone()
+    }
+
+    fn refuse(&self) {
+        self.0.lock().unwrap().refuse = true;
+    }
+
+    fn records(&self) -> Vec<Record> {
+        self.0.lock().unwrap().beliefs.values().cloned().collect()
+    }
+}
+
+impl Advance for BeliefWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        self.0.lock().unwrap().tick = target;
+        self.commit();
+        Ok(self.frontier())
+    }
+}
+
+impl Provider for BeliefWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new("tiny:world", "tiny_world", "1");
+        d.authority_scopes = if self.0.lock().unwrap().owns_beliefs { vec![family::BELIEFS.into(), family::FACTS.into()] } else { vec![family::FACTS.into()] };
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+    fn query_at(&self, _f: Option<&Frontier>, q: &Value, o: &Observer) -> Result<ProjectionPage> {
+        match SharedQuery::try_from_value(q)?.expect("a shared query") {
+            // The holder's belief policy scopes the answer: another holder's observer reads nothing.
+            SharedQuery::Beliefs { holder, subject } => Ok(ProjectionPage {
+                frontier: self.frontier(),
+                items: if o.may_read(&world::belief_policy(&holder)) {
+                    self.0.lock().unwrap().beliefs.values().filter(|b| b.holder == holder && subject.as_deref().map_or(true, |s| b.subject == s)).map(Record::to_value).collect()
+                } else {
+                    Vec::new()
+                },
+            }),
+            _ => Ok(ProjectionPage { frontier: self.frontier(), items: vec![] }),
+        }
+    }
+    fn read_events(&self, after: Cursor, limit: usize, o: &Observer) -> Result<nexus::provider::EventPage> {
+        let (events, next_cursor) = {
+            let inner = self.0.lock().unwrap();
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o)).cloned().collect(), inner.events.len() as u64)
+        };
+        Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
+    }
+    fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        let mut inner = self.0.lock().unwrap();
+        inner.submitted.push((intent.operation_id.clone(), intent.parameters.clone()));
+        let rejected = |code: ErrorCode, message: &str| Receipt::rejected(&intent.operation_id, &nexus::NexusError::new(code, message));
+        if intent.action_type != world::SET_BELIEF {
+            return Ok(rejected(ErrorCode::Unsupported, "not taken"));
+        }
+        // A replay resubmits the same id: the world answers from its receipts (NEXUS §9).
+        if let Some(prev) = inner.receipts.get(&intent.operation_id) {
+            return Ok(prev.clone());
+        }
+        let receipt = if inner.refuse {
+            rejected(ErrorCode::NotAuthorised, "refused")
+        } else if intent.parameters.get("holder").and_then(Value::as_str).unwrap_or("").is_empty() || intent.parameters.get("proposition").and_then(Value::as_map).is_none() || intent.parameters.get("confidence").and_then(Value::as_int).is_none() {
+            rejected(ErrorCode::InvalidSchema, "a belief names its holder, its proposition and its confidence")
+        } else {
+            inner.pending.push((intent.operation_id.clone(), intent.parameters.clone()));
+            Receipt::new(&intent.operation_id, Status::Accepted)
+        };
+        inner.receipts.insert(intent.operation_id.clone(), receipt.clone());
+        Ok(receipt)
+    }
+    fn status(&self, operation_id: &str) -> Result<Receipt> {
+        self.0.lock().unwrap().receipts.get(operation_id).cloned().ok_or_else(|| nexus::NexusError::new(ErrorCode::UnknownReference, operation_id))
+    }
+}
+
+/// An actor that is `person:<entity>` in the world.
+fn actor(id: &str, entity: &str) -> AgentRecord {
+    let mut a = AgentRecord::new(id, "trader");
+    a.world_entity = Some(RecordRef::new("tiny:world", "person", entity).unwrap());
+    a
+}
+
+fn running(id: &str) -> AnimusKernel {
+    let mut k = AnimusKernel::new(KernelConfig::new(id, 1));
+    k.start().unwrap();
+    k
+}
+
+/// A kernel with one actor (`agent:a`, `person:a` in the world) beside the beliefs world.
+fn with_world(id: &str) -> (BeliefWorld, AnimusKernel) {
+    let world = BeliefWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new(id, 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    (world, k)
+}
+
+/// Teaches every actor that may see an `example:stock` event how much `market` holds (`amount`), at `confidence`.
+fn stock_rule(confidence: i64) -> PerceptionRule {
+    PerceptionRule {
+        id: "example:stock".into(),
+        event_type: "example:stock".into(),
+        subject: PerceptionSource::Payload("market".into()),
+        predicate: PerceptionSource::Literal("stock".into()),
+        value: PerceptionSource::Payload("amount".into()),
+        confidence,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: Vec::new(),
+    }
+}
+
+/// Teaches every actor that may see an `example:note` event the `text` about the event's subject, as `note`.
+fn note_rule() -> PerceptionRule {
+    PerceptionRule {
+        id: "example:note".into(),
+        event_type: "example:note".into(),
+        subject: PerceptionSource::EventSubject,
+        predicate: PerceptionSource::Literal("note".into()),
+        value: PerceptionSource::Payload("text".into()),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: Vec::new(),
+    }
+}
+
+fn stock_event() -> (String, Vec<&'static str>, Value) {
+    ("example:stock".into(), vec!["market:1"], Value::map([("market", "market:1".into()), ("amount", 120.into())]))
+}
+
+// ------------------------------------------------------------------ who an event may reach (I-06)
+
+/// A `belief:<entity>`-scoped event reaches only that actor; an event under a policy the host granted reaches
+/// only the actor it was granted to; and an actor holding neither never has its perception rules run for the
+/// event, so a hidden value never reaches its decision inputs (I-06, V-005). An agent's observer used to hold no
+/// policy at all, so nothing under any policy but `public` and `witnessed` reached it.
+#[test]
+fn a_scoped_event_reaches_only_the_actor_holding_its_policy() {
+    let world = BeliefWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new("scoped", 1));
+    for (id, entity) in [("agent:a", "a"), ("agent:b", "b"), ("agent:c", "c")] {
+        k.create_agent(actor(id, entity)).unwrap();
+    }
+    k.set_agent_observer_policies("agent:b", BTreeSet::from(["guild:inner".to_string()])).unwrap();
+    k.perception_rules = vec![note_rule()];
+    k.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    world.publish("example:note", vec!["person:a"], Value::map([("text", "own".into())]), &world::belief_policy("person:a"));
+    world.publish("example:note", vec!["person:g"], Value::map([("text", "for the guild".into())]), "guild:inner");
+    world.publish("example:note", vec!["person:x"], Value::map([("text", "out loud".into())]), PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+
+    let note = |agent: &str, subject: &str| k.beliefs[agent].get(subject, "note").clone();
+    assert_eq!(note("agent:a", "person:a"), "own".into(), "its own belief policy is the actor's");
+    assert_eq!(note("agent:b", "person:a"), Value::Unknown, "and nobody else's");
+    assert_eq!(note("agent:c", "person:a"), Value::Unknown);
+    assert_eq!(note("agent:b", "person:g"), "for the guild".into(), "a policy the host granted the actor");
+    assert_eq!(note("agent:a", "person:g"), Value::Unknown, "not an actor it was not granted to");
+    assert_eq!(note("agent:c", "person:g"), Value::Unknown);
+    assert!(k.beliefs["agent:c"].episodes.iter().all(|e| e.subject == "person:x"), "the ungranted actor's sensors never ran for either scoped event (I-06)");
+    for agent in ["agent:a", "agent:b", "agent:c"] {
+        assert_eq!(note(agent, "person:x"), "out loud".into(), "a public event still reaches {agent}");
+    }
+}
+
+/// The policies the host grants an actor are its record's (`AgentRecord::observer_policies`), set with
+/// `set_agent_observer_policies` or given to `agent.create` (the contract and the C ABI); saved in the snapshot;
+/// absent in a snapshot from before, which loads with none.
+#[test]
+fn observer_policies_are_granted_by_the_host_and_saved_with_the_agent() {
+    let mut k = AnimusKernel::new(KernelConfig::new("policies", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    assert!(k.agents["agent:a"].observer_policies.is_empty());
+    let granted = BTreeSet::from(["guild:inner".to_string(), "order:secret".to_string()]);
+    k.set_agent_observer_policies("agent:a", granted.clone()).unwrap();
+    assert_eq!(k.agents["agent:a"].observer_policies, granted);
+    assert_eq!(k.set_agent_observer_policies("agent:nobody", BTreeSet::new()).unwrap_err().code, ErrorCode::UnknownReference);
+
+    // `agent.create` takes an optional `observer_policies` list, through the contract and through the C ABI.
+    let create = |operation_id: &str, agent_id: &str, policies: Option<Vec<&str>>| {
+        let mut parameters = BTreeMap::from([("agent_id".to_string(), agent_id.into()), ("archetype".to_string(), "trader".into())]);
+        if let Some(p) = policies {
+            parameters.insert("observer_policies".to_string(), Value::List(p.into_iter().map(Value::from).collect()));
+        }
+        Intent { operation_id: operation_id.into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::Map(parameters) }
+    };
+    assert_eq!(Provider::submit(&mut k, &create("op:create", "agent:n", Some(vec!["guild:inner"]))).unwrap().status, Status::Completed);
+    assert_eq!(k.agents["agent:n"].observer_policies, BTreeSet::from(["guild:inner".to_string()]));
+    assert_eq!(Provider::submit(&mut k, &create("op:create:plain", "agent:plain", None)).unwrap().status, Status::Completed);
+    assert!(k.agents["agent:plain"].observer_policies.is_empty());
+    unsafe {
+        use animus::abi::{al_buffer_free, al_create, al_poll, al_receive, AlBuffer, AlInstance, AlView, AL_OK};
+        let cfg = br#"{"id":"policies:abi","seed":1}"#;
+        let mut inst: *mut AlInstance = std::ptr::null_mut();
+        assert_eq!(al_create(AlView { data: cfg.as_ptr(), len: cfg.len() }, &mut inst), AL_OK);
+        let msg = br#"{"type":"agent.create","agent_id":"agent:abi","archetype":"trader","observer_policies":["guild:inner","order:secret"]}"#;
+        assert_eq!(al_receive(inst, AlView { data: msg.as_ptr(), len: msg.len() }), AL_OK);
+        let mut polled = AlBuffer { data: std::ptr::null_mut(), len: 0 };
+        assert_eq!(al_poll(inst, &mut polled), AL_OK);
+        al_buffer_free(polled);
+        let kernel = &(*inst).kernel;
+        assert_eq!(kernel.agents["agent:abi"].observer_policies, granted);
+    }
+
+    // Saved with the agent, and restored.
+    let snapshot = k.export_snapshot();
+    let mut restored = AnimusKernel::new(KernelConfig::new("policies", 1));
+    restored.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(restored.agents["agent:a"].observer_policies, granted);
+    assert_eq!(restored.state_hash(), k.state_hash());
+
+    // A snapshot from before the field loads with none, and what it restores writes none back.
+    let Value::Map(mut top) = k.export_snapshot() else { unreachable!() };
+    let written = top.get("body").unwrap().get("state").unwrap().clone();
+    {
+        let Value::Map(body) = top.get_mut("body").unwrap() else { unreachable!() };
+        let Value::Map(state) = body.get_mut("state").unwrap() else { unreachable!() };
+        let Value::Map(agents) = state.get_mut("agents").unwrap() else { unreachable!() };
+        for id in ["agent:a", "agent:n"] {
+            let Value::Map(a) = agents.get_mut(id).unwrap() else { unreachable!() };
+            a.remove("observer_policies");
+        }
+    }
+    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let mut old = AnimusKernel::new(KernelConfig::new("policies", 1));
+    old.restore_snapshot(&Value::Map(top)).unwrap();
+    for id in ["agent:a", "agent:n"] {
+        assert!(old.agents[id].observer_policies.is_empty(), "{id}: a snapshot from before grants nothing");
+        assert!(old.agents[id].to_value().get("observer_policies").is_none(), "{id}: and none is written back");
+    }
+    assert_ne!(nexus::json::hash(&written), old.state_hash(), "a granted policy is part of the state");
+}

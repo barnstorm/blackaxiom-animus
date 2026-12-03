@@ -232,7 +232,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     // What `al_receive` accepts.
     let create = v.get(Action, "agent.create").unwrap();
     let parameters: Vec<&str> = create.definition.get("parameters").and_then(Value::as_list).unwrap().iter().filter_map(|p| p.get("name").and_then(Value::as_str)).collect();
-    assert_eq!(parameters, ["agent_id", "archetype"]);
+    assert_eq!(parameters, ["agent_id", "archetype", "observer_policies"]);
     assert_eq!(v.of_kind(Action).count(), 1);
 
     // The facts the kernel itself supplies or teaches: where the agent is, the reference sensor's `open`, and

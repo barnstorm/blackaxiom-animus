@@ -105,6 +105,10 @@ pub struct AgentRecord {
     pub capabilities: BTreeSet<String>,
     pub preferences: BTreeMap<String, i64>,
     pub memberships: BTreeSet<String>,
+    /// Observer policies the host granted the actor, besides its own `belief:<entity>` policy: the policies an
+    /// event may be scoped to for it to reach the actor (I-06). Saved with the agent; a snapshot from before
+    /// grants none.
+    pub observer_policies: BTreeSet<String>,
     pub current_goal: Option<String>,
     pub goal_since_tick: Tick,
     pub active_intents: Vec<String>,
@@ -132,6 +136,7 @@ impl AgentRecord {
             capabilities: BTreeSet::new(),
             preferences: BTreeMap::new(),
             memberships: BTreeSet::new(),
+            observer_policies: BTreeSet::new(),
             current_goal: None,
             goal_since_tick: 0,
             active_intents: Vec::new(),
@@ -154,6 +159,9 @@ impl AgentRecord {
         if let Value::Map(m) = &mut v {
             if let Some(entity) = &self.world_entity {
                 m.insert("world_entity".into(), entity.to_value());
+            }
+            if !self.observer_policies.is_empty() {
+                m.insert("observer_policies".into(), Value::List(self.observer_policies.iter().map(|s| s.as_str().into()).collect()));
             }
             if let Some(l) = lifecycle {
                 m.insert("lifecycle".into(), l.into());

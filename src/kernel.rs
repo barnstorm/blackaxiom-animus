@@ -225,12 +225,22 @@ fn subject_of(ev: &nexus::Event) -> String {
     ev.subject_ids.first().cloned().or_else(|| ev.actor_id.clone()).unwrap_or_default()
 }
 
+/// The observer policies an actor holds (I-06): its own belief policy (`belief:<entity>`, under which the world
+/// scopes its beliefs) and whatever the host granted it (`AgentRecord::observer_policies`).
+fn policies_of(agent: &AgentRecord) -> Vec<String> {
+    let mut policies = vec![world::belief_policy(&agent.entity_id())];
+    policies.extend(agent.observer_policies.iter().cloned());
+    policies
+}
+
 /// Whether an actor may see an event: NEXUS's one rule (`event_readable`), asked for the actor's agent id and
 /// for its world entity. A public event is readable by every observer; a witnessed one by the observers it
-/// names under `witnesses`; one under any other policy by an observer holding that policy, which an agent
-/// never does.
-fn may_see(ev: &nexus::Event, agent_id: &str, entity: &str) -> bool {
-    event_readable(ev, &nexus::Observer::scoped(agent_id, &[])) || event_readable(ev, &nexus::Observer::scoped(entity, &[]))
+/// names under `witnesses`; one under any other policy by an observer holding that policy. An actor's observer
+/// holds its own `belief:<entity>` policy and the policies the host granted it, and nothing else (`policies_of`).
+fn may_see(ev: &nexus::Event, agent_id: &str, agent: &AgentRecord) -> bool {
+    let policies = policies_of(agent);
+    let held: Vec<&str> = policies.iter().map(String::as_str).collect();
+    event_readable(ev, &nexus::Observer::scoped(agent_id, &held)) || event_readable(ev, &nexus::Observer::scoped(&agent.entity_id(), &held))
 }
 
 /// Default ticks before an agent retries an action that failed on the same targets.
@@ -766,6 +776,18 @@ impl AnimusKernel {
         Ok(())
     }
 
+    /// Grants an actor the observer policies the host lets it read besides its own beliefs and what is public
+    /// or witnessed (I-06): an event under one of them reaches the actor, as one under `belief:<entity>` does.
+    /// The list replaces what it held.
+    pub fn set_agent_observer_policies(&mut self, agent_id: &str, policies: BTreeSet<String>) -> Result<()> {
+        let a = self
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
+        a.observer_policies = policies;
+        Ok(())
+    }
+
     pub fn retire_agent(&mut self, agent_id: &str) -> Result<()> {
         let a = self
             .agents
@@ -832,7 +854,7 @@ impl AnimusKernel {
         let visible: Vec<String> = self
             .agents
             .iter()
-            .filter(|(id, a)| may_see(ev, id, &a.entity_id()))
+            .filter(|(id, a)| may_see(ev, id, a))
             .filter(|(id, _)| !public || self.hears_broadcasts(id))
             .map(|(id, _)| id.clone())
             .collect();
@@ -886,7 +908,7 @@ impl AnimusKernel {
         let written: Vec<(String, String)> = self
             .agents
             .iter()
-            .filter(|(id, a)| a.entity_id() == *from && may_see(ev, id, from))
+            .filter(|(id, a)| a.entity_id() == *from && may_see(ev, id, a))
             .map(|(id, _)| (id.clone(), format!("{to}.{dimension}")))
             .collect();
         for (id, key) in written {
@@ -913,7 +935,7 @@ impl AnimusKernel {
         let written: Vec<String> = self
             .agents
             .iter()
-            .filter(|(id, a)| a.entity_id() == *individual && may_see(ev, id, individual))
+            .filter(|(id, a)| a.entity_id() == *individual && may_see(ev, id, a))
             .map(|(id, _)| id.clone())
             .collect();
         for id in written {
@@ -949,7 +971,7 @@ impl AnimusKernel {
         let written: Vec<String> = self
             .agents
             .iter()
-            .filter(|(id, a)| !subject.is_empty() && a.entity_id() == subject && may_see(ev, id, &subject))
+            .filter(|(id, a)| !subject.is_empty() && a.entity_id() == subject && may_see(ev, id, a))
             .map(|(id, _)| id.clone())
             .collect();
         for id in written {
@@ -1707,6 +1729,8 @@ impl AnimusKernel {
                 let names = |k: &str| -> BTreeSet<String> { av.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
                 a.capabilities = names("capabilities");
                 a.memberships = names("memberships");
+                // A snapshot from before the host could grant policies grants none.
+                a.observer_policies = names("observer_policies");
                 a.preferences = av.get("preferences").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
                 a.lifecycle = match av.get("lifecycle").and_then(Value::as_str) {
                     Some("suspended") => AgentLifecycle::Suspended,
@@ -1917,7 +1941,10 @@ impl nexus::Provider for AnimusKernel {
         if intent.action_type == crate::vocabulary::message::AGENT_CREATE {
             let id = req_str(&intent.parameters, crate::vocabulary::message::AGENT_ID)?;
             let archetype = intent.parameters.get(crate::vocabulary::message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
-            match self.create_agent(AgentRecord::new(&id, archetype)) {
+            let mut record = AgentRecord::new(&id, archetype);
+            // The observer policies the host grants the actor (I-06), when the message names any.
+            record.observer_policies = intent.parameters.get(crate::vocabulary::message::OBSERVER_POLICIES).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            match self.create_agent(record) {
                 Err(e) => {
                     r.code = Some(e.code);
                     r.message = e.message;

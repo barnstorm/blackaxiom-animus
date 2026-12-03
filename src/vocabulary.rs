@@ -88,6 +88,25 @@ pub mod world {
     /// The action that sets one dimension of the relationship from one entity to another. Parameters:
     /// `from`, `to`, `dimension` and `value` (addendum A8: the kernel asks, the world changes).
     pub const SET_DIMENSION: &str = "core:set_dimension";
+    /// The action that records what a holder believes (NEXUS §7: persistent beliefs are the world's in the
+    /// integrated profile, with authorised updates from agency; addendum A3, A11). Parameters: `holder` (a world
+    /// individual), `proposition` (`{subject, predicate, value}`, what the holder asserts in its own words) or
+    /// `fact` (a world record the belief is about), `confidence` (0..=1000), and optionally `source` and
+    /// `channel` (where the holder learned it).
+    pub const SET_BELIEF: &str = "core:set_belief";
+    /// The event a world commits when a holder's belief changes, as `core:set_belief` commits it. The holder
+    /// and what the belief is about are its subjects, in that order; the payload holds `id`, `holder`,
+    /// `subject`, `predicate`, `value`, `confidence` and, when the world says so, `sources` and `fact`. Its
+    /// visibility is the holder's own belief policy ([`belief_policy`]), so only the holder reads it.
+    pub const BELIEF_UPDATED: &str = "belief.updated";
+    /// The observer policy a world scopes a holder's beliefs to begins with this; the rest is the holder
+    /// ([`belief_policy`]). An actor's observer holds its own, and whatever else the host granted it (I-06).
+    pub const BELIEF_POLICY_PREFIX: &str = "belief:";
+    /// The observer policy under which only `holder` reads what it believes: the policy of its `belief.updated`
+    /// events and of the answer to `SharedQuery::Beliefs`.
+    pub fn belief_policy(holder: &str) -> String {
+        format!("{BELIEF_POLICY_PREFIX}{holder}")
+    }
     /// The event a world commits when a relationship dimension changes. The two parties are its subjects, in
     /// the order `from`, `to`; the payload holds `dimension` and `value`.
     pub const RELATIONSHIP_DIMENSION_CHANGED: &str = "relationship.dimension_changed";
@@ -120,6 +139,7 @@ pub mod message {
     pub const AGENT_CREATED: &str = "agent.created";
     pub const AGENT_ID: &str = "agent_id";
     pub const ARCHETYPE: &str = "archetype";
+    pub const OBSERVER_POLICIES: &str = "observer_policies";
 }
 
 fn field(name: &str, kind: &str) -> Value {
@@ -157,7 +177,15 @@ pub fn builtin_vocabulary() -> Vocabulary {
     define(
         SymbolKind::Action,
         message::AGENT_CREATE,
-        Value::map([("parameters", Value::List(vec![field(message::AGENT_ID, "string"), Value::map([("name", message::ARCHETYPE.into()), ("type", "string".into()), ("optional", true.into())])]))]),
+        Value::map([(
+            "parameters",
+            Value::List(vec![
+                field(message::AGENT_ID, "string"),
+                Value::map([("name", message::ARCHETYPE.into()), ("type", "string".into()), ("optional", true.into())]),
+                // What the host lets the actor read besides its own beliefs and what is public or witnessed (I-06).
+                Value::map([("name", message::OBSERVER_POLICIES.into()), ("type", "list".into()), ("optional", true.into())]),
+            ]),
+        )]),
     );
     define(SymbolKind::Event, message::AGENT_CREATED, Value::map([("fields", Value::List(vec![field(message::AGENT_ID, "string")]))]));
 

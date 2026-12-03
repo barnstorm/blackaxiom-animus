@@ -194,7 +194,14 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
         if mtype == message::AGENT_CREATE {
             let id = nexus::message::req_str(&v, message::AGENT_ID)?;
             let arch = v.get(message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
-            (*i).kernel.create_agent(AgentRecord::new(&id, arch))?;
+            let mut record = AgentRecord::new(&id, arch);
+            // The observer policies the host grants the actor (I-06), when the message names any.
+            record.observer_policies = v
+                .get(message::OBSERVER_POLICIES)
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            (*i).kernel.create_agent(record)?;
             (*i).outbox.push_back(json::encode(&Value::map([("type", message::AGENT_CREATED.into()), (message::AGENT_ID, id.as_str().into())])));
         }
         Ok(())
