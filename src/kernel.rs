@@ -6,7 +6,7 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
+use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::fidelity::FidelityManager;
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
@@ -857,7 +857,7 @@ impl AnimusKernel {
 
     /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
     /// each actor's projections from it when it is the world committing a change to that actor's own
-    /// relationships, memberships or capabilities (addendum A3, A5.1, A8; AUTH-005).
+    /// relationships, memberships, capabilities or beliefs (addendum A3, A5.1, A8, A11; AUTH-005).
     ///
     /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
     /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
@@ -865,6 +865,7 @@ impl AnimusKernel {
         self.project_relationship(ev);
         self.project_membership(ev);
         self.project_capability(ev);
+        self.project_belief(ev);
         // Visibility bounds every sensor (V-005): only existing agents the event may reach.
         let public = ev.visibility == PUBLIC_POLICY;
         let visible: Vec<String> = self
@@ -999,6 +1000,67 @@ impl AnimusKernel {
                 }
             }
             self.record_event(&id, event::CAPABILITY_PROJECTED, &action, reason);
+        }
+    }
+
+    /// Writes an actor's belief from the world's committed record: `belief.updated`, which is what
+    /// `core:set_belief` commits (addendum A11: when the world owns a belief, the local projection is updated
+    /// from the committed record). The holder and what the belief is about are the subjects; the payload holds
+    /// `holder`, `subject`, `predicate`, `value` and `confidence`, and `sources` when the world says them. For
+    /// the actor that is the holder, and that may see the event, the belief is the world's: value, confidence,
+    /// sources (when given; else what the actor had), the tick, and not inferred. Nothing is estimated and
+    /// nothing is guessed: an event that does not say what the belief now is writes nothing, and another
+    /// holder's belief is not the actor's.
+    fn project_belief(&mut self, ev: &nexus::Event) {
+        if ev.event_type != world::BELIEF_UPDATED {
+            return;
+        }
+        let text = |k: &str| ev.payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let (holder, subject, predicate) = match (text("holder"), text("subject"), text("predicate")) {
+            (Some(h), Some(s), Some(p)) => (h, s, p),
+            _ => return,
+        };
+        let Some(value) = ev.payload.get("value").filter(|v| **v != Value::Null).cloned() else { return };
+        let Some(confidence) = ev.payload.get("confidence").and_then(Value::as_int) else { return };
+        let sources = ev.payload.get("sources").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<BTreeSet<_>>());
+        let (confidence, tick) = (confidence.clamp(0, 1000), ev.tick);
+        let fact_key = format!("{subject}.{predicate}");
+        let written: Vec<String> = self.agents.iter().filter(|(id, a)| a.entity_id() == holder && may_see(ev, id, a)).map(|(id, _)| id.clone()).collect();
+        for id in written {
+            let key = (subject.clone(), predicate.clone());
+            let mut changed = false;
+            if let Some(bs) = self.beliefs.get_mut(&id) {
+                match bs.beliefs.get_mut(&key) {
+                    Some(b) => {
+                        changed = b.value != value;
+                        b.value = value.clone();
+                        b.confidence = confidence;
+                        if let Some(s) = &sources {
+                            b.sources = s.clone();
+                        }
+                        b.updated_tick = tick;
+                        b.inferred = false;
+                    }
+                    None => {
+                        bs.beliefs.insert(
+                            key,
+                            Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources: sources.clone().unwrap_or_default(), updated_tick: tick, expiry_tick: None, inferred: false, evidence: Value::map([("event", ev.event_id.as_str().into())]) },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            // A changed value is a changed fact (spec 10.3); any word from the world moves what the actor's
+            // utility reads, so it is a decision event (spec 13).
+            if changed {
+                if let Some(plan) = self.plans.get_mut(&id) {
+                    plan.notify_fact_changed(&fact_key);
+                }
+            }
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.next_decision_tick = a.next_decision_tick.min(self.tick);
+            }
+            self.record_event(&id, event::BELIEF_PROJECTED, &fact_key, if changed { "CHANGED" } else { "CONFIRMED" });
         }
     }
 

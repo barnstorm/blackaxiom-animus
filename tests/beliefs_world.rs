@@ -16,7 +16,7 @@ use animus::vocabulary::{event, world};
 use animus::world_provider::ReferenceGraphWorld;
 use nexus::ownership::family;
 use nexus::provider::{event_readable, ProjectionPage, PUBLIC_POLICY};
-use nexus::{cap, Advance, Cursor, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
+use nexus::{cap, Advance, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -175,6 +175,15 @@ impl BeliefWorld {
 
     fn records(&self) -> Vec<Record> {
         self.0.lock().unwrap().beliefs.values().cloned().collect()
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap().events.clone()
+    }
+
+    /// The world commits an event as the test wrote it.
+    fn push(&self, event: Event) {
+        self.0.lock().unwrap().events.push(event);
     }
 }
 
@@ -568,3 +577,109 @@ fn an_inferred_belief_is_put_to_the_world_with_the_rule_as_its_source() {
     k.step(2, 100).unwrap();
     assert_eq!(world.submitted().len(), 2, "the same inference on the same evidence puts nothing");
 }
+
+// ----------------------------------------------- the world's committed belief is the actor's (A11)
+
+fn held(k: &AnimusKernel, subject: &str, predicate: &str) -> animus::Belief {
+    k.beliefs["agent:a"].beliefs[&(subject.to_string(), predicate.to_string())].clone()
+}
+
+/// What the world commits about the holder rewrites the actor's belief (addendum A11): the value, the confidence
+/// the world combined (850: a rumour at 500 corroborated by the actor's own sighting at 700), the sources, the
+/// tick, and not inferred. The actor's own store does not move before the world commits. A belief the actor
+/// never observed is taken up as the world has it; another holder's is not the actor's; one the actor may not
+/// see, or that does not say what the belief now is, writes nothing.
+#[test]
+fn the_worlds_committed_belief_rewrites_the_actors_confidence_and_sources() {
+    let (mut world, mut k) = with_world("corroborated");
+    k.perception_rules.push(stock_rule(700));
+    // The world already holds the belief, heard of at 500 from a rumour.
+    world.seed("person:a", "market:1", "stock", 120.into(), 500, &["rumour"]);
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!((held(&k, "market:1", "stock").confidence, held(&k, "market:1", "stock").sources.clone()), (700, BTreeSet::from(["tiny:world".to_string()])), "before the world speaks, the actor's own sighting");
+    k.agents.get_mut("agent:a").unwrap().next_decision_tick = 50;
+
+    // The world commits: the sighting corroborates the rumour to 850, and says so under the holder's policy.
+    Advance::advance_to(&mut world, 1, 100).unwrap();
+    assert_eq!(world.records()[0].confidence, 850);
+    // The committed event, after the public one the actor saw.
+    let committed = world.events();
+    assert_eq!(committed[0].visibility, PUBLIC_POLICY);
+    assert_eq!((committed[1].event_type.as_str(), committed[1].visibility.as_str(), committed[1].subject_ids.clone()), (world::BELIEF_UPDATED, world::belief_policy("person:a").as_str(), vec!["person:a".to_string(), "market:1".to_string()]));
+    k.step(2, 100).unwrap();
+    let b = held(&k, "market:1", "stock");
+    assert_eq!(b.value, 120.into());
+    assert_eq!(b.confidence, 850, "the world's word is final (A11)");
+    assert_eq!(b.sources, BTreeSet::from(["rumour".to_string(), "tiny:world".to_string()]));
+    assert_eq!((b.updated_tick, b.inferred), (1, false));
+    assert!(k.filter_events(Some("agent:a"), Some(event::BELIEF_PROJECTED)).iter().any(|e| e.correlation_id == "market:1.stock" && e.reason_code == "CONFIRMED"), "the projection is logged (spec 19): the value held, the word is the world's");
+    assert!(k.agents["agent:a"].next_decision_tick < 50, "a changed belief is a decision event (spec 13)");
+
+    // A belief the actor never observed, which a world rule revises for the holder at tick 3: taken up as the
+    // world has it, with the world's tick.
+    Advance::advance_to(&mut world, 3, 100).unwrap();
+    world.revise("person:a", "market:2", "stock", 50.into(), 900, &["ledger"]);
+    k.step(3, 100).unwrap();
+    let b = held(&k, "market:2", "stock");
+    assert_eq!((b.value, b.confidence, b.sources, b.updated_tick), (50.into(), 900, BTreeSet::from(["ledger".to_string()]), 3));
+    assert!(k.filter_events(Some("agent:a"), Some(event::BELIEF_PROJECTED)).iter().any(|e| e.correlation_id == "market:2.stock" && e.reason_code == "CHANGED"));
+
+    // Another holder's belief is not this actor's.
+    world.revise("person:z", "market:3", "stock", 7.into(), 100, &["gossip"]);
+    k.step(4, 100).unwrap();
+    assert!(k.beliefs["agent:a"].get("market:3", "stock").clone() == Value::Unknown);
+
+    // One the actor may not see writes nothing: the same content under a policy nobody granted.
+    let mut sealed = world.events().last().unwrap().clone();
+    sealed.event_id = "tiny:ev:sealed".into();
+    sealed.sequence = world.events().len() as u64 + 1;
+    sealed.tick = 5;
+    sealed.subject_ids = vec!["person:a".into(), "market:1".into()];
+    sealed.payload = Value::map([("id", "belief:person:a:market:1:stock".into()), ("holder", "person:a".into()), ("subject", "market:1".into()), ("predicate", "stock".into()), ("value", 1.into()), ("confidence", 100.into()), ("sources", Value::List(vec!["sealed".into()]))]);
+    sealed.visibility = "sealed".into();
+    let mut silent = sealed.clone();
+    world.push(sealed);
+    k.step(5, 100).unwrap();
+    assert_eq!((held(&k, "market:1", "stock").value.clone(), held(&k, "market:1", "stock").confidence), (120.into(), 850));
+
+    // One that does not say what the belief now is writes nothing.
+    silent.event_id = "tiny:ev:silent".into();
+    silent.sequence = world.events().len() as u64 + 1;
+    silent.tick = 6;
+    silent.visibility = world::belief_policy("person:a");
+    silent.payload = Value::map([("id", "belief:person:a:market:1:stock".into()), ("holder", "person:a".into()), ("subject", "market:1".into()), ("predicate", "stock".into())]);
+    world.push(silent);
+    k.step(6, 100).unwrap();
+    assert_eq!((held(&k, "market:1", "stock").value.clone(), held(&k, "market:1", "stock").confidence), (120.into(), 850));
+}
+
+/// In the same-tick profile, without a world of its own, the projection is written from the events the
+/// composition delivers at B4, as the other projections are.
+#[test]
+fn in_the_same_tick_profile_the_projection_is_written_from_the_delivered_events() {
+    let mut k = AnimusKernel::new(KernelConfig::new("same_tick", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    assert!(k.provider_mut("tiny:world").is_none(), "no world of its own");
+    let ev = Event {
+        event_id: "edict:ev:1".into(),
+        source: "edict:world".into(),
+        sequence: 1,
+        tick: 1,
+        event_type: world::BELIEF_UPDATED.into(),
+        actor_id: None,
+        subject_ids: vec!["person:a".into(), "market:1".into()],
+        payload: Value::map([("id", "belief:person:a:market:1:stock".into()), ("holder", "person:a".into()), ("subject", "market:1".into()), ("predicate", "stock".into()), ("value", 40.into()), ("confidence", 650.into()), ("fact", "market:1".into())]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: world::belief_policy("person:a"),
+        schema_version: 1,
+    };
+    DecisionCollector::observe_events(&mut k, &[ev]).unwrap();
+    assert_eq!(held(&k, "market:1", "stock").confidence, 650);
+    // The payload of EDICT today carries no sources: the actor keeps what it had, and the rest is the world's.
+    assert!(held(&k, "market:1", "stock").sources.is_empty());
+}
+
