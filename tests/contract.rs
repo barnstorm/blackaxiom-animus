@@ -16,11 +16,16 @@ struct TinyWorld {
     events: Vec<Event>,
     facts: Vec<nexus::Fact>,
     submitted: Vec<String>,
+    /// Every intent the world was given, as it came.
+    intents: Vec<Intent>,
+    /// An intent the world commits inside each `advance_to`, as a world resolving work in its tick does: the
+    /// journal grows between B2 and B4.
+    commits_on_advance: Option<Intent>,
 }
 
 impl TinyWorld {
     fn new() -> Self {
-        TinyWorld { tick: 0, rev: 0, events: Vec::new(), facts: Vec::new(), submitted: Vec::new() }
+        TinyWorld { tick: 0, rev: 0, events: Vec::new(), facts: Vec::new(), submitted: Vec::new(), intents: Vec::new(), commits_on_advance: None }
     }
     fn frontier(&self) -> Frontier {
         Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
@@ -52,6 +57,7 @@ impl Provider for TinyWorld {
     }
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
         self.rev += 1;
+        self.intents.push(intent.clone());
         let seq = (self.events.len() + 1) as u64;
         self.events.push(Event {
             event_id: format!("tiny:ev:{seq}"),
@@ -77,6 +83,9 @@ impl Provider for TinyWorld {
 
 impl Advance for TinyWorld {
     fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        if let Some(i) = self.commits_on_advance.clone() {
+            let _ = self.submit(&i);
+        }
         self.tick = target;
         self.rev += 1;
         Ok(self.frontier())
@@ -139,7 +148,9 @@ fn committed_world_events_address_the_bound_actor_after_restore() {
     assert_eq!(restored.beliefs["agent:bystander"].get("person:listener", "heard"), &Value::Unknown);
     assert!(world.events[0].payload.get("agents").is_none());
 
-    // Learning the local actor's identity must not grant access to a restricted event.
+    // Learning the local actor's identity must not grant access to a restricted event. It is a new committed
+    // event (sequence 2), not the one already delivered: each is applied once per scope (NEXUS §10).
+    world.events[0].sequence = 2;
     world.events[0].visibility = "restricted".into();
     world.events[0].payload = Value::map([("recipient", "person:listener".into()), ("message", "private".into())]);
     DecisionCollector::observe_events(&mut restored, &world.events).unwrap();
@@ -345,3 +356,66 @@ fn reference_world_restricted_events_are_witnessed_nexus_events() {
     assert_eq!(e.visibility, PUBLIC_POLICY);
     assert!(e.witnesses().is_empty());
 }
+// ---------------------------------------------------------------- committed events, once per scope (NEXUS §10)
+
+/// NEXUS §10: each committed event is applied once per consumer scope. A kernel with no world of its own reads the
+/// world's journal at B2 through its own cursor (the phase view carries the journal up to the phase) and the
+/// composition hands it the journal page again at B4. Only what lies after the kernel's cursor is new at B4: the
+/// events B2 already carried are not perceived twice, and the kernel's cursor ends where the composition's is.
+#[test]
+fn committed_events_reach_the_kernel_once_per_scope_through_the_composition() {
+    use animus::{AgentRecord, PerceptionRecipients, PerceptionRule, PerceptionSource};
+
+    let mut kernel = running_kernel("once");
+    let mut record = AgentRecord::new("agent:reader", "default");
+    record.world_entity = Some(nexus::RecordRef::new("tiny:world", "person", "reader").unwrap());
+    kernel.create_agent(record).unwrap();
+    // The agent remembers every event it may see: one episode per event.
+    kernel.perception_rules.push(PerceptionRule {
+        id: "example:news".into(),
+        event_type: "*".into(),
+        subject: PerceptionSource::EventSubject,
+        predicate: PerceptionSource::Literal("news".into()),
+        value: PerceptionSource::Payload("note".into()),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: Vec::new(),
+    });
+    let news = |op: &str, note: &str| Intent {
+        operation_id: op.into(),
+        issuer_id: "tiny:world".into(),
+        actor_ref: Some("person:reader".into()),
+        action_type: "example:news".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revision: None,
+        execution_epoch: None,
+        parameters: Value::map([("note", note.into())]),
+    };
+    // One event is committed before the tick, so the view at B2 already returns it; the world commits a second
+    // inside its advance at B3, so the page at B4 holds both.
+    let mut world = TinyWorld::new();
+    world.submit(&news("example:news:1", "first")).unwrap();
+    world.commits_on_advance = Some(news("example:news:2", "second"));
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:once".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:once", &slots, &[&world]).unwrap();
+    let obs = Observer::unrestricted("coord");
+    let rep = comp.step_tick(&mut world, Some(&mut kernel), None, &obs, 1, 100).unwrap();
+    assert_eq!(rep.world_events.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2], "the composition's page at B4 carries the whole journal, as before");
+
+    // What B4 perceived waits in the queue for the kernel's next cycle (spec 5.3, steps 3 and 4).
+    kernel.step(2, 100).unwrap();
+    let episodes: Vec<&str> = kernel.beliefs["agent:reader"].episodes.iter().map(|o| o.value.as_str().expect("text")).collect();
+    assert_eq!(episodes, vec!["first", "second"], "each committed event is perceived once: the first at B2, the second at B4");
+
+    // The kernel's cursor for the composition's world is where the composition's own is (its checkpoint, and the
+    // frontier the tick report published), and nothing is left unread.
+    let cursor = |k: &AnimusKernel| k.export_snapshot().get("body").and_then(|b| b.get("state")).and_then(|s| s.get("provider_cursors")).and_then(|c| c.get("nexus")).and_then(Value::as_int).expect("the kernel keeps a cursor for the composition's world");
+    let at = cursor(&kernel);
+    assert_eq!(Some(at), comp.checkpoint().get("payload").and_then(|p| p.get("world_cursor")).and_then(Value::as_int), "the kernel's cursor is the composition's");
+    assert_eq!(Some(at), rep.world_frontier.as_ref().map(|f| f.cursor as i64), "and the frontier the tick report published");
+    assert!(world.read_events(at as u64, 10, &obs).unwrap().events.is_empty(), "the next read after the kernel's cursor is empty");
+}
+

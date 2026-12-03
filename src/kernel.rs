@@ -2342,11 +2342,22 @@ impl nexus::DecisionCollector for AnimusKernel {
 
     /// Delivers committed world events (B4). A kernel with its own world has already polled them; otherwise
     /// they go through the perception rules like polled events.
+    ///
+    /// Each committed event is applied once per scope (NEXUS §10). Without a world of its own, the kernel read
+    /// the world's journal through its own cursor at B2 (`collect_decisions`: the phase view carries the journal
+    /// up to the phase), and the composition hands it the journal page again here. Only the events after that
+    /// cursor are new: the rest were perceived already, and perceiving them again would write every episode
+    /// twice. The cursor moves to the greatest sequence applied.
     fn observe_events(&mut self, events: &[nexus::Event]) -> Result<()> {
         if !self.providers.is_empty() {
             return Ok(());
         }
-        self.perceive_nexus_events(events, self.tick);
+        let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
+        let fresh: Vec<nexus::Event> = events.iter().filter(|e| e.sequence > cursor).cloned().collect();
+        if let Some(last) = fresh.iter().map(|e| e.sequence).max() {
+            self.provider_cursors.insert("nexus".into(), last);
+        }
+        self.perceive_nexus_events(&fresh, self.tick);
         Ok(())
     }
 
