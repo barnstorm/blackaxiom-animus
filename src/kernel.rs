@@ -744,7 +744,14 @@ impl AnimusKernel {
             let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
             self.provider_cursors.insert(info.id.clone(), cursor);
         }
-        self.providers.insert(info.id, provider);
+        // A world that owns beliefs holds the actors' beliefs already: they are taken up beside the stream the
+        // cursor resumes (spec 6.3).
+        let takes_beliefs = provider.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS);
+        self.providers.insert(info.id.clone(), provider);
+        if takes_beliefs {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_beliefs(&info.id, agents);
+        }
         Ok(())
     }
 
@@ -788,7 +795,14 @@ impl AnimusKernel {
         let id = agent.agent_id.clone();
         self.fidelity.grant_lease(&id, "executor:default");
         self.beliefs.insert(id.clone(), BeliefStore::new(64));
-        self.agents.insert(id, agent);
+        let has_entity = agent.world_entity.is_some();
+        self.agents.insert(id.clone(), agent);
+        // What the world already holds of the actor's beliefs is taken up, when a world that owns them is present.
+        if has_entity {
+            if let Some(pid) = self.beliefs_provider().map(str::to_string) {
+                self.take_up_beliefs(&pid, vec![id]);
+            }
+        }
         Ok(())
     }
 
@@ -1027,40 +1041,86 @@ impl AnimusKernel {
         let fact_key = format!("{subject}.{predicate}");
         let written: Vec<String> = self.agents.iter().filter(|(id, a)| a.entity_id() == holder && may_see(ev, id, a)).map(|(id, _)| id.clone()).collect();
         for id in written {
-            let key = (subject.clone(), predicate.clone());
-            let mut changed = false;
-            if let Some(bs) = self.beliefs.get_mut(&id) {
-                match bs.beliefs.get_mut(&key) {
-                    Some(b) => {
-                        changed = b.value != value;
-                        b.value = value.clone();
-                        b.confidence = confidence;
-                        if let Some(s) = &sources {
-                            b.sources = s.clone();
-                        }
-                        b.updated_tick = tick;
-                        b.inferred = false;
-                    }
-                    None => {
-                        bs.beliefs.insert(
-                            key,
-                            Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources: sources.clone().unwrap_or_default(), updated_tick: tick, expiry_tick: None, inferred: false, evidence: Value::map([("event", ev.event_id.as_str().into())]) },
-                        );
-                        changed = true;
-                    }
-                }
-            }
-            // A changed value is a changed fact (spec 10.3); any word from the world moves what the actor's
-            // utility reads, so it is a decision event (spec 13).
-            if changed {
-                if let Some(plan) = self.plans.get_mut(&id) {
-                    plan.notify_fact_changed(&fact_key);
-                }
-            }
-            if let Some(a) = self.agents.get_mut(&id) {
-                a.next_decision_tick = a.next_decision_tick.min(self.tick);
-            }
+            let belief = Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources: sources.clone().unwrap_or_default(), updated_tick: tick, expiry_tick: None, inferred: false, evidence: Value::map([("event", ev.event_id.as_str().into())]) };
+            let changed = self.write_belief(&id, belief, sources.clone());
             self.record_event(&id, event::BELIEF_PROJECTED, &fact_key, if changed { "CHANGED" } else { "CONFIRMED" });
+        }
+    }
+
+    /// Writes one belief of `agent_id` as the world has it, and marks what rests on it: a changed value marks
+    /// the actor's plan for validation (spec 10.3), and any word from the world moves what the actor's utility
+    /// reads, so it is a decision event (spec 13). `sources`, when given, replace what the actor had; else they
+    /// are kept (a world whose event does not say them). Returns whether the value changed.
+    fn write_belief(&mut self, agent_id: &str, belief: Belief, sources: Option<BTreeSet<String>>) -> bool {
+        let fact_key = format!("{}.{}", belief.subject, belief.predicate);
+        let key = (belief.subject.clone(), belief.predicate.clone());
+        let mut changed = false;
+        if let Some(bs) = self.beliefs.get_mut(agent_id) {
+            match bs.beliefs.get_mut(&key) {
+                Some(b) => {
+                    changed = b.value != belief.value;
+                    b.value = belief.value;
+                    b.confidence = belief.confidence;
+                    if let Some(s) = sources {
+                        b.sources = s;
+                    }
+                    b.updated_tick = belief.updated_tick;
+                    b.inferred = false;
+                }
+                None => {
+                    bs.beliefs.insert(key, belief);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Some(plan) = self.plans.get_mut(agent_id) {
+                plan.notify_fact_changed(&fact_key);
+            }
+        }
+        if let Some(a) = self.agents.get_mut(agent_id) {
+            a.next_decision_tick = a.next_decision_tick.min(self.tick);
+        }
+        changed
+    }
+
+    /// Takes up the beliefs the world holds for each of `agent_ids`, from its answer to `SharedQuery::Beliefs`
+    /// (spec 6.3: a snapshot is taken up beside the event stream; addendum A11). Done when a world that owns
+    /// beliefs is registered, when an actor is created while one is registered, and on a restore with one
+    /// present. The world scopes its answer to the holder's belief policy: where the kernel's observer may not
+    /// read it, it is empty and nothing is written. A belief the actor holds that the world does not list stays:
+    /// the world said nothing about it. Nothing is put to the world, and nothing is logged: this is where the
+    /// stream starts, not a change the stream carries.
+    fn take_up_beliefs(&mut self, provider_id: &str, agent_ids: Vec<String>) {
+        if self.beliefs_provider() != Some(provider_id) {
+            return;
+        }
+        for agent_id in agent_ids {
+            let Some(entity) = self.agents.get(&agent_id).filter(|a| a.world_entity.is_some()).map(AgentRecord::entity_id) else { continue };
+            let Ok(answer) = self
+                .providers
+                .get(provider_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))
+                .and_then(|p| p.query(&nexus::SharedQuery::Beliefs { holder: entity, subject: None }.to_value()))
+            else {
+                continue;
+            };
+            let items = match answer {
+                Value::Null => Vec::new(),
+                Value::List(items) => items,
+                item => vec![item],
+            };
+            for item in items {
+                let text = |k: &str| item.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+                let (Some(subject), Some(predicate), Some(value), Some(confidence)) = (text("subject"), text("predicate"), item.get("value").cloned().filter(|v| *v != Value::Null), item.get("confidence").and_then(Value::as_int)) else { continue };
+                let sources: BTreeSet<String> = item.get("sources").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let evidence = item.get("id").and_then(Value::as_str).map(|id| Value::map([("record", id.into())])).unwrap_or(Value::Null);
+                self.write_belief(
+                    &agent_id,
+                    Belief { subject, predicate, value, confidence: confidence.clamp(0, 1000), sources: sources.clone(), updated_tick: self.tick, expiry_tick: None, inferred: false, evidence },
+                    Some(sources),
+                );
+            }
         }
     }
 
@@ -1991,6 +2051,12 @@ impl AnimusKernel {
                     },
                 );
             }
+        }
+        // A world that owns beliefs, present at the restore, holds what the actors believe beyond the snapshot:
+        // it is taken up beside the stream (spec 6.3; addendum A11).
+        if let Some(pid) = self.beliefs_provider().map(str::to_string) {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_beliefs(&pid, agents);
         }
         Ok(())
     }

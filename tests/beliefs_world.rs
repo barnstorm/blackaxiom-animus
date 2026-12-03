@@ -683,3 +683,68 @@ fn in_the_same_tick_profile_the_projection_is_written_from_the_delivered_events(
     assert!(held(&k, "market:1", "stock").sources.is_empty());
 }
 
+
+// ------------------------------------------------------ the snapshot beside the stream (spec 6.3)
+
+/// A kernel restored beside a world that already holds its actors' beliefs takes them up from the world's answer
+/// to `SharedQuery::Beliefs` (spec 6.3: the snapshot beside the stream): when the world is registered after the
+/// restore, when the restore follows the registration, and when an actor is created while such a world is
+/// registered. The stream then resumes after the cursor the snapshot committed. The answer is the holder's belief
+/// policy's: where the kernel's observer may not read it, nothing is written. A belief the actor holds that the
+/// world does not list stays, and a world that owns no beliefs is asked nothing.
+#[test]
+fn a_kernel_restored_beside_its_world_takes_up_the_beliefs_the_world_holds() {
+    let mut k = AnimusKernel::new(KernelConfig::new("beside", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.create_agent(AgentRecord::new("agent:own", "trader")).unwrap();
+    let snapshot = k.export_snapshot();
+    let world = BeliefWorld::new();
+    world.seed("person:a", "market:1", "stock", 120.into(), 900, &["ledger"]);
+    world.seed("person:a", "market:1", "open", true.into(), 1000, &["ledger", "watch"]);
+    world.seed("person:z", "market:1", "stock", 99.into(), 100, &["gossip"]);
+
+    // Restored first, then the world registered.
+    let mut restored = AnimusKernel::new(KernelConfig::new("beside", 1));
+    restored.restore_snapshot(&snapshot).unwrap();
+    assert!(restored.beliefs["agent:a"].beliefs.is_empty());
+    restored.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    let b = held(&restored, "market:1", "stock");
+    assert_eq!((b.value, b.confidence, b.sources.clone(), b.inferred, b.updated_tick), (120.into(), 900, BTreeSet::from(["ledger".to_string()]), false, 0));
+    assert_eq!(held(&restored, "market:1", "open").value, true.into());
+    assert!(restored.beliefs["agent:own"].beliefs.is_empty(), "an actor with no world entity has no beliefs in the world");
+
+    // Registered first, then restored: the same, and the stream then resumes where the snapshot left it.
+    let mut other = AnimusKernel::new(KernelConfig::new("beside", 1));
+    other.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    other.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(other.beliefs["agent:a"].beliefs.len(), 2);
+    world.revise("person:a", "market:1", "stock", 130.into(), 950, &["ledger"]);
+    other.start().unwrap();
+    other.step(1, 100).unwrap();
+    assert_eq!((held(&other, "market:1", "stock").value, held(&other, "market:1", "stock").confidence), (130.into(), 950), "what the world commits after the snapshot reaches the actor");
+
+    // An actor created while such a world is registered takes up its beliefs too.
+    other.create_agent(actor("agent:late", "z")).unwrap();
+    assert_eq!(other.beliefs["agent:late"].get("market:1", "stock").clone(), 99.into());
+
+    // A belief the actor holds that the world does not list stays: the world said nothing about it.
+    let mut keeps = AnimusKernel::new(KernelConfig::new("beside", 1));
+    keeps.restore_snapshot(&snapshot).unwrap();
+    keeps.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:9".into(), predicate: "stock".into(), value: 1.into(), tick: 0, source: "self".into(), confidence: 500, expiry_tick: None, evidence: Value::Null });
+    keeps.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    assert_eq!(keeps.beliefs["agent:a"].get("market:9", "stock").clone(), 1.into());
+    assert_eq!(keeps.beliefs["agent:a"].beliefs.len(), 3);
+
+    // Where the kernel's observer may not read the holder's beliefs, the answer is empty and nothing is written.
+    let mut blind = AnimusKernel::new(KernelConfig::new("beside", 1));
+    blind.restore_snapshot(&snapshot).unwrap();
+    blind.register_nexus_provider(Box::new(world.clone()), Observer::scoped("animus", &[PUBLIC_POLICY])).unwrap();
+    assert!(blind.beliefs["agent:a"].beliefs.is_empty());
+
+    // A world that owns no beliefs is asked nothing.
+    let mut facts = AnimusKernel::new(KernelConfig::new("beside", 1));
+    facts.restore_snapshot(&snapshot).unwrap();
+    facts.register_nexus_provider(Box::new(BeliefWorld::without_beliefs()), Observer::unrestricted("animus")).unwrap();
+    assert!(facts.beliefs["agent:a"].beliefs.is_empty());
+}
+
