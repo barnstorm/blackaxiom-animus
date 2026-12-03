@@ -173,7 +173,7 @@ fn v008_v009_v010_v022_contention_idempotency_reconcile_and_trade() {
     let mut k = AnimusKernel::new(KernelConfig::new("rec_test", 1));
     k.register_provider(Box::new(w)).unwrap();
     k.create_agent(AgentRecord::new("agent:1", "t")).unwrap();
-    let epoch = k.fidelity.leases["agent:1"].epoch;
+    let epoch = k.fidelity.leases.current("agent:1").unwrap().epoch;
     let intent = ActionIntent {
         intent_id: "intent:1".into(),
         agent_id: "agent:1".into(),
@@ -229,7 +229,7 @@ fn v011_v012_v013_fidelity_leases_and_conservation() {
     let mut a = AgentRecord::new("agent:1", "courier");
     a.location = Some("road:1".into());
     k.create_agent(a).unwrap();
-    let old_epoch = k.fidelity.leases["agent:1"].epoch;
+    let old_epoch = k.fidelity.leases.current("agent:1").unwrap().epoch;
 
     let cp = {
         let ag = k.agents.get_mut("agent:1").unwrap();
@@ -484,7 +484,7 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
     let mut restored = AnimusKernel::new(KernelConfig::new("full_animus", 5));
     restored.restore_snapshot(&snap).unwrap();
     assert_eq!(restored.beliefs["agent:1"].get("forge", "ready"), &Value::Bool(true));
-    assert!(restored.fidelity.leases.contains_key("agent:1"));
+    assert!(restored.fidelity.leases.current("agent:1").is_some());
 
     // 6. Reference Faction/Task assignment module (spec 14.2)
     let tasks = vec![FactionTask {

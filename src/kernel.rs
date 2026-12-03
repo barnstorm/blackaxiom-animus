@@ -7,7 +7,7 @@ use crate::agency::{
     CollectiveAgent, RoutineDef,
 };
 use crate::beliefs::{BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
-use crate::fidelity::{ExecutionLease, FidelityManager};
+use crate::fidelity::FidelityManager;
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
 use crate::types::{
@@ -18,7 +18,7 @@ use crate::vocabulary::{assignment_event, event, place, world};
 use crate::world_provider::{command, WorldProvider};
 use nexus::message::{req, req_int, req_str};
 use nexus::provider::{event_readable, PUBLIC_POLICY};
-use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
+use nexus::{json, ErrorCode, Lease, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -1350,7 +1350,7 @@ impl AnimusKernel {
             if let Some(step) = offered {
                 // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
                 let (action_id, parameters) = crate::motivation::split_grounded(&step);
-                let epoch = self.fidelity.leases.get(&aid).map_or(1, |l| l.epoch);
+                let epoch = self.fidelity.leases.current(&aid).map_or(1, |l| l.epoch);
                 let seq = self.next_intent_seq;
                 self.next_intent_seq += 1;
                 let intent = ActionIntent {
@@ -1364,7 +1364,7 @@ impl AnimusKernel {
                     idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
                     execution_epoch: epoch,
                     status: IntentStatus::Proposed,
-                    executor_id: self.fidelity.leases.get(&aid).map_or("executor:default".into(), |l| l.executor_id.clone()),
+                    executor_id: self.fidelity.leases.current(&aid).map_or("executor:default".into(), |l| l.holder.clone()),
                     progress: 0,
                     reservations: Vec::new(),
                 };
@@ -1754,20 +1754,23 @@ impl AnimusKernel {
             }
         }
         if let Some(leases) = st.get("fidelity").and_then(|f| f.get("leases")).and_then(Value::as_list) {
-            self.fidelity.leases.clear();
-            for lv in leases {
-                if let (Some(aid), Some(eid), Some(ep)) = (
-                    lv.get("agent_id").and_then(Value::as_str),
-                    lv.get("executor_id").and_then(Value::as_str),
-                    lv.get("epoch").and_then(Value::as_int),
-                ) {
-                    let active = lv.get("active").and_then(Value::as_bool).unwrap_or(true);
-                    self.fidelity.leases.insert(
-                        aid.to_string(),
-                        ExecutionLease { agent_id: aid.into(), executor_id: eid.into(), epoch: ep as u64, active },
-                    );
-                }
-            }
+            // Each lease as the snapshot writes it: {agent_id, executor_id, epoch, active} (spec 17), the agent the
+            // lease's scope and the executor its holder. Nothing is checked against the live state: a restore
+            // reconciles at the owner (NEXUS §18).
+            self.fidelity.leases.restore(
+                leases
+                    .iter()
+                    .filter_map(|lv| {
+                        let epoch = lv.get("epoch").and_then(Value::as_int)?;
+                        Some(Lease {
+                            scope: lv.get("agent_id").and_then(Value::as_str)?.to_string(),
+                            holder: lv.get("executor_id").and_then(Value::as_str)?.to_string(),
+                            epoch: epoch as u64,
+                            active: lv.get("active").and_then(Value::as_bool).unwrap_or(true),
+                        })
+                    })
+                    .collect(),
+            );
         }
         if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
             self.intents.clear();

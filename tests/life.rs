@@ -224,8 +224,8 @@ fn demand_budget_hysteresis_and_residence_choose_the_profile() {
     // One embodied place: the more observed agent gets it, the other falls through to the default.
     assert_eq!(k.agents["agent:2"].fidelity, FidelityProfile::Embodied);
     assert_eq!(k.agents["agent:1"].fidelity, FidelityProfile::EventBased);
-    let lease = k.fidelity.leases["agent:2"].clone();
-    assert_eq!((lease.executor_id.as_str(), lease.epoch), ("executor:host", 2), "a new executor under a new epoch");
+    let lease = k.fidelity.leases.current("agent:2").unwrap().clone();
+    assert_eq!((lease.holder.as_str(), lease.epoch), ("executor:host", 2), "a new executor under a new epoch");
     assert!(k.fidelity.validate_epoch("agent:2", DEFAULT_EXECUTOR, 1).is_err(), "the old executor is fenced off");
     assert!(k.event_log.iter().any(|e| e.event_type == "fidelity.changed" && e.entity == "agent:2" && e.reason_code == "watched"));
 
@@ -264,8 +264,8 @@ fn a_host_takes_an_agent_at_a_safe_point_and_gives_it_back_under_a_new_epoch() {
     outcome(&mut k, &mine, true);
     k.step(3, 100).unwrap();
     assert_eq!(k.agents["agent:3"].fidelity, FidelityProfile::Embodied, "taken at the first safe point, despite no demand");
-    let taken = k.fidelity.leases["agent:3"].clone();
-    assert_eq!(taken.executor_id, "executor:game");
+    let taken = k.fidelity.leases.current("agent:3").unwrap().clone();
+    assert_eq!(taken.holder, "executor:game");
     // Its next intent is the host's to carry out, under the host's epoch.
     let next = k.take_dispatched().into_iter().find(|i| i.agent_id == "agent:3").expect("the agent keeps acting");
     assert_eq!((next.executor_id.as_str(), next.execution_epoch), ("executor:game", taken.epoch));
@@ -283,8 +283,8 @@ fn a_host_takes_an_agent_at_a_safe_point_and_gives_it_back_under_a_new_epoch() {
     outcome(&mut k, &next.intent_id, true);
     k.step(5, 100).unwrap();
     assert_eq!(k.agents["agent:3"].fidelity, FidelityProfile::EventBased);
-    let back = k.fidelity.leases["agent:3"].clone();
-    assert_eq!(back.executor_id, DEFAULT_EXECUTOR);
+    let back = k.fidelity.leases.current("agent:3").unwrap().clone();
+    assert_eq!(back.holder, DEFAULT_EXECUTOR);
     assert!(back.epoch > taken.epoch);
     assert!(k.fidelity.validate_epoch("agent:3", "executor:game", taken.epoch).is_err(), "the host's old lease no longer works");
     assert!(k.fidelity_released.is_empty());

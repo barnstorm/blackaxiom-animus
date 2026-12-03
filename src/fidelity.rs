@@ -2,17 +2,9 @@
 //! and conserved-quantity aggregate cohorts (spec 12, V-011, V-012, V-013).
 
 use crate::types::{AgentRecord, FidelityProfile};
+use nexus::provider::{Lease, LeaseManager};
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
 use std::collections::BTreeMap;
-
-/// Revocable execution lease with monotonic fencing epoch (spec 12.2, V-012).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExecutionLease {
-    pub agent_id: String,
-    pub executor_id: String,
-    pub epoch: u64,
-    pub active: bool,
-}
 
 /// Resumable action checkpoint transferred during a fidelity transition (spec 12.2, V-011).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,10 +79,15 @@ impl AggregateCohort {
 }
 
 /// Manages execution leases, hysteresis, minimum residence time, and 9-step fidelity transitions.
+///
+/// An agent's execution lease is NEXUS's `Lease` (NEXUS §13: revocable, fenced by a monotonic epoch), held in a
+/// `nexus::LeaseManager` with the agent id as its scope and the executor id as its holder: one lease type
+/// across the suite (AGENTS.md rule 2), and one manager for the leases of every part.
 #[derive(Clone, Debug)]
 pub struct FidelityManager {
     pub min_residence_ticks: Tick,
-    pub leases: BTreeMap<String, ExecutionLease>,
+    /// Each agent's execution lease, by agent id (the lease's scope).
+    pub leases: LeaseManager,
     pub cohorts: BTreeMap<String, AggregateCohort>,
     pub transitions: Vec<FidelityCheckpoint>,
 }
@@ -99,7 +96,7 @@ impl Default for FidelityManager {
     fn default() -> Self {
         FidelityManager {
             min_residence_ticks: 0,
-            leases: BTreeMap::new(),
+            leases: LeaseManager::new(),
             cohorts: BTreeMap::new(),
             transitions: Vec::new(),
         }
@@ -111,31 +108,17 @@ impl FidelityManager {
         FidelityManager { min_residence_ticks, ..Self::default() }
     }
 
-    /// Grants or initializes an execution lease for `agent_id`.
-    pub fn grant_lease(&mut self, agent_id: &str, executor_id: &str) -> ExecutionLease {
-        let next_epoch = self.leases.get(agent_id).map_or(1, |l| l.epoch + 1);
-        let lease = ExecutionLease {
-            agent_id: agent_id.into(),
-            executor_id: executor_id.into(),
-            epoch: next_epoch,
-            active: true,
-        };
-        self.leases.insert(agent_id.into(), lease.clone());
-        lease
+    /// Grants the execution lease for `agent_id` to `executor_id`, replacing whatever was held before: an
+    /// active lease is revoked first and the new one carries the next epoch (AUTH-006, AUTH-007; spec 12.2
+    /// steps 5 to 7). That is a `LeaseManager::transfer`.
+    pub fn grant_lease(&mut self, agent_id: &str, executor_id: &str) -> Lease {
+        // A transfer revokes an active lease before it grants, so it never meets the conflict `grant` refuses.
+        self.leases.transfer(agent_id, executor_id).expect("a transfer revokes an active lease before it grants one")
     }
 
     /// Validates that an executor command carries the current active execution epoch (V-012).
     pub fn validate_epoch(&self, agent_id: &str, executor_id: &str, epoch: u64) -> Result<()> {
-        let Some(l) = self.leases.get(agent_id) else {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("no execution lease for {agent_id}")));
-        };
-        if !l.active || l.executor_id != executor_id || l.epoch != epoch {
-            return Err(NexusError::new(
-                ErrorCode::NotAuthorised,
-                format!("stale or revoked execution lease for {agent_id}: expected {}@e{}, got {executor_id}@e{epoch}", l.executor_id, l.epoch),
-            ));
-        }
-        Ok(())
+        self.leases.validate(agent_id, executor_id, epoch)
     }
 
     /// Executes the 9-step fidelity transition procedure (spec 12.2, V-011):
@@ -160,10 +143,8 @@ impl FidelityManager {
                 format!("agent {} within minimum residence window", agent.agent_id),
             ));
         }
-        // Revoke previous lease before granting replacement (AUTH-007, spec 12.2 step 5)
-        if let Some(old) = self.leases.get_mut(&agent.agent_id) {
-            old.active = false;
-        }
+        // Revoke the previous lease before granting the replacement (AUTH-007, spec 12.2 step 5): `grant_lease`
+        // transfers, so it revokes an active lease and grants the next epoch (steps 6 and 7).
         let new_lease = self.grant_lease(&agent.agent_id, new_executor);
         let cp = FidelityCheckpoint {
             agent_id: agent.agent_id.clone(),
@@ -182,17 +163,19 @@ impl FidelityManager {
         Ok(cp)
     }
 
+    /// The leases as a checkpoint records them (spec 17: execution epochs): a list of
+    /// `{agent_id, executor_id, epoch, active}`, the agent the lease's scope and the executor its holder.
     pub fn to_value(&self) -> Value {
         Value::map([
             (
                 "leases",
                 Value::List(
                     self.leases
-                        .values()
+                        .iter()
                         .map(|l| {
                             Value::map([
-                                ("agent_id", l.agent_id.as_str().into()),
-                                ("executor_id", l.executor_id.as_str().into()),
+                                ("agent_id", l.scope.as_str().into()),
+                                ("executor_id", l.holder.as_str().into()),
                                 ("epoch", (l.epoch as i64).into()),
                                 ("active", l.active.into()),
                             ])

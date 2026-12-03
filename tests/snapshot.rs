@@ -8,7 +8,7 @@ use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::{ActionIntent, AgentRecord, IntentStatus};
 use animus::world_provider::{ProviderInfo, WorldProvider, WorldSnapshot};
 use animus::GoapState;
-use nexus::{ErrorCode, Event, NexusError, Receipt, Result, Status, Tick, Value};
+use nexus::{ErrorCode, Event, Lease, NexusError, Receipt, Result, Status, Tick, Value};
 use std::collections::BTreeSet;
 
 fn tell(k: &mut AnimusKernel, agent: &str, subject: &str, predicate: &str, value: Value) {
@@ -205,4 +205,48 @@ fn a_snapshot_written_before_the_transaction_was_saved_still_loads_and_an_unknow
     top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
     let mut refused = kernel();
     assert_eq!(refused.restore_snapshot(&Value::Map(top)).unwrap_err().code, ErrorCode::InvalidSchema);
+}
+
+/// The snapshot's `fidelity.leases` is a list of `{agent_id, executor_id, epoch, active}` (spec 17: execution
+/// epochs), and stays that shape now that each lease is NEXUS's `Lease` in a `LeaseManager` (the agent is the
+/// scope, the executor the holder). A snapshot written before, with those field names, restores each lease with
+/// its epoch and its holder; the fences hold, and what the restored kernel writes back is the list it was given.
+#[test]
+fn a_snapshot_from_before_leases_were_nexus_leases_restores_each_lease_and_its_fences() {
+    let written_before = nexus::json::parse(
+        r#"[
+        {"agent_id": "agent:a", "executor_id": "executor:host", "epoch": 5, "active": true},
+        {"agent_id": "agent:b", "executor_id": "executor:default", "epoch": 3, "active": false}
+    ]"#,
+    )
+    .unwrap();
+    let mut k = kernel();
+    k.create_agent(AgentRecord::new("agent:b", "soldier")).unwrap();
+    let Value::Map(mut top) = k.export_snapshot() else { unreachable!() };
+    {
+        let Value::Map(body) = top.get_mut("body").unwrap() else { unreachable!() };
+        let Value::Map(state) = body.get_mut("state").unwrap() else { unreachable!() };
+        let Value::Map(fidelity) = state.get_mut("fidelity").unwrap() else { unreachable!() };
+        assert!(fidelity.get("leases").and_then(Value::as_list).is_some(), "the kernel writes the leases as a list");
+        fidelity.insert("leases".into(), written_before.clone());
+    }
+    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let mut restored = kernel();
+    restored.restore_snapshot(&Value::Map(top)).unwrap();
+
+    assert_eq!(restored.fidelity.leases.current("agent:a"), Some(&Lease { scope: "agent:a".into(), holder: "executor:host".into(), epoch: 5, active: true }));
+    assert_eq!(restored.fidelity.leases.current("agent:b"), Some(&Lease { scope: "agent:b".into(), holder: "executor:default".into(), epoch: 3, active: false }));
+    assert!(restored.fidelity.leases.current("agent:c").is_none(), "nothing is invented");
+    assert!(restored.fidelity.validate_epoch("agent:a", "executor:host", 5).is_ok());
+    assert_eq!(restored.fidelity.validate_epoch("agent:a", "executor:host", 4).unwrap_err().code, ErrorCode::NotAuthorised, "an old epoch is fenced off (V-012)");
+    assert_eq!(restored.fidelity.validate_epoch("agent:a", "executor:other", 5).unwrap_err().code, ErrorCode::NotAuthorised, "another executor is fenced off");
+    assert_eq!(restored.fidelity.validate_epoch("agent:b", "executor:default", 3).unwrap_err().code, ErrorCode::NotAuthorised, "a revoked lease fences its own holder too");
+
+    // The shape is unchanged: the list the restored kernel writes is the one it was given.
+    let leases = |k: &AnimusKernel| k.canonical_state().get("fidelity").and_then(|f| f.get("leases")).cloned().unwrap();
+    assert_eq!(leases(&restored), written_before);
+    // And a grant goes on from the restored epochs: it replaces the active lease under the next one.
+    let next = restored.fidelity.grant_lease("agent:a", "executor:game");
+    assert_eq!((next.holder.as_str(), next.epoch), ("executor:game", 6));
+    assert!(restored.fidelity.validate_epoch("agent:a", "executor:host", 5).is_err(), "the restored holder is fenced off in its turn");
 }

@@ -472,7 +472,7 @@ impl AnimusKernel {
                 }
             };
             let current = self.agents.get(&id).map(|a| a.fidelity);
-            let executor_now = self.fidelity.leases.get(&id).map(|l| l.executor_id.clone()).unwrap_or_default();
+            let executor_now = self.fidelity.leases.current(&id).map(|l| l.holder.clone()).unwrap_or_default();
             if (current != Some(target) || executor_now != executor) && self.at_safe_point(&id) {
                 let _ = self.change_fidelity(&id, target, &executor, &reason, force);
             }

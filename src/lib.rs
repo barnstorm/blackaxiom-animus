@@ -30,7 +30,7 @@ pub use beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observati
 pub use content::{AgentPackage, AgentSpec, ContentIssue, InitialBelief};
 pub use decision::{ActionCandidate, DecisionAnswer, DecisionPoint, DecisionRequest, GoalCandidate, RelationshipSummaries};
 pub use reference::{plan_goap, GoapAction, GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator, UtilityRanking};
-pub use fidelity::{AggregateCohort, ExecutionLease, FidelityCheckpoint, FidelityManager};
+pub use fidelity::{AggregateCohort, FidelityCheckpoint, FidelityManager};
 pub use life::{affordance_perception, CollectiveDef, FidelityPolicy, FidelityRule, ObservationDetail, ProfileSettings, DEFAULT_EXECUTOR};
 pub use kernel::{AnimusKernel, HostAdapter, KernelConfig, KernelEvent, KernelInspector, ScheduledEvent, TradeCoordinator};
 pub use modules::{assign_tasks, FactionTask, KernelModule, KernelModuleLoader, KernelModuleManifest, TaskAssignment};
