@@ -6,6 +6,7 @@
 use animus::beliefs::Observation;
 use animus::decision::{DecisionAnswer, DecisionRequest};
 use animus::kernel::{AnimusKernel, KernelConfig};
+use nexus::{DecisionCollector, InterventionClass, InterventionDecision, NarrativeRequest};
 use animus::motivation::{AgentActionDef, GoalDef, UtilityInput, UtilityTerm};
 use animus::types::AgentRecord;
 use animus::vocabulary::event;
@@ -78,6 +79,7 @@ fn an_v033_a_host_callback_answers_the_choice_and_the_kernel_steps_with_it() {
     k.set_decision_point(|req: &DecisionRequest| match req {
         DecisionRequest::SelectGoal { candidates, .. } => DecisionAnswer::Choose(candidates.len() - 1),
         DecisionRequest::NextAction { .. } => DecisionAnswer::Choose(0),
+        DecisionRequest::Narrative { .. } => DecisionAnswer::Decline,
     });
     k.step(1, 100).unwrap();
     assert_eq!(k.agents["agent:a"].current_goal.as_deref(), Some("goal:guard"));
@@ -96,6 +98,7 @@ fn a_declined_action_sends_nothing_and_taking_the_point_away_restores_the_refere
         match req {
             DecisionRequest::SelectGoal { .. } => DecisionAnswer::Choose(0),
             DecisionRequest::NextAction { .. } => DecisionAnswer::Decline,
+            DecisionRequest::Narrative { .. } => DecisionAnswer::Decline,
         }
     });
     k.step(1, 100).unwrap();
@@ -132,4 +135,102 @@ fn the_request_is_data_and_its_default_is_the_fixed_order() {
     let v = two.to_value();
     assert_eq!(v.get("kind").and_then(nexus::Value::as_str), Some("select_goal"));
     assert_eq!(v.get("candidates").and_then(nexus::Value::as_list).map(|l| l.len()), Some(2));
+}
+
+// ------------------------------------------------------------------------- narrative requests (NEXUS §14, AUTH-003, AUTH-004)
+
+/// A narrative request that names an actor: a motivation request the narrative asks for.
+fn deliver(actor: &str) -> NarrativeRequest {
+    NarrativeRequest {
+        request_id: "req:deliver".into(),
+        class: InterventionClass::RequestMotivation,
+        graph_id: "graph:1".into(),
+        occurrence_id: "occ:1".into(),
+        role_id: Some("role:courier".into()),
+        actor_id: Some(actor.into()),
+        action_type: "example:deliver".into(),
+        parameters: nexus::Value::map([("note", "news".into())]),
+        expiry_tick: None,
+        correlation_id: "corr:1".into(),
+    }
+}
+
+/// NEXUS §14 (AUTH-003, AUTH-004): a narrative request naming one of the kernel's actors is asked of the actor's
+/// decision authority through the one point the host already holds (rule 3: no second answer shape), as a
+/// `Narrative` request carrying the narrative's request as data. `Choose` accepts it and `Decline` refuses it
+/// with `DECLINED`; the kernel logs the ask and its answer under the actor.
+#[test]
+fn a_narrative_request_naming_an_actor_is_put_to_the_point_and_its_answer_is_the_decision() {
+    // Accepted: the point is asked once, with the request as data, and the kernel answers Accept.
+    let mut k = kernel();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let seen = log.clone();
+    k.set_decision_point(move |req: &DecisionRequest| {
+        seen.borrow_mut().push(req.clone());
+        match req {
+            DecisionRequest::Narrative { .. } => DecisionAnswer::Choose(0),
+            _ => DecisionAnswer::Choose(0),
+        }
+    });
+    let before = k.tick();
+    assert_eq!(DecisionCollector::narrative_request(&mut k, &deliver("agent:a")).unwrap(), InterventionDecision::Accept);
+    {
+        let log = log.borrow();
+        assert_eq!(log.len(), 1, "the point is asked once, for the narrative request alone");
+        let DecisionRequest::Narrative { agent_id, tick, request } = &log[0] else { unreachable!("a narrative request, not a goal or action choice") };
+        assert_eq!(agent_id, "agent:a", "the actor as the kernel holds it");
+        assert_eq!(*tick, before);
+        assert_eq!(request.get("request_id").and_then(nexus::Value::as_str), Some("req:deliver"), "the narrative's request as it came");
+        assert_eq!(request.get("class").and_then(nexus::Value::as_str), Some("request_motivation"));
+        assert_eq!(request.get("action_type").and_then(nexus::Value::as_str), Some("example:deliver"));
+        assert_eq!(request.get("parameters").and_then(|p| p.get("note")).and_then(nexus::Value::as_str), Some("news"));
+        let v = log[0].to_value();
+        assert_eq!(v.get("kind").and_then(nexus::Value::as_str), Some("narrative"));
+        assert_eq!(v.get("agent_id").and_then(nexus::Value::as_str), Some("agent:a"));
+        assert_eq!(v.get("request"), Some(request), "the request is carried as data, unchanged");
+        assert_eq!(log[0].default_answer(), DecisionAnswer::Decline, "with nobody answering, the request is refused (rule 3)");
+    }
+    let logged = k.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST));
+    assert_eq!(logged.iter().map(|e| (e.correlation_id.as_str(), e.reason_code.as_str())).collect::<Vec<_>>(), vec![("req:deliver", "accepted")], "the ask and its answer are logged under the actor");
+
+    // Declined: the kernel refuses with DECLINED, and logs the refusal.
+    let mut k = kernel();
+    k.set_decision_point(|req: &DecisionRequest| match req {
+        DecisionRequest::Narrative { .. } => DecisionAnswer::Decline,
+        _ => DecisionAnswer::Choose(0),
+    });
+    assert_eq!(DecisionCollector::narrative_request(&mut k, &deliver("agent:a")).unwrap(), InterventionDecision::Refuse { reason: "DECLINED".into() });
+    assert_eq!(k.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST))[0].reason_code, "declined");
+
+    // The actor may be named as the world knows it: by its world entity.
+    let mut k = kernel();
+    k.agents.get_mut("agent:a").unwrap().world_entity = Some(nexus::RecordRef::new("world", "person", "a").unwrap());
+    k.set_decision_point(|req: &DecisionRequest| match req {
+        DecisionRequest::Narrative { .. } => DecisionAnswer::Choose(0),
+        _ => DecisionAnswer::Choose(0),
+    });
+    assert_eq!(DecisionCollector::narrative_request(&mut k, &deliver("person:a")).unwrap(), InterventionDecision::Accept);
+    assert_eq!(k.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST))[0].reason_code, "accepted", "logged under the agent, not under the world's name for it");
+}
+
+/// Without a decision point nobody takes the request up (rule 3: the fixed default is refusal), and an actor the
+/// kernel does not hold is refused without asking anyone. Each refusal is logged.
+#[test]
+fn a_narrative_request_is_refused_with_no_decision_point_or_for_an_actor_the_kernel_does_not_hold() {
+    let mut k = kernel();
+    assert_eq!(DecisionCollector::narrative_request(&mut k, &deliver("agent:a")).unwrap(), InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() });
+    let logged = k.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST));
+    assert_eq!(logged.iter().map(|e| (e.correlation_id.as_str(), e.reason_code.as_str())).collect::<Vec<_>>(), vec![("req:deliver", "refused")]);
+
+    let asked = Rc::new(RefCell::new(0));
+    let count = asked.clone();
+    let mut k = kernel();
+    k.set_decision_point(move |_: &DecisionRequest| {
+        *count.borrow_mut() += 1;
+        DecisionAnswer::Choose(0)
+    });
+    assert_eq!(DecisionCollector::narrative_request(&mut k, &deliver("agent:nobody")).unwrap(), InterventionDecision::Refuse { reason: "UNKNOWN_ACTOR".into() });
+    assert_eq!(*asked.borrow(), 0, "nobody is asked for an actor the kernel does not hold");
+    let logged = k.filter_events(Some("agent:nobody"), Some(event::NARRATIVE_REQUEST));
+    assert_eq!(logged.iter().map(|e| (e.correlation_id.as_str(), e.reason_code.as_str())).collect::<Vec<_>>(), vec![("req:deliver", "refused")], "the refusal is logged under the name the narrative used");
 }

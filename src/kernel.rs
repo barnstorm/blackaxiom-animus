@@ -2387,4 +2387,35 @@ impl nexus::DecisionCollector for AnimusKernel {
         )?;
         Ok(())
     }
+
+    /// A narrative request that names one of the kernel's actors (NEXUS §14, AUTH-003, AUTH-004): a motivation
+    /// request, which the narrative asks and never decides. The kernel puts it to the actor's decision authority
+    /// through the one point the host already holds (rule 3: no second answer shape), as a
+    /// [`crate::decision::DecisionRequest::Narrative`] carrying the request as data: `Choose` accepts it and
+    /// `Decline` refuses it with `DECLINED`. With no decision point nobody takes it up (`NO_DECISION_HANDLER`),
+    /// and an actor the kernel does not hold, by its world entity or its agent id, is `UNKNOWN_ACTOR`. The ask
+    /// and its answer are logged (`narrative.request`, reason code `accepted`, `declined` or `refused`) under the
+    /// agent, or under the name the narrative used when the kernel holds no such actor.
+    fn narrative_request(&mut self, req: &nexus::NarrativeRequest) -> Result<nexus::InterventionDecision> {
+        use crate::decision::{DecisionAnswer, DecisionRequest};
+        use nexus::InterventionDecision;
+        let actor = req.actor_id.as_deref().unwrap_or_default();
+        let agent_id = self.agents.values().find(|a| a.entity_id() == actor || a.agent_id == actor).map(|a| a.agent_id.clone());
+        let entity = agent_id.clone().unwrap_or_else(|| actor.to_string());
+        let Some(point) = self.decision_point.as_mut() else {
+            self.record_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused");
+            return Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() });
+        };
+        let Some(agent_id) = agent_id else {
+            self.record_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused");
+            return Ok(InterventionDecision::Refuse { reason: "UNKNOWN_ACTOR".into() });
+        };
+        let request = DecisionRequest::Narrative { agent_id: agent_id.clone(), tick: self.tick, request: req.to_value() };
+        let (decision, reason) = match point.decide(&request) {
+            DecisionAnswer::Choose(_) => (InterventionDecision::Accept, "accepted"),
+            DecisionAnswer::Decline => (InterventionDecision::Refuse { reason: "DECLINED".into() }, "declined"),
+        };
+        self.record_event(&agent_id, event::NARRATIVE_REQUEST, &req.request_id, reason);
+        Ok(decision)
+    }
 }

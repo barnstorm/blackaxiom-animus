@@ -50,6 +50,11 @@ pub enum DecisionRequest {
     SelectGoal { agent_id: String, tick: Tick, current_goal: Option<String>, candidates: Vec<GoalCandidate>, relationships: RelationshipSummaries },
     /// Which step of the agent's plan (grounded action ids) it does next. The first candidate is the plan's next step.
     NextAction { agent_id: String, tick: Tick, goal_id: String, candidates: Vec<ActionCandidate>, relationships: RelationshipSummaries },
+    /// A narrative request addressed to the actor (NEXUS §14, AUTH-003, AUTH-004): a motivation request, which
+    /// the narrative asks and never decides. `request` is the narrative's request as it came
+    /// (`nexus::NarrativeRequest::to_value`). There are no candidates: `Choose` accepts it and `Decline` refuses
+    /// it; with nobody answering it is refused (rule 3: the fixed default).
+    Narrative { agent_id: String, tick: Tick, request: Value },
 }
 
 /// The answer: take candidate `i`, or do nothing this time.
@@ -64,13 +69,14 @@ impl DecisionRequest {
         match self {
             DecisionRequest::SelectGoal { candidates, .. } => candidates.len(),
             DecisionRequest::NextAction { candidates, .. } => candidates.len(),
+            DecisionRequest::Narrative { .. } => 0,
         }
     }
 
     /// The actor the choice is for.
     pub fn agent_id(&self) -> &str {
         match self {
-            DecisionRequest::SelectGoal { agent_id, .. } | DecisionRequest::NextAction { agent_id, .. } => agent_id,
+            DecisionRequest::SelectGoal { agent_id, .. } | DecisionRequest::NextAction { agent_id, .. } | DecisionRequest::Narrative { agent_id, .. } => agent_id,
         }
     }
 
@@ -131,6 +137,12 @@ impl DecisionRequest {
                     ),
                 ),
                 ("relationships", relationships(summaries)),
+            ]),
+            DecisionRequest::Narrative { agent_id, tick, request } => Value::map([
+                ("kind", "narrative".into()),
+                ("agent_id", agent_id.as_str().into()),
+                ("tick", (*tick).into()),
+                ("request", request.clone()),
             ]),
         }
     }

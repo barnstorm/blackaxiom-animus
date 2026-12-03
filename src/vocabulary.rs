@@ -75,6 +75,7 @@ kernel_events! {
     MEMBERSHIP_PROJECTED = "membership.projected", "institution";
     CAPABILITY_PROJECTED = "capability.projected", "capability";
     BELIEF_PROJECTED = "belief.projected", "belief";
+    NARRATIVE_REQUEST = "narrative.request", "narrative request";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.

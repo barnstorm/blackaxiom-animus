@@ -6,7 +6,7 @@ use animus::world_provider::WorldProvider;
 use animus::{AnimusKernel, KernelConfig, ReferenceGraphWorld};
 use nexus::ownership::family;
 use nexus::provider::{ProjectionPage, PUBLIC_POLICY, WITNESSED};
-use nexus::{cap, Advance, Checkpoint, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
+use nexus::{cap, Advance, Checkpoint, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, NarrativeRunner, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
 use std::collections::BTreeSet;
 
 /// A small world that is not EDICT and not ANIMUS's reference world.
@@ -418,4 +418,114 @@ fn committed_events_reach_the_kernel_once_per_scope_through_the_composition() {
     assert_eq!(Some(at), rep.world_frontier.as_ref().map(|f| f.cursor as i64), "and the frontier the tick report published");
     assert!(world.read_events(at as u64, 10, &obs).unwrap().events.is_empty(), "the next read after the kernel's cursor is empty");
 }
+// ---------------------------------------------------------------- narrative requests (NEXUS §14, AUTH-003, AUTH-004)
+
+/// A narrative with one request for the world, naming an actor the world knows.
+struct TinyNarrative {
+    requests: Vec<Value>,
+    inputs: Vec<(String, String, Value)>,
+}
+
+impl NarrativeRunner for TinyNarrative {
+    fn run_epoch(&mut self, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        self.requests.clone()
+    }
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+        self.inputs.push((operation_id.into(), input_type.into(), payload));
+        Ok(Receipt::new(operation_id, Status::Completed))
+    }
+}
+
+fn deliver_request() -> Vec<Value> {
+    vec![Value::map([
+        ("request_id", "req:deliver".into()),
+        ("target_adapter", "world".into()),
+        ("graph_id", "graph:1".into()),
+        ("actor_id", "person:a".into()),
+        ("action_type", "example:deliver".into()),
+        ("parameters", Value::map([("note", "news".into())])),
+    ])]
+}
+
+fn routing(report: &nexus::TickReport, request_id: &str) -> Value {
+    report.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id)).map(|r| r.get("outcome").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null)
+}
+
+/// NEXUS §14 end to end: a narrative request naming one of the kernel's actors is a motivation request. At B6
+/// the composition asks the kernel; the kernel puts it to the actor's decision point, the host's callback, and
+/// the world receives it as an intent only because the callback accepted. When the callback declines, the world
+/// is sent nothing and the narrative is told its request failed, as a `core:record_task_result`.
+#[test]
+fn a_narrative_request_naming_an_actor_reaches_the_world_only_when_the_actors_point_accepts() {
+    use animus::vocabulary::event;
+    use animus::{AgentRecord, DecisionAnswer, DecisionRequest};
+
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:narrative".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    // A kernel holding one actor the world knows as `person:a`, whose choices go to `answer`.
+    fn kernel_with(answer: impl animus::DecisionPoint + 'static) -> AnimusKernel {
+        let mut kernel = running_kernel("narrative");
+        let mut record = AgentRecord::new("agent:a", "default");
+        record.world_entity = Some(nexus::RecordRef::new("tiny:world", "person", "a").unwrap());
+        kernel.create_agent(record).unwrap();
+        kernel.set_decision_point(answer);
+        kernel
+    }
+    let accepting = |req: &DecisionRequest| match req {
+        DecisionRequest::Narrative { .. } => DecisionAnswer::Choose(0),
+        _ => DecisionAnswer::Choose(0),
+    };
+    let declining = |req: &DecisionRequest| match req {
+        DecisionRequest::Narrative { .. } => DecisionAnswer::Decline,
+        _ => DecisionAnswer::Choose(0),
+    };
+
+    // Accepted: the request becomes an intent the world receives, under the actor's reference.
+    let mut kernel = kernel_with(accepting);
+    let mut world = TinyWorld::new();
+    let mut comp = Composition::new("sess:narrative", &slots, &[&world]).unwrap();
+    let mut narrative = TinyNarrative { requests: deliver_request(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut kernel), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(world.submitted, vec!["example:deliver".to_string()], "the world receives the request as an intent because the actor's point accepted");
+    let deliver = &world.intents[0];
+    assert_eq!((deliver.actor_ref.as_deref(), deliver.issuer_id.as_str()), (Some("person:a"), "sess:narrative:narrative"));
+    assert_eq!(routing(&rep, "req:deliver"), "queued".into());
+    assert!(narrative.inputs.is_empty(), "nothing to tell yet: the final receipt comes at a later B4");
+    let logged = kernel.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST));
+    assert_eq!(logged.iter().map(|e| (e.correlation_id.as_str(), e.reason_code.as_str())).collect::<Vec<_>>(), vec![("req:deliver", "accepted")]);
+
+    // Declined: the world is sent nothing, and the narrative is told its request failed, and why.
+    let mut kernel = kernel_with(declining);
+    let mut world = TinyWorld::new();
+    let mut comp = Composition::new("sess:narrative", &slots, &[&world]).unwrap();
+    let mut narrative = TinyNarrative { requests: deliver_request(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut kernel), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert!(world.submitted.is_empty(), "a declined request never reaches the world");
+    assert_eq!(routing(&rep, "req:deliver"), "refused:DECLINED".into());
+    let told = narrative.inputs.iter().find(|(op, _, _)| op == "sess:narrative:request:req:deliver:result").expect("the narrative is told the outcome");
+    assert_eq!(told.1, "core:record_task_result");
+    assert_eq!(told.2.get("status").and_then(Value::as_str), Some("failed"));
+    assert_eq!(told.2.get("result").and_then(|r| r.get("code")).and_then(Value::as_str), Some("DECLINED"));
+    let logged = kernel.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST));
+    assert_eq!(logged.iter().map(|e| (e.correlation_id.as_str(), e.reason_code.as_str())).collect::<Vec<_>>(), vec![("req:deliver", "declined")]);
+
+    // With no point to ask, nobody takes the request up: the kernel refuses it, and the narrative is told that too.
+    let mut kernel = running_kernel("narrative");
+    let mut record = AgentRecord::new("agent:a", "default");
+    record.world_entity = Some(nexus::RecordRef::new("tiny:world", "person", "a").unwrap());
+    kernel.create_agent(record).unwrap();
+    let mut world = TinyWorld::new();
+    let mut comp = Composition::new("sess:narrative", &slots, &[&world]).unwrap();
+    let mut narrative = TinyNarrative { requests: deliver_request(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut kernel), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert!(world.submitted.is_empty());
+    assert_eq!(routing(&rep, "req:deliver"), "refused:NO_DECISION_HANDLER".into());
+    let told = narrative.inputs.iter().find(|(op, _, _)| op == "sess:narrative:request:req:deliver:result").expect("the narrative is told the outcome");
+    assert_eq!(told.2.get("result").and_then(|r| r.get("code")).and_then(Value::as_str), Some("NO_DECISION_HANDLER"));
+    assert_eq!(kernel.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST))[0].reason_code, "refused");
+}
+
 

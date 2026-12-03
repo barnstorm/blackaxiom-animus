@@ -291,6 +291,7 @@ fn a_hazard_the_actor_knows_goes_to_the_decision_point_with_the_step_it_bears_on
             candidates.iter().position(|c| !c.beliefs.iter().any(hazard)).map_or(DecisionAnswer::Decline, DecisionAnswer::Choose)
         }
         DecisionRequest::SelectGoal { .. } => DecisionAnswer::Choose(0),
+        DecisionRequest::Narrative { .. } => DecisionAnswer::Decline,
     });
     k.start().unwrap();
     k.step(1, 100).unwrap();
