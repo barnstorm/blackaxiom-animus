@@ -393,6 +393,10 @@ pub struct AnimusKernel {
     /// composition hands it back.
     offered: Vec<nexus::Intent>,
     offered_ids: BTreeMap<String, (String, Option<String>)>,
+    /// The beliefs each actor has put so far in this step (NEXUS 16: several of one holder go as one command at
+    /// the end of the step), with each one's id: agent -> [(id, parameters)]. Cleared when flushed.
+    belief_offers: BTreeMap<String, Vec<(String, Value)>>,
+    belief_offer_ids: BTreeSet<String>,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
     next_intent_seq: u64,
@@ -414,6 +418,8 @@ impl AnimusKernel {
             contract_families: BTreeSet::new(),
             offered: Vec::new(),
             offered_ids: BTreeMap::new(),
+            belief_offers: BTreeMap::new(),
+            belief_offer_ids: BTreeSet::new(),
             decision_point: None,
             failed_providers: BTreeSet::new(),
             executors: BTreeSet::new(),
@@ -1106,9 +1112,28 @@ impl AnimusKernel {
     /// nothing is guessed: an event that does not say what the belief now is writes nothing, and another
     /// holder's belief is not the actor's.
     fn project_belief(&mut self, ev: &nexus::Event) {
+        // A batch (beliefs.updated) carries each committed belief under `beliefs`; each is projected as the single
+        // event's would be.
+        if ev.event_type == world::BELIEFS_UPDATED {
+            if let Some(entries) = ev.payload.get("beliefs").and_then(Value::as_list) {
+                for entry in entries.clone() {
+                    let mut payload = entry.as_map().cloned().unwrap_or_default();
+                    if let Some(h) = ev.payload.get("holder") {
+                        payload.insert("holder".into(), h.clone());
+                    }
+                    let one = nexus::Event { payload: Value::Map(payload), ..ev.clone() };
+                    self.project_one_belief(&one);
+                }
+            }
+            return;
+        }
         if ev.event_type != world::BELIEF_UPDATED {
             return;
         }
+        self.project_one_belief(ev);
+    }
+
+    fn project_one_belief(&mut self, ev: &nexus::Event) {
         let text = |k: &str| ev.payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         let (holder, subject, predicate) = match (text("holder"), text("subject"), text("predicate")) {
             (Some(h), Some(s), Some(p)) => (h, s, p),
@@ -1433,7 +1458,7 @@ impl AnimusKernel {
     fn remember_offer_receipt(&mut self, receipt: nexus::Receipt) {
         let id = receipt.operation_id.clone();
         let Some((agent, goal)) = self.offered_ids.remove(&id) else { return };
-        if id.contains(":belief:") {
+        if id.contains(":belief:") || id.contains(":beliefs:") {
             self.belief_receipt_order.push_back(id.clone());
             while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
                 if let Some(old) = self.belief_receipt_order.pop_front() {
@@ -1529,29 +1554,57 @@ impl AnimusKernel {
             return;
         }
         let command_id = format!("{}:belief:{}:{}:{}:{}", self.cfg.instance_id, agent_id, subject, predicate, tick);
-        if self.belief_receipts.contains_key(&command_id) || self.offered_ids.contains_key(&command_id) {
+        if self.belief_receipts.contains_key(&command_id) || self.belief_offer_ids.contains(&command_id) {
             return;
         }
-        // In the composition profile the put is an intent the composition submits at B3; the world's answer comes
-        // back through `apply_outcome` (NEXUS §11).
-        if provider_id == CONTRACT_WORLD {
-            if let Ok(parameters) = self.belief_parameters(agent_id, subject, predicate, value, confidence, source, channel) {
-                self.offered.push(self.offered_intent(agent_id, world::SET_BELIEF, parameters, &command_id));
-                self.offered_ids.insert(command_id.clone(), (agent_id.to_string(), None));
-            }
-            return;
+        // Held until the end of the step, then put with the actor's other beliefs of this step: one as
+        // `core:set_belief`, several as one `core:set_beliefs` (NEXUS 16). In the composition profile the put is
+        // an intent the composition submits at B3; the world's answer comes back through `apply_outcome`.
+        if let Ok(parameters) = self.belief_parameters(agent_id, subject, predicate, value, confidence, source, channel) {
+            self.belief_offer_ids.insert(command_id.clone());
+            self.belief_offers.entry(agent_id.to_string()).or_default().push((command_id, parameters));
         }
-        let receipt = match self.request_belief_update(provider_id, agent_id, subject, predicate, value, confidence, source, channel, &command_id) {
-            Ok(r) => r,
-            Err(e) => nexus::Receipt::rejected(&command_id, &e),
-        };
-        self.belief_receipt_order.push_back(command_id.clone());
-        while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
-            if let Some(old) = self.belief_receipt_order.pop_front() {
-                self.belief_receipts.remove(&old);
+    }
+
+    /// Puts the beliefs each actor offered during this step: one belief goes as `core:set_belief` under its own
+    /// id; several go as one `core:set_beliefs` for the holder under `<instance>:beliefs:<agent>:<tick>`. The
+    /// world's receipt is recorded under the id it answers (NEXUS §9).
+    fn flush_belief_offers(&mut self, provider_id: &str, tick: Tick) {
+        let offers = std::mem::take(&mut self.belief_offers);
+        self.belief_offer_ids.clear();
+        for (agent_id, entries) in offers {
+            let (command_id, action, params) = match entries.len() {
+                1 => {
+                    let (id, params) = entries.into_iter().next().expect("one entry");
+                    (id, world::SET_BELIEF, params)
+                }
+                _ => {
+                    let beliefs = entries.iter().map(|(_, p)| {
+                        let mut m = p.as_map().cloned().unwrap_or_default();
+                        m.remove("holder");
+                        Value::Map(m)
+                    }).collect();
+                    let holder = self.agent(&agent_id).map(|a| a.entity_id()).unwrap_or_default();
+                    (format!("{}:beliefs:{}:{}", self.cfg.instance_id, agent_id, tick), world::SET_BELIEFS, Value::map([("holder", holder.into()), ("beliefs", Value::List(beliefs))]))
+                }
+            };
+            if provider_id == CONTRACT_WORLD {
+                self.offered.push(self.offered_intent(&agent_id, action, params, &command_id));
+                self.offered_ids.insert(command_id, (agent_id, None));
+                continue;
             }
+            let receipt = match self.ask_provider(provider_id).and_then(|p| p.submit(&command_id, action, &params)) {
+                Ok(r) => r,
+                Err(e) => nexus::Receipt::rejected(&command_id, &e),
+            };
+            self.belief_receipt_order.push_back(command_id.clone());
+            while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
+                if let Some(old) = self.belief_receipt_order.pop_front() {
+                    self.belief_receipts.remove(&old);
+                }
+            }
+            self.belief_receipts.insert(command_id, receipt);
         }
-        self.belief_receipts.insert(command_id, receipt);
     }
 
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
@@ -1727,6 +1780,10 @@ impl AnimusKernel {
                     rule.apply(a, 1);
                 }
             }
+        }
+        // The beliefs offered during this step go to the world that owns them now, each actor's as one command.
+        if let Some(pid) = beliefs_world.as_deref() {
+            self.flush_belief_offers(pid, now);
         }
 
         // 5. Execute due scheduled events (skipping cancelled tokens) and attached kernel modules.

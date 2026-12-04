@@ -231,6 +231,10 @@ impl Provider for BeliefWorld {
         let mut inner = self.0.lock().unwrap();
         inner.submitted.push((intent.operation_id.clone(), intent.parameters.clone()));
         let rejected = |code: ErrorCode, message: &str| Receipt::rejected(&intent.operation_id, &nexus::NexusError::new(code, message));
+        if intent.action_type == world::SET_BELIEFS {
+            let taken = intent.parameters.get("beliefs").and_then(Value::as_list).map_or(false, |l| !l.is_empty()) && intent.parameters.get("holder").and_then(Value::as_str).map_or(false, |h| !h.is_empty());
+            return Ok(if taken { Receipt::new(&intent.operation_id, Status::Accepted) } else { rejected(ErrorCode::InvalidSchema, "a batch of beliefs names its holder and at least one belief") });
+        }
         if intent.action_type != world::SET_BELIEF {
             return Ok(rejected(ErrorCode::Unsupported, "not taken"));
         }
@@ -568,15 +572,25 @@ fn an_inferred_belief_is_put_to_the_world_with_the_rule_as_its_source() {
     k.start().unwrap();
     k.step(1, 100).unwrap();
     assert_eq!(k.beliefs["agent:a"].get("market:1", "cheap").clone(), true.into());
+    // The observation and the inference are one actor's beliefs of one step: one command, one event (NEXUS 16),
+    // each entry what the single command would carry.
+    let entry = |subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str| {
+        let mut r = belief_request("person:a", subject, predicate, value, confidence, source, channel);
+        if let Value::Map(m) = &mut r {
+            m.remove("holder");
+        }
+        r
+    };
     assert_eq!(
         world.submitted(),
-        vec![
-            (belief_command("inferred", "agent:a", "market:1", "stock", 1), belief_request("person:a", "market:1", "stock", 120.into(), 1000, "tiny:world", "example:stock")),
-            (belief_command("inferred", "agent:a", "market:1", "cheap", 1), belief_request("person:a", "market:1", "cheap", true.into(), 800, "infer:cheap", "inference")),
-        ]
+        vec![(
+            "inferred:beliefs:agent:a:1".to_string(),
+            Value::map([("holder", s("person:a")), ("beliefs", Value::List(vec![entry("market:1", "stock", 120.into(), 1000, "tiny:world", "example:stock"), entry("market:1", "cheap", true.into(), 800, "infer:cheap", "inference")]))])
+        )]
     );
+    assert_eq!(k.belief_receipts["inferred:beliefs:agent:a:1"].status, Status::Accepted, "the batch's receipt is recorded under its id");
     k.step(2, 100).unwrap();
-    assert_eq!(world.submitted().len(), 2, "the same inference on the same evidence puts nothing");
+    assert_eq!(world.submitted().len(), 1, "the same inference on the same evidence puts nothing");
 }
 
 // ----------------------------------------------- the world's committed belief is the actor's (A11)
@@ -784,4 +798,65 @@ fn through_the_composition_the_world_declared_at_b2_receives_the_actors_beliefs_
     comp.step_tick(&mut world, Some(&mut k), None, &Observer::unrestricted("coord"), 1, 100).unwrap();
     assert!(world.submitted().is_empty(), "nothing is put to a world that owns no beliefs");
     assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into(), "the actor still believes it");
+}
+
+/// The beliefs an actor forms in one step go to the world as one command, and what the world commits for them
+/// comes back as one event (NEXUS 16: bulk, not a record at a time): two perception rules form two beliefs in one
+/// tick, the world takes one `core:set_beliefs`, and its `beliefs.updated` rewrites both.
+#[test]
+fn beliefs_an_actor_forms_in_one_step_are_put_as_one_command_and_come_back_as_one_event() {
+    let (world, mut k) = with_world("batched");
+    k.perception_rules.push(stock_rule(700));
+    let mut price = stock_rule(600);
+    price.id = "example:price".into();
+    price.event_type = "example:price".into();
+    price.predicate = PerceptionSource::Literal("price".into());
+    price.value = PerceptionSource::Payload("amount".into());
+    k.perception_rules.push(price);
+    world.publish("example:stock", vec!["market:1"], Value::map([("market", "market:1".into()), ("amount", 120.into())]), PUBLIC_POLICY);
+    world.publish("example:price", vec!["market:1"], Value::map([("market", "market:1".into()), ("amount", 9.into())]), PUBLIC_POLICY);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    let submitted = world.submitted();
+    assert_eq!(submitted.len(), 1, "one command for the actor's two beliefs: {submitted:?}");
+    assert_eq!(submitted[0].0, "batched:beliefs:agent:a:1");
+    assert_eq!(submitted[0].1.get("holder").and_then(Value::as_str), Some("person:a"));
+    let beliefs = submitted[0].1.get("beliefs").and_then(Value::as_list).unwrap();
+    assert_eq!(beliefs.len(), 2);
+    assert_eq!(k.belief_receipts["batched:beliefs:agent:a:1"].status, Status::Accepted);
+    // The world's one event for both rewrites both (A11).
+    let entry = |predicate: &str, value: Value| Value::map([("id", s(&format!("belief:person:a:market:1:{predicate}"))), ("holder", s("person:a")), ("subject", s("market:1")), ("predicate", s(predicate)), ("value", value), ("confidence", 900.into()), ("sources", Value::List(vec![s("tiny:world")]))]);
+    world.publish("beliefs.updated", vec!["person:a"], Value::map([("holder", s("person:a")), ("beliefs", Value::List(vec![entry("stock", 120.into()), entry("price", 9.into())]))]), "belief:person:a");
+    k.step(2, 100).unwrap();
+    assert_eq!(held(&k, "market:1", "stock").confidence, 900);
+    assert_eq!(held(&k, "market:1", "price").confidence, 900);
+    assert_eq!(held(&k, "market:1", "price").value, 9.into());
+}
+
+/// Through the composition too: two beliefs formed in one collection leave as one `core:set_beliefs` intent at B3.
+#[test]
+fn through_the_composition_two_beliefs_of_one_actor_are_one_intent() {
+    let mut world = BeliefWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new("batchedc", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.perception_rules.push(stock_rule(700));
+    let mut price = stock_rule(600);
+    price.id = "example:price".into();
+    price.event_type = "example:price".into();
+    price.predicate = PerceptionSource::Literal("price".into());
+    k.perception_rules.push(price);
+    world.publish("example:stock", vec!["market:1"], Value::map([("market", "market:1".into()), ("amount", 120.into())]), PUBLIC_POLICY);
+    world.publish("example:price", vec!["market:1"], Value::map([("market", "market:1".into()), ("amount", 9.into())]), PUBLIC_POLICY);
+    k.start().unwrap();
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:batchedc".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:b", &slots, &[&world]).unwrap();
+    comp.step_tick(&mut world, Some(&mut k), None, &Observer::unrestricted("coord"), 1, 100).unwrap();
+    let submitted = world.submitted();
+    assert_eq!(submitted.len(), 1, "{submitted:?}");
+    assert_eq!(submitted[0].0, "batchedc:beliefs:agent:a:1");
+    assert_eq!(k.belief_receipts["batchedc:beliefs:agent:a:1"].status, Status::Accepted);
+}
+
+fn s(x: &str) -> Value {
+    x.into()
 }

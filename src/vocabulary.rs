@@ -99,6 +99,10 @@ pub mod world {
     /// `fact` (a world record the belief is about), `confidence` (0..=1000), and optionally `source` and
     /// `channel` (where the holder learned it).
     pub const SET_BELIEF: &str = "core:set_belief";
+    /// Several beliefs of one holder as one command (EDICT's own name; NEXUS 16: bulk, not a record at a time).
+    pub const SET_BELIEFS: &str = "core:set_beliefs";
+    /// One event for a batch of a holder's beliefs (EDICT's own name).
+    pub const BELIEFS_UPDATED: &str = "beliefs.updated";
     /// The event a world commits when a holder's belief changes, as `core:set_belief` commits it. The holder
     /// and what the belief is about are its subjects, in that order; the payload holds `id`, `holder`,
     /// `subject`, `predicate`, `value`, `confidence` and, when the world says so, `sources` and `fact`. Its
