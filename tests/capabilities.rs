@@ -138,10 +138,11 @@ impl Provider for Grants {
         SharedQuery::try_from_value(q)?.expect("a shared query");
         Ok(ProjectionPage { frontier: self.frontier(), items: vec![] })
     }
-    fn read_events(&self, after: Cursor, limit: usize, o: &Observer) -> Result<nexus::provider::EventPage> {
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
         let (events, next_cursor) = {
             let inner = self.0.lock().unwrap();
-            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility)).cloned().collect(), inner.events.len() as u64)
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(), inner.events.len() as u64)
         };
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
     }

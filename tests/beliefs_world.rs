@@ -219,10 +219,11 @@ impl Provider for BeliefWorld {
             _ => Ok(ProjectionPage { frontier: self.frontier(), items: vec![] }),
         }
     }
-    fn read_events(&self, after: Cursor, limit: usize, o: &Observer) -> Result<nexus::provider::EventPage> {
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
         let (events, next_cursor) = {
             let inner = self.0.lock().unwrap();
-            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o)).cloned().collect(), inner.events.len() as u64)
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(), inner.events.len() as u64)
         };
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
     }
@@ -359,7 +360,7 @@ fn observer_policies_are_granted_by_the_host_and_saved_with_the_agent() {
         if let Some(p) = policies {
             parameters.insert("observer_policies".to_string(), Value::List(p.into_iter().map(Value::from).collect()));
         }
-        Intent { operation_id: operation_id.into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::Map(parameters) }
+        Intent { operation_id: operation_id.into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::Map(parameters) }
     };
     assert_eq!(Provider::submit(&mut k, &create("op:create", "agent:n", Some(vec!["guild:inner"]))).unwrap().status, Status::Completed);
     assert_eq!(k.agents["agent:n"].observer_policies, BTreeSet::from(["guild:inner".to_string()]));

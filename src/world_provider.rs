@@ -291,6 +291,9 @@ pub struct ReferenceGraphWorld {
     /// The committed events, each numbered once under the world's own ids (`<id>:event:<sequence>`).
     pub events: Vec<Event>,
     pub receipts: BTreeMap<String, Receipt>,
+    /// The canonical hash of each command's type and parameters, by command id (NEXUS §9): the same id with another
+    /// payload is a conflict, not a replay.
+    pub command_hashes: BTreeMap<String, String>,
     next_seq: u64,
     /// Optional fault injection: skip this event sequence to test V-016 gap detection.
     pub inject_gap_at: Option<u64>,
@@ -312,6 +315,7 @@ impl ReferenceGraphWorld {
             reservations: BTreeMap::new(),
             events: Vec::new(),
             receipts: BTreeMap::new(),
+            command_hashes: BTreeMap::new(),
             next_seq: 1,
             inject_gap_at: None,
             unavailable: false,
@@ -632,10 +636,16 @@ impl WorldProvider for ReferenceGraphWorld {
         if self.read_only {
             return Err(NexusError::new(ErrorCode::NotAuthorised, "read-only provider rejects commands"));
         }
-        // Idempotent receipt lookup (V-009, V-010)
+        // Idempotent receipt lookup (V-009, V-010): the same command again gets its receipt; the same id with another
+        // payload is a conflict (NEXUS §9).
+        let hash = nexus::json::hash(&Value::map([("type", command_type.into()), ("parameters", params.clone())]));
         if let Some(prev) = self.receipts.get(command_id) {
-            return Ok(prev.clone());
+            if self.command_hashes.get(command_id).map_or(true, |h| *h == hash) {
+                return Ok(prev.clone());
+            }
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{command_id} reused with a different payload")));
         }
+        self.command_hashes.insert(command_id.into(), hash);
         let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let n = |k: &str| params.get(k).and_then(Value::as_int).unwrap_or(0);
         let opt = |k: &str| params.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());

@@ -170,8 +170,9 @@ impl Provider for Space {
         let items = if item == Value::Null { vec![] } else { vec![item] };
         Ok(ProjectionPage { frontier: self.get_frontier("space")?, items })
     }
-    fn read_events(&self, _after: Cursor, _limit: usize, _o: &Observer) -> Result<nexus::provider::EventPage> {
-        Ok(nexus::provider::EventPage { events: vec![], next_cursor: 0, frontier: self.get_frontier("space")? })
+    fn read_events(&self, scope: &str, _after: Cursor, through: Option<Cursor>, _filter: &nexus::EventFilter, _o: &Observer, _limit: usize) -> Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
+        Ok(nexus::provider::EventPage { events: vec![], next_cursor: through.unwrap_or(0), frontier: self.get_frontier("space")? })
     }
 }
 

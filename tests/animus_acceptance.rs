@@ -168,6 +168,12 @@ fn v008_v009_v010_v022_contention_idempotency_reconcile_and_trade() {
     let r2 = w.submit("c2", "reserve", &Value::map([("reservation_id", s("r2")), ("location", s("market")), ("resource", s("food")), ("amount", 3.into()), ("owner", s("a2"))])).unwrap();
     assert_eq!(r2.status, Status::Rejected);
     assert_eq!(r2.code, Some(ErrorCode::InsufficientResource));
+    // NEXUS §9: the same command again is a replay (its original receipt); the same id with another payload is a conflict.
+    let again = w.submit("c1", "reserve", &Value::map([("reservation_id", s("r1")), ("location", s("market")), ("resource", s("food")), ("amount", 4.into()), ("owner", s("a1"))])).unwrap();
+    assert_eq!(again, r1, "a replay returns the original receipt");
+    let other = w.submit("c1", "reserve", &Value::map([("reservation_id", s("r1")), ("location", s("market")), ("resource", s("food")), ("amount", 2.into()), ("owner", s("a1"))])).unwrap_err();
+    assert_eq!(other.code, ErrorCode::DuplicateConflict, "the same id with another payload");
+    assert_eq!(w.available_stock("market", "food"), 1, "and nothing was reserved twice");
 
     // V-010: Timeout after commit reconciles via status without re-executing
     let mut k = AnimusKernel::new(KernelConfig::new("rec_test", 1));
@@ -509,13 +515,17 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
         action_type: "agent.create".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([("agent_id", "agent:conformance".into())]),
     };
-    nexus::conformance::check_submission_contract(&mut k, &intent).unwrap();
+    nexus::conformance::check_submission_contract(&mut k, nexus::journal::DECISION, &intent).unwrap();
     assert!(k.agents.contains_key("agent:conformance"));
     assert_eq!(nexus::Provider::submit(&mut k, &Intent { action_type: "animus:ping".into(), operation_id: "animus:op:2".into(), ..intent }).unwrap().status, Status::Rejected);
-    nexus::conformance::check_stale_cursor(&k).unwrap();
-    nexus::conformance::check_filtered_cursor(&k, "restricted").unwrap();
+    // The kernel keeps the decision journal (NEXUS 10), read by its own scope through the contract (NEXUS 8).
+    nexus::conformance::check_stale_cursor(&k, nexus::journal::DECISION).unwrap();
+    nexus::conformance::check_filtered_cursor(&k, nexus::journal::DECISION, "restricted").unwrap();
+    nexus::conformance::check_scope_and_through(&k, nexus::journal::DECISION).unwrap();
+    let created = nexus::Provider::read_events(&k, nexus::journal::DECISION, 0, None, &nexus::EventFilter::of_type("agent.created"), &nexus::Observer::unrestricted("t"), 1000).unwrap();
+    assert!(created.events.iter().any(|e| e.subject_ids.contains(&"agent:conformance".to_string())), "the filter finds why the journal grew");
 }

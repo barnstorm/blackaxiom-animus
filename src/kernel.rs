@@ -2129,13 +2129,19 @@ impl nexus::Provider for AnimusKernel {
         Ok(nexus::provider::ProjectionPage { frontier: f, items })
     }
 
-    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &nexus::Observer) -> Result<nexus::provider::EventPage> {
-        let head = self.event_log.len() as u64;
-        if after > head {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} beyond head {head}")));
+    /// The kernel's decision journal (NEXUS §10: what its actors chose and why), read through the contract (NEXUS §8).
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &nexus::Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        if scope != nexus::journal::DECISION {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("the kernel keeps the {} journal, not {scope}", nexus::journal::DECISION)));
         }
-        let slice: Vec<_> = self.event_log.iter().skip(after as usize).take(limit).collect();
-        let next_cursor = after + slice.len() as u64;
+        let head = self.event_log.len() as u64;
+        let through = through.unwrap_or(head);
+        if after > head || through > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
+        }
+        let end = through.min(after.saturating_add(limit as u64));
+        let slice: Vec<_> = self.event_log.iter().skip(after as usize).take((end - after) as usize).collect();
+        let next_cursor = end;
         let source = format!("animus:{}", self.cfg.instance_id);
         let events = slice
             .into_iter()
@@ -2155,6 +2161,7 @@ impl nexus::Provider for AnimusKernel {
                 visibility: "public".into(),
                 schema_version: 1,
             })
+            .filter(|e| filter.matches(e))
             .collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("animus")? })
     }
@@ -2305,7 +2312,7 @@ impl nexus::DecisionCollector for AnimusKernel {
             // With no world of its own, perceive what the world committed since the last collection through the
             // contract: the phase view carries the journal up to the phase, observer-scoped.
             let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
-            if let Ok(page) = world.read_events(cursor, 256, observer) {
+            if let Ok(page) = world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, 256) {
                 self.perceive_nexus_events(&page.events, tick);
                 self.provider_cursors.insert("nexus".into(), page.next_cursor);
             }
@@ -2325,7 +2332,7 @@ impl nexus::DecisionCollector for AnimusKernel {
                 action_type: i.action_type,
                 schema_version: 1,
                 effective_tick: Some(i.requested_tick),
-                expected_revision: None,
+                expected_revisions: Default::default(),
                 execution_epoch: Some(i.execution_epoch),
                 parameters: i.parameters,
             })

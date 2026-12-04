@@ -51,8 +51,9 @@ impl Provider for TinyWorld {
             _ => Ok(ProjectionPage { frontier: self.frontier(), items: vec![] }),
         }
     }
-    fn read_events(&self, after: Cursor, limit: usize, o: &Observer) -> Result<nexus::provider::EventPage> {
-        let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility)).cloned().collect();
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
+        let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect();
         Ok(nexus::provider::EventPage { events, next_cursor: self.events.len() as u64, frontier: self.frontier() })
     }
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
@@ -134,12 +135,12 @@ fn committed_world_events_address_the_bound_actor_after_restore() {
         action_type: "example:message".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([("recipient", "person:listener".into()), ("message", "news".into())]),
     }).unwrap();
     world.events[0].subject_ids.push("person:listener".into());
-    let page = world.read_events(0, 10, &Observer::unrestricted("example:observer")).unwrap();
+    let page = world.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), &Observer::unrestricted("example:observer"), 10).unwrap();
     DecisionCollector::observe_events(&mut restored, &page.events).unwrap();
     restored.step(1, 100).unwrap();
 
@@ -191,12 +192,12 @@ fn a_kernel_takes_any_nexus_provider_as_its_world_and_declares_family_scopes() {
 #[test]
 fn submit_creates_an_agent_or_takes_an_actors_intent_and_refuses_the_rest() {
     let mut k = running_kernel("k3");
-    let ping = Intent { operation_id: "op:ping".into(), issuer_id: "host".into(), actor_ref: None, action_type: "animus:ping".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::map([("k", 1.into())]) };
+    let ping = Intent { operation_id: "op:ping".into(), issuer_id: "host".into(), actor_ref: None, action_type: "animus:ping".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([("k", 1.into())]) };
     let r = Provider::submit(&mut k, &ping).unwrap();
     assert_eq!(r.status, Status::Rejected);
     assert_eq!(r.code, Some(ErrorCode::Unsupported), "nothing is accepted and then dropped");
 
-    let create = Intent { operation_id: "op:create".into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::map([("agent_id", "agent:new".into()), ("archetype", "trader".into())]) };
+    let create = Intent { operation_id: "op:create".into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([("agent_id", "agent:new".into()), ("archetype", "trader".into())]) };
     let r = Provider::submit(&mut k, &create).unwrap();
     assert_eq!(r.status, Status::Completed, "{r:?}");
     assert!(k.agents.contains_key("agent:new"), "the receipt says what happened");
@@ -390,7 +391,7 @@ fn committed_events_reach_the_kernel_once_per_scope_through_the_composition() {
         action_type: "example:news".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([("note", note.into())]),
     };
@@ -416,7 +417,7 @@ fn committed_events_reach_the_kernel_once_per_scope_through_the_composition() {
     let at = cursor(&kernel);
     assert_eq!(Some(at), comp.checkpoint().get("payload").and_then(|p| p.get("world_cursor")).and_then(Value::as_int), "the kernel's cursor is the composition's");
     assert_eq!(Some(at), rep.world_frontier.as_ref().map(|f| f.cursor as i64), "and the frontier the tick report published");
-    assert!(world.read_events(at as u64, 10, &obs).unwrap().events.is_empty(), "the next read after the kernel's cursor is empty");
+    assert!(world.read_events(nexus::journal::WORLD, at as u64, None, &nexus::EventFilter::any(), &obs, 10).unwrap().events.is_empty(), "the next read after the kernel's cursor is empty");
 }
 // ---------------------------------------------------------------- narrative requests (NEXUS §14, AUTH-003, AUTH-004)
 

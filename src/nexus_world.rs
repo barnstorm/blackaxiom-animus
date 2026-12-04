@@ -57,7 +57,7 @@ impl NexusWorld {
             action_type: command_type.into(),
             schema_version: 1,
             effective_tick: None,
-            expected_revision: None,
+            expected_revisions: Default::default(),
             execution_epoch: None,
             parameters: params.clone(),
         }
@@ -90,7 +90,7 @@ impl WorldProvider for NexusWorld {
     /// The provider's events as they are: NEXUS's `Event` is the kernel's event too, and the kernel reads
     /// each one's parties and visibility off it (`subject_ids`, `actor_id`, `visibility`, `witnesses`).
     fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<nexus::Event>> {
-        let page = self.borrowed().read_events(after_cursor, limit, &self.observer)?;
+        let page = self.borrowed().read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, limit)?;
         Ok(page.events)
     }
 
