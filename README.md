@@ -4,7 +4,7 @@
 
 Persistent autonomous agent middleware kernel (beliefs, motivations, GOAP planning, reliable execution, variable fidelity, cross-authority trade coordination, and C ABI `include/animus_sdk.h`).
 
-Depends only on `blackaxiom-nexus` and `blackaxiom-oracle`. Never links to EDICT, OMEN, or any game engine (`ARC-001`, `ARC-002`).
+Depends only on `blackaxiom-nexus`. Never links to ORACLE, EDICT, OMEN or any game engine (`ARC-001`, `ARC-002`; `tests/alone.rs`, AN-V044, fails if any of them enters the tree).
 
 ```
 cargo test                                   # 13 suites (V-001..V-022 + Addendum 01 AN-V023..AN-V044)
