@@ -17,7 +17,7 @@ use animus::vocabulary::{event, world};
 use animus::world_provider::ReferenceGraphWorld;
 use nexus::ownership::family;
 use nexus::provider::{event_readable, ProjectionPage, PUBLIC_POLICY};
-use nexus::{cap, Advance, Cursor, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
+use nexus::{cap, Advance, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -390,6 +390,7 @@ fn a_selected_goal_is_put_to_the_world_and_a_switch_cancels_the_old_goal_before_
     Advance::advance_to(&mut world, 1, 100).unwrap();
     k.step(2, 100).unwrap();
     assert_eq!(current(&k).as_deref(), Some("goal:eat"));
+    assert_eq!(logged(&k, event::GOAL_PROJECTED), vec![("goal:eat".into(), "SET".into())]);
     assert_eq!(world.submitted().len(), 1);
 
     // Danger makes the higher-priority goal eligible: the goal left is cancelled first, then the new one is set.
@@ -542,4 +543,150 @@ fn observation_mode_issues_no_goal_update() {
     assert_eq!(k.request_goal_update("tiny:world", "agent:a", Some("goal:eat"), "op:x").unwrap_err().code, ErrorCode::NotAuthorised);
     assert_eq!(k.request_goal_update("tiny:world", "agent:a", None, "op:y").unwrap_err().code, ErrorCode::NotAuthorised);
     assert!(world.submitted().is_empty());
+}
+
+// -------------------------------------------------- the world's committed goal is the actor's (A11)
+
+/// What the world commits about the individual is the actor's goal (addendum A11): a `goal.set` for the actor's
+/// world entity that names a goal the kernel has a definition for makes it the actor's current goal, from the
+/// event's tick; the plan is marked for validation and the actor wakes. A name the kernel has no definition for
+/// is not adopted (it cannot plan such a goal) and is logged as unknown. Another individual's goal is not the
+/// actor's, and one the actor may not see writes nothing. Nothing is put to the world: its word is where the
+/// goal came from.
+#[test]
+fn the_worlds_goal_set_is_the_actors_and_an_unknown_name_is_not_adopted() {
+    let (world, mut k) = with_world("given");
+    k.goals = vec![goal("goal:patrol", 1), goal("goal:rest", 1)];
+    k.actions = vec![action("goal:patrol"), action("goal:rest")];
+    k.start().unwrap();
+    // The host gives the actor a goal through the world. The actor would not decide again until tick 50.
+    world.at(1);
+    world.publish_set("person:a", "goal:patrol");
+    k.agents.get_mut("agent:a").unwrap().next_decision_tick = 50;
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    assert_eq!(k.agents["agent:a"].goal_since_tick, 1, "the event's tick");
+    assert_eq!(logged(&k, event::GOAL_PROJECTED), vec![("goal:patrol".into(), "SET".into())]);
+    assert_eq!(k.plans["agent:a"].goal_id, "goal:patrol", "woken: it planned for the goal the world gave it at the event's tick, not at 50");
+    assert_eq!(k.agents["agent:a"].next_decision_tick, 2);
+    assert!(world.submitted().is_empty(), "nothing is put: the goal came from the world");
+
+    // A name the kernel has no definition for is not adopted: it cannot plan such a goal.
+    world.at(2);
+    world.publish_set("person:a", "goal:elsewhere");
+    k.step(2, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    assert_eq!(logged(&k, event::GOAL_UNKNOWN), vec![("goal:elsewhere".into(), "SET".into())]);
+    assert_eq!(logged(&k, event::GOAL_PROJECTED).len(), 1);
+
+    // Another individual's goal is not the actor's.
+    world.at(3);
+    world.publish_set("person:z", "goal:rest");
+    k.step(3, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    assert_eq!(logged(&k, event::GOAL_PROJECTED).len(), 1);
+
+    // One the actor may not see writes nothing.
+    world.at(4);
+    world.publish_set_under("person:a", "goal:rest", "sealed");
+    k.step(4, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    assert_eq!(logged(&k, event::GOAL_PROJECTED).len(), 1);
+    assert_eq!(logged(&k, event::GOAL_UNKNOWN).len(), 1);
+    assert!(world.submitted().is_empty());
+}
+
+/// The world's word is final for whether the actor still pursues a goal: `goal.completed`, `goal.expired` and
+/// `goal.cancelled` for the actor's current goal clear it, mark the plan for validation and wake the actor. An
+/// end for a goal that is not the actor's current one, or for another individual, writes nothing. Nothing is put
+/// to the world: the world ended it.
+#[test]
+fn completed_expired_and_cancelled_goals_of_the_actor_clear_its_goal_and_wake_it() {
+    let (mut world, mut k) = with_world("ended");
+    k.goals = vec![goal_while("goal:patrol", 1, "duty", 500)];
+    k.actions = vec![action("goal:patrol")];
+    k.agents.get_mut("agent:a").unwrap().needs.insert("duty".into(), 1000);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    Advance::advance_to(&mut world, 1, 100).unwrap();
+    k.step(2, 100).unwrap();
+    assert_eq!(logged(&k, event::GOAL_PROJECTED), vec![("goal:patrol".into(), "SET".into())]);
+    let mut projected = 1;
+    for (tick, end, reason) in [(3, GoalWorld::complete as fn(&GoalWorld, &str, &str), "COMPLETED"), (5, GoalWorld::expire, "EXPIRED"), (7, GoalWorld::cancel, "CANCELLED")] {
+        // The host gives the goal again through the world; the actor takes it up, and plans for it while its need
+        // still asks for it.
+        world.at(tick - 1);
+        world.publish_set("person:a", "goal:patrol");
+        k.step(tick - 1, 100).unwrap();
+        assert_eq!(current(&k).as_deref(), Some("goal:patrol"), "taken up again at {}", tick - 1);
+        projected += 1;
+        assert!(k.plans["agent:a"].valid, "planned for");
+        // The need no longer asks for the goal, so the kernel's own selection does not choose it again, and the
+        // actor would not decide until 50: what follows is the world's doing.
+        k.agents.get_mut("agent:a").unwrap().needs.insert("duty".into(), 0);
+        k.agents.get_mut("agent:a").unwrap().next_decision_tick = 50;
+        // The world ends it.
+        world.at(tick);
+        end(&world, "person:a", "goal:patrol");
+        k.step(tick, 100).unwrap();
+        assert_eq!(current(&k), None, "{reason}: the world's word is final");
+        assert!(!k.plans["agent:a"].valid, "{reason}: the plan is marked for validation");
+        assert_eq!(k.agents["agent:a"].next_decision_tick, tick + 1, "{reason}: woken, it decided at the event's tick, not at 50");
+        projected += 1;
+        assert_eq!(logged(&k, event::GOAL_PROJECTED).last(), Some(&("goal:patrol".to_string(), reason.to_string())));
+        assert_eq!(logged(&k, event::GOAL_PROJECTED).len(), projected);
+        assert_eq!(world.submitted().len(), 1, "nothing is put: the world ended it");
+        k.agents.get_mut("agent:a").unwrap().needs.insert("duty".into(), 1000);
+    }
+
+    // An end for a goal that is not the actor's current one writes nothing.
+    world.at(8);
+    world.publish_set("person:a", "goal:patrol");
+    k.step(8, 100).unwrap();
+    projected += 1;
+    world.seed("person:a", "goal:other", "active");
+    world.at(9);
+    world.complete("person:a", "goal:other");
+    k.step(9, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    assert_eq!(logged(&k, event::GOAL_PROJECTED).len(), projected);
+
+    // Nor for another individual's.
+    world.seed("person:z", "goal:patrol", "active");
+    world.at(10);
+    world.complete("person:z", "goal:patrol");
+    k.step(10, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    assert_eq!(logged(&k, event::GOAL_PROJECTED).len(), projected);
+}
+
+/// In the same-tick profile, without a world of its own, the projection is written from the events the
+/// composition delivers at B4, as the other projections are.
+#[test]
+fn in_the_same_tick_profile_the_projection_is_written_from_the_delivered_events() {
+    let mut k = AnimusKernel::new(KernelConfig::new("same_tick", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.goals = vec![goal("goal:patrol", 1)];
+    k.actions = vec![action("goal:patrol")];
+    assert!(k.provider_mut("tiny:world").is_none(), "no world of its own");
+    let ev = |seq: u64, tick: Tick, event_type: &str, name: &str| Event {
+        event_id: format!("edict:ev:{seq}"),
+        source: "edict:world".into(),
+        sequence: seq,
+        tick,
+        event_type: event_type.into(),
+        actor_id: None,
+        subject_ids: vec!["person:a".into()],
+        payload: record("person:a", name, "active").payload(),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: PUBLIC_POLICY.into(),
+        schema_version: 1,
+    };
+    DecisionCollector::observe_events(&mut k, &[ev(1, 1, world::GOAL_SET, "goal:patrol")]).unwrap();
+    assert_eq!((current(&k).as_deref(), k.agents["agent:a"].goal_since_tick), (Some("goal:patrol"), 1));
+    DecisionCollector::observe_events(&mut k, &[ev(2, 2, world::GOAL_COMPLETED, "goal:patrol")]).unwrap();
+    assert_eq!(current(&k), None);
+    assert_eq!(logged(&k, event::GOAL_PROJECTED), vec![("goal:patrol".into(), "SET".into()), ("goal:patrol".into(), "COMPLETED".into())]);
 }

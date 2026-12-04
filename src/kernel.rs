@@ -881,7 +881,7 @@ impl AnimusKernel {
 
     /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
     /// each actor's projections from it when it is the world committing a change to that actor's own
-    /// relationships, memberships, capabilities or beliefs (addendum A3, A5.1, A8, A11; AUTH-005).
+    /// relationships, memberships, capabilities, beliefs or goals (addendum A3, A5.1, A8, A11; AUTH-005).
     ///
     /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
     /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
@@ -890,6 +890,7 @@ impl AnimusKernel {
         self.project_membership(ev);
         self.project_capability(ev);
         self.project_belief(ev);
+        self.project_goal(ev);
         // Visibility bounds every sensor (V-005): only existing agents the event may reach.
         let public = ev.visibility == PUBLIC_POLICY;
         let visible: Vec<String> = self
@@ -1092,6 +1093,63 @@ impl AnimusKernel {
             a.next_decision_tick = a.next_decision_tick.min(self.tick);
         }
         changed
+    }
+
+    /// Writes an actor's goal from the world's committed record (addendum A11: when the world owns a goal, the
+    /// local projection is updated from the committed record). The individual is the event's subject; the payload
+    /// holds `id`, `individual` and `name`. For the actor that is the individual, and that may see the event:
+    /// `goal.set` naming a goal the kernel has a definition for makes it the actor's current goal, from the
+    /// event's tick, with the plan marked for validation (spec 10.3) and the actor woken (spec 13). A name the
+    /// kernel has no definition for is not adopted, since it cannot plan a goal it has no definition for (spec
+    /// 9.2), and is logged as unknown. `goal.cancelled`, `goal.completed` and `goal.expired` for the actor's
+    /// current goal clear it, mark the plan for validation and wake the actor: the world's word is final for
+    /// whether the actor still pursues the goal. An end for a goal that is not the actor's current one, another
+    /// individual's goal, or one the actor may not see writes nothing.
+    fn project_goal(&mut self, ev: &nexus::Event) {
+        let status = if ev.event_type == world::GOAL_SET {
+            "SET"
+        } else if ev.event_type == world::GOAL_CANCELLED {
+            "CANCELLED"
+        } else if ev.event_type == world::GOAL_COMPLETED {
+            "COMPLETED"
+        } else if ev.event_type == world::GOAL_EXPIRED {
+            "EXPIRED"
+        } else {
+            return;
+        };
+        let text = |k: &str| ev.payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let (Some(individual), Some(name)) = (text("individual"), text("name")) else { return };
+        let Some((id, _)) = self.agents.iter().find(|(id, a)| a.entity_id() == individual && may_see(ev, id, a)) else { return };
+        let id = id.clone();
+        if status == "SET" {
+            // The kernel cannot plan a goal it has no definition for (spec 9.2), so it does not adopt the name: the
+            // world's record stands, and the actor's does not move.
+            if !self.goals.iter().any(|g| g.id == name) {
+                self.record_event(&id, event::GOAL_UNKNOWN, &name, status);
+                return;
+            }
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.current_goal = Some(name.clone());
+                a.goal_since_tick = ev.tick;
+            }
+        } else {
+            let is_current = self.agents.get(&id).and_then(|a| a.current_goal.as_deref()) == Some(name.as_str());
+            if !is_current {
+                return;
+            }
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.current_goal = None;
+            }
+        }
+        // Marked for validation (spec 10.3): replanned at the next decision. A word from the world about the goal
+        // is a decision event (spec 13): an agent that decides only now and then is woken.
+        if let Some(plan) = self.plans.get_mut(&id) {
+            plan.valid = false;
+        }
+        if let Some(a) = self.agents.get_mut(&id) {
+            a.next_decision_tick = a.next_decision_tick.min(self.tick);
+        }
+        self.record_event(&id, event::GOAL_PROJECTED, &name, status);
     }
 
     /// Takes up the beliefs the world holds for each of `agent_ids`, from its answer to `SharedQuery::Beliefs`
