@@ -640,7 +640,8 @@ fn completed_expired_and_cancelled_goals_of_the_actor_clear_its_goal_and_wake_it
         k.agents.get_mut("agent:a").unwrap().needs.insert("duty".into(), 1000);
     }
 
-    // An end for a goal that is not the actor's current one writes nothing.
+    // An end for a goal of the actor that is not its current one moves no current goal, and is remembered as
+    // ended: the actor's own selection will not choose it until the world sets it.
     world.at(8);
     world.publish_set("person:a", "goal:patrol");
     k.step(8, 100).unwrap();
@@ -650,7 +651,9 @@ fn completed_expired_and_cancelled_goals_of_the_actor_clear_its_goal_and_wake_it
     world.complete("person:a", "goal:other");
     k.step(9, 100).unwrap();
     assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    projected += 1;
     assert_eq!(logged(&k, event::GOAL_PROJECTED).len(), projected);
+    assert!(k.agents["agent:a"].ended_goals.contains("goal:other"));
 
     // Nor for another individual's.
     world.seed("person:z", "goal:patrol", "active");
@@ -766,4 +769,50 @@ fn a_kernel_restored_beside_its_world_takes_up_the_active_goal_the_world_holds()
     facts.register_nexus_provider(Box::new(facts_world.clone()), Observer::unrestricted("animus")).unwrap();
     assert!(facts.agents["agent:a"].current_goal.is_none());
     assert!(facts_world.queries().iter().all(|q| q.get("kind").and_then(Value::as_str) != Some("goals")));
+}
+
+/// A goal the world ended stays ended for that actor until the world sets it again (NEXUS 7: the world's word is
+/// final): the kernel's own selection does not choose it again, however much the need asks, nothing more is put,
+/// and the actor's record remembers it across a snapshot.
+#[test]
+fn a_goal_the_world_ended_is_not_selected_again_until_the_world_sets_it() {
+    let (mut world, mut k) = with_world("ended2");
+    k.goals = vec![goal_while("goal:patrol", 1, "duty", 500)];
+    k.actions = vec![action("goal:patrol")];
+    k.agents.get_mut("agent:a").unwrap().needs.insert("duty".into(), 1000);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    Advance::advance_to(&mut world, 1, 100).unwrap();
+    k.step(2, 100).unwrap();
+    // The world completes it while the need still asks for it.
+    world.at(3);
+    world.complete("person:a", "goal:patrol");
+    k.step(3, 100).unwrap();
+    assert_eq!(current(&k), None);
+    assert!(k.agents["agent:a"].ended_goals.contains("goal:patrol"), "remembered as ended");
+    // The next decision, need asking: not chosen again, nothing put.
+    k.agents.get_mut("agent:a").unwrap().next_decision_tick = 4;
+    k.step(4, 100).unwrap();
+    assert_eq!(current(&k), None, "an ended goal is not the actor's again by its own choice");
+    assert_eq!(world.submitted().len(), 1, "nothing more is put");
+    // Remembered across a snapshot.
+    let snap = k.export_snapshot();
+    let mut again = AnimusKernel::new(KernelConfig::new("ended2", 1));
+    again.restore_snapshot(&snap).unwrap();
+    assert!(again.agents["agent:a"].ended_goals.contains("goal:patrol"));
+    // The world sets it again: pursued again.
+    world.at(5);
+    world.publish_set("person:a", "goal:patrol");
+    k.step(5, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+    assert!(k.agents["agent:a"].ended_goals.is_empty());
+    // And once more: expired, then a decision with the need asking does not take it back.
+    world.at(6);
+    world.expire("person:a", "goal:patrol");
+    k.step(6, 100).unwrap();
+    k.agents.get_mut("agent:a").unwrap().next_decision_tick = 7;
+    k.step(7, 100).unwrap();
+    assert_eq!(current(&k), None);
+    assert_eq!(world.submitted().len(), 1);
 }

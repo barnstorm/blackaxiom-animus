@@ -1140,14 +1140,22 @@ impl AnimusKernel {
             if let Some(a) = self.agents.get_mut(&id) {
                 a.current_goal = Some(name.clone());
                 a.goal_since_tick = ev.tick;
+                // Set afresh by the world: pursue-able again by the actor's own choice.
+                a.ended_goals.remove(&name);
             }
         } else {
+            // Ended by the world's word, current or not: the actor's own selection does not choose it again until
+            // the world sets it (NEXUS 7).
             let is_current = self.agents.get(&id).and_then(|a| a.current_goal.as_deref()) == Some(name.as_str());
-            if !is_current {
-                return;
-            }
             if let Some(a) = self.agents.get_mut(&id) {
-                a.current_goal = None;
+                a.ended_goals.insert(name.clone());
+                if is_current {
+                    a.current_goal = None;
+                }
+            }
+            if !is_current {
+                self.record_event(&id, event::GOAL_PROJECTED, &name, status);
+                return;
             }
         }
         // Marked for validation (spec 10.3): replanned at the next decision. A word from the world about the goal
@@ -1649,7 +1657,9 @@ impl AnimusKernel {
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
             let awaiting_outcome = self.intents.values().any(|i| i.agent_id == aid && !i.status.is_terminal());
-            let (goals, actions) = self.profile_for(&aid);
+            let (mut goals, actions) = self.profile_for(&aid);
+            // A goal the world ended for this actor is not its candidate again until the world sets it afresh.
+            goals.retain(|g| !self.agents[&aid].ended_goals.contains(&g.id));
             if goals.is_empty() {
                 continue;
             }
@@ -2142,6 +2152,8 @@ impl AnimusKernel {
                 a.memberships = names("memberships");
                 // A snapshot from before the host could grant policies grants none.
                 a.observer_policies = names("observer_policies");
+                // A snapshot from before ended goals were kept holds none.
+                a.ended_goals = names("ended_goals");
                 a.preferences = av.get("preferences").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
                 a.lifecycle = match av.get("lifecycle").and_then(Value::as_str) {
                     Some("suspended") => AgentLifecycle::Suspended,

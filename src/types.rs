@@ -109,6 +109,10 @@ pub struct AgentRecord {
     /// event may be scoped to for it to reach the actor (I-06). Saved with the agent; a snapshot from before
     /// grants none.
     pub observer_policies: BTreeSet<String>,
+    /// Goals the world ended for this actor (completed, expired or cancelled: NEXUS 7, the world's word is final),
+    /// which its own selection does not choose again until the world sets one of them afresh. Saved with the
+    /// agent; a snapshot from before holds none.
+    pub ended_goals: BTreeSet<String>,
     pub current_goal: Option<String>,
     pub goal_since_tick: Tick,
     pub active_intents: Vec<String>,
@@ -137,6 +141,7 @@ impl AgentRecord {
             preferences: BTreeMap::new(),
             memberships: BTreeSet::new(),
             observer_policies: BTreeSet::new(),
+            ended_goals: BTreeSet::new(),
             current_goal: None,
             goal_since_tick: 0,
             active_intents: Vec::new(),
@@ -162,6 +167,9 @@ impl AgentRecord {
             }
             if !self.observer_policies.is_empty() {
                 m.insert("observer_policies".into(), Value::List(self.observer_policies.iter().map(|s| s.as_str().into()).collect()));
+            }
+            if !self.ended_goals.is_empty() {
+                m.insert("ended_goals".into(), Value::List(self.ended_goals.iter().map(|s| s.as_str().into()).collect()));
             }
             if let Some(l) = lifecycle {
                 m.insert("lifecycle".into(), l.into());
