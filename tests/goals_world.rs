@@ -1,0 +1,545 @@
+//! Persistent goals are the world's when a world is present (NEXUS §7; addendum A3, A11; AUTH-005).
+//!
+//! A world that declares the `agent.goals` family in its descriptor owns every actor's persistent goals, and the
+//! kernel's `current_goal` is then a projection. It asks the world to set or cancel a goal (`core:set_goal` through
+//! the provider contract: `AnimusKernel::request_goal_update`, and the kernel's own request when it selects a goal
+//! for an actor, cancelling the one the actor leaves first), rewrites the goal from the world's committed `goal.set`,
+//! `goal.cancelled`, `goal.completed` and `goal.expired`, and takes the goal up from the world's answer to
+//! `SharedQuery::Goals` when a snapshot is restored beside the stream (spec 6.3). Without such a world (the
+//! reference graph world, no world at all) the kernel's own goal is the record, as it always was.
+
+use animus::beliefs::Observation;
+use animus::kernel::{AnimusKernel, KernelConfig};
+use animus::motivation::{AgentActionDef, GoalDef};
+use animus::types::{AgentRecord, DeploymentMode};
+use animus::GoapState;
+use animus::vocabulary::{event, world};
+use animus::world_provider::ReferenceGraphWorld;
+use nexus::ownership::family;
+use nexus::provider::{event_readable, ProjectionPage, PUBLIC_POLICY};
+use nexus::{cap, Advance, Cursor, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+/// One goal as the world keeps it: the record `core:set_goal` writes, in EDICT's shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GoalRecord {
+    id: String,
+    individual: String,
+    name: String,
+    /// The world's word: `active`, `completed`, `expired` or `cancelled`.
+    status: String,
+}
+
+impl GoalRecord {
+    /// The payload of every `goal.*` event: whose goal, and which.
+    fn payload(&self) -> Value {
+        Value::map([("id", self.id.as_str().into()), ("individual", self.individual.as_str().into()), ("name", self.name.as_str().into())])
+    }
+
+    /// An item of the answer to `SharedQuery::Goals`.
+    fn to_value(&self) -> Value {
+        Value::map([("id", self.id.as_str().into()), ("holder", self.individual.as_str().into()), ("name", self.name.as_str().into()), ("status", self.status.as_str().into()), ("priority", 100.into())])
+    }
+}
+
+fn record(individual: &str, name: &str, status: &str) -> GoalRecord {
+    GoalRecord { id: format!("goal:{individual}:{name}"), individual: individual.into(), name: name.into(), status: status.into() }
+}
+
+fn text(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// A world that is neither EDICT nor the reference world, reached only through `nexus::Provider`. It owns goals
+/// (it declares the `agent.goals` family): it takes `core:set_goal` into a map keyed by `(individual, name)` with
+/// its status, refusing the cancellation of a goal it does not hold as EDICT does, answers `SharedQuery::Goals` to
+/// an unrestricted observer, commits `goal.set` and `goal.cancelled` on advance as the command does, and commits
+/// `goal.completed` and `goal.expired` when the test says its own evaluation found so. Every event is public, as
+/// EDICT's are.
+#[derive(Clone, Default)]
+struct GoalWorld(Arc<Mutex<Inner>>);
+
+#[derive(Default)]
+struct Inner {
+    tick: Tick,
+    events: Vec<Event>,
+    /// `(individual, name)` -> the record.
+    goals: BTreeMap<(String, String), GoalRecord>,
+    receipts: BTreeMap<String, Receipt>,
+    /// `(command id, parameters)` of every `core:set_goal` taken, in order.
+    submitted: Vec<(String, Value)>,
+    /// Every query asked, in order.
+    queries: Vec<Value>,
+    /// Taken but not committed; committed on advance.
+    pending: Vec<(String, Value)>,
+    /// Refuse every `core:set_goal` (a refused request leaves the local goal as it is).
+    refuse: bool,
+    /// Declare the goals family (else the world owns facts only, and nothing is put to it).
+    owns_goals: bool,
+}
+
+impl GoalWorld {
+    fn new() -> Self {
+        GoalWorld(Arc::new(Mutex::new(Inner { owns_goals: true, ..Inner::default() })))
+    }
+
+    /// A world of the same kind that declares no goals family.
+    fn without_goals() -> Self {
+        GoalWorld::default()
+    }
+
+    fn frontier(&self) -> Frontier {
+        let inner = self.0.lock().unwrap();
+        Frontier { revision: Revision(format!("r{}", inner.events.len())), cursor: inner.events.len() as u64, tick: 1_000_000 }
+    }
+
+    /// The world's clock, which its events carry.
+    fn at(&self, tick: Tick) {
+        self.0.lock().unwrap().tick = tick;
+    }
+
+    fn push_event(&self, event_type: &str, r: &GoalRecord, visibility: &str) {
+        let mut inner = self.0.lock().unwrap();
+        let (seq, tick) = (inner.events.len() as u64 + 1, inner.tick);
+        inner.events.push(Event {
+            event_id: format!("tiny:ev:{seq}"),
+            source: "tiny:world".into(),
+            sequence: seq,
+            tick,
+            event_type: event_type.into(),
+            actor_id: None,
+            subject_ids: vec![r.individual.clone()],
+            payload: r.payload(),
+            cause_event_ids: Vec::new(),
+            correlation_id: None,
+            visibility: visibility.into(),
+            schema_version: 1,
+        });
+    }
+
+    /// The host gives an individual a goal through the world: the record is written and `goal.set` committed.
+    fn publish_set(&self, individual: &str, name: &str) {
+        self.publish_set_under(individual, name, PUBLIC_POLICY);
+    }
+
+    /// The same, under a visibility of the test's choosing.
+    fn publish_set_under(&self, individual: &str, name: &str, visibility: &str) {
+        let r = record(individual, name, "active");
+        self.0.lock().unwrap().goals.insert((r.individual.clone(), r.name.clone()), r.clone());
+        self.push_event(world::GOAL_SET, &r, visibility);
+    }
+
+    /// The world's own evaluation completed an active goal, and commits it.
+    fn complete(&self, individual: &str, name: &str) {
+        self.end(individual, name, "completed", world::GOAL_COMPLETED);
+    }
+
+    /// The world's own evaluation found the deadline passed, and commits it.
+    fn expire(&self, individual: &str, name: &str) {
+        self.end(individual, name, "expired", world::GOAL_EXPIRED);
+    }
+
+    /// The authority that set a goal cancels it: what `core:set_goal` with `status: cancelled` commits.
+    fn cancel(&self, individual: &str, name: &str) {
+        self.end(individual, name, "cancelled", world::GOAL_CANCELLED);
+    }
+
+    fn end(&self, individual: &str, name: &str, status: &str, event_type: &str) {
+        let r = {
+            let mut inner = self.0.lock().unwrap();
+            let r = inner.goals.get_mut(&(individual.to_string(), name.to_string())).expect("a goal the world holds");
+            r.status = status.into();
+            r.clone()
+        };
+        self.push_event(event_type, &r, PUBLIC_POLICY);
+    }
+
+    /// A goal the world held before the kernel knew: the record is written, no event is committed.
+    fn seed(&self, individual: &str, name: &str, status: &str) {
+        let r = record(individual, name, status);
+        self.0.lock().unwrap().goals.insert((r.individual.clone(), r.name.clone()), r);
+    }
+
+    /// Commits every `core:set_goal` taken since the last commit, as the command does: a goal is set active, or
+    /// one that is held is cancelled. Each commits its event under the individual.
+    fn commit(&self) {
+        let pending = std::mem::take(&mut self.0.lock().unwrap().pending);
+        for (_command_id, p) in pending {
+            let cancelled = p.get("status").and_then(Value::as_str) == Some("cancelled");
+            let r = {
+                let mut inner = self.0.lock().unwrap();
+                let r = inner.goals.entry((text(&p, "individual"), text(&p, "name"))).or_insert_with(|| record(&text(&p, "individual"), &text(&p, "name"), "active"));
+                r.status = if cancelled { "cancelled".into() } else { "active".into() };
+                r.clone()
+            };
+            self.push_event(if cancelled { world::GOAL_CANCELLED } else { world::GOAL_SET }, &r, PUBLIC_POLICY);
+        }
+    }
+
+    fn submitted(&self) -> Vec<(String, Value)> {
+        self.0.lock().unwrap().submitted.clone()
+    }
+
+    fn queries(&self) -> Vec<Value> {
+        self.0.lock().unwrap().queries.clone()
+    }
+
+    fn refuse(&self) {
+        self.0.lock().unwrap().refuse = true;
+    }
+
+    fn accept(&self) {
+        self.0.lock().unwrap().refuse = false;
+    }
+
+    fn records(&self) -> Vec<GoalRecord> {
+        self.0.lock().unwrap().goals.values().cloned().collect()
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap().events.clone()
+    }
+}
+
+impl Advance for GoalWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        self.0.lock().unwrap().tick = target;
+        self.commit();
+        Ok(self.frontier())
+    }
+}
+
+impl Provider for GoalWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new("tiny:world", "tiny_world", "1");
+        d.authority_scopes = if self.0.lock().unwrap().owns_goals { vec![family::GOALS.into(), family::FACTS.into()] } else { vec![family::FACTS.into()] };
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+    fn query_at(&self, _f: Option<&Frontier>, q: &Value, o: &Observer) -> Result<ProjectionPage> {
+        self.0.lock().unwrap().queries.push(q.clone());
+        match SharedQuery::try_from_value(q)?.expect("a shared query") {
+            // What the holder pursues, as the world keeps it. An unrestricted observer reads it; a scoped one reads nothing.
+            SharedQuery::Goals { holder, name } => Ok(ProjectionPage {
+                frontier: self.frontier(),
+                items: if o.unrestricted {
+                    self.0.lock().unwrap().goals.values().filter(|g| g.individual == holder && name.as_deref().map_or(true, |n| g.name == n)).map(GoalRecord::to_value).collect()
+                } else {
+                    Vec::new()
+                },
+            }),
+            _ => Ok(ProjectionPage { frontier: self.frontier(), items: vec![] }),
+        }
+    }
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
+        let (events, next_cursor) = {
+            let inner = self.0.lock().unwrap();
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(), inner.events.len() as u64)
+        };
+        Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
+    }
+    fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        let mut inner = self.0.lock().unwrap();
+        inner.submitted.push((intent.operation_id.clone(), intent.parameters.clone()));
+        let rejected = |code: ErrorCode, message: &str| Receipt::rejected(&intent.operation_id, &NexusError::new(code, message));
+        if intent.action_type != world::SET_GOAL {
+            return Ok(rejected(ErrorCode::Unsupported, "not taken"));
+        }
+        // A replay resubmits the same id: the world answers from its receipts (NEXUS §9).
+        if let Some(prev) = inner.receipts.get(&intent.operation_id) {
+            return Ok(prev.clone());
+        }
+        let (individual, name) = (text(&intent.parameters, "individual"), text(&intent.parameters, "name"));
+        let cancel = intent.parameters.get("status").and_then(Value::as_str) == Some("cancelled");
+        let receipt = if inner.refuse {
+            rejected(ErrorCode::NotAuthorised, "refused")
+        } else if individual.is_empty() || name.is_empty() {
+            rejected(ErrorCode::InvalidSchema, "a goal names its individual and its name")
+        } else if cancel && !inner.goals.contains_key(&(individual.clone(), name.clone())) {
+            // Cancelling names a goal and ends it; it does not invent its terms, as EDICT refuses an unknown goal.
+            rejected(ErrorCode::UnknownReference, &format!("goal:{individual}:{name}"))
+        } else {
+            inner.pending.push((intent.operation_id.clone(), intent.parameters.clone()));
+            Receipt::new(&intent.operation_id, Status::Accepted)
+        };
+        inner.receipts.insert(intent.operation_id.clone(), receipt.clone());
+        Ok(receipt)
+    }
+    fn status(&self, operation_id: &str) -> Result<Receipt> {
+        self.0.lock().unwrap().receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, operation_id))
+    }
+}
+
+/// An actor that is `person:<entity>` in the world.
+fn actor(id: &str, entity: &str) -> AgentRecord {
+    let mut a = AgentRecord::new(id, "trader");
+    a.world_entity = Some(RecordRef::new("tiny:world", "person", entity).unwrap());
+    a
+}
+
+/// A kernel with one actor (`agent:a`, `person:a` in the world) beside the goals world.
+fn with_world(id: &str) -> (GoalWorld, AnimusKernel) {
+    let world = GoalWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new(id, 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    (world, k)
+}
+
+/// A goal an actor may always pursue.
+fn goal(id: &str, priority: i64) -> GoalDef {
+    GoalDef {
+        id: id.into(),
+        priority_class: priority,
+        urgency: 100,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 0,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: GoapState::from([(format!("{id}.reached"), true.into())]),
+        min_commitment_ticks: 1,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: GoapState::new(),
+        terms: vec![],
+    }
+}
+
+/// A goal an actor may pursue once it believes `fact`.
+fn goal_when(id: &str, priority: i64, fact: &str) -> GoalDef {
+    let mut g = goal(id, priority);
+    g.eligibility = GoapState::from([(fact.to_string(), true.into())]);
+    g
+}
+
+/// A goal an actor may pursue while its `need` is at least `min`.
+fn goal_while(id: &str, priority: i64, need: &str, min: i64) -> GoalDef {
+    let mut g = goal(id, priority);
+    g.need_trigger = Some((need.into(), min));
+    g
+}
+
+fn action(id: &str) -> AgentActionDef {
+    AgentActionDef {
+        id: id.into(),
+        preconditions: GoapState::new(),
+        predicted_effects: GoapState::from([(format!("{id}.reached"), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    }
+}
+
+/// The actor comes to believe it is in danger, which makes `goal_when(.., "agent:a.danger")` eligible.
+fn danger(k: &mut AnimusKernel) {
+    k.push_observation(Observation { recipient: "agent:a".into(), subject: "agent:a".into(), predicate: "danger".into(), value: true.into(), tick: 0, source: "self".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+}
+
+/// The id under which the kernel puts an actor's goal to the world at `tick`: one a replay resubmits, so the
+/// world answers from its receipts.
+fn goal_command(instance: &str, agent: &str, name: &str, verb: &str, tick: Tick) -> String {
+    format!("{instance}:goal:{agent}:{name}:{verb}:{tick}")
+}
+
+fn set_goal(individual: &str, name: &str) -> Value {
+    Value::map([("individual", individual.into()), ("name", name.into())])
+}
+
+fn cancel_goal(individual: &str, name: &str) -> Value {
+    Value::map([("individual", individual.into()), ("name", name.into()), ("status", "cancelled".into())])
+}
+
+fn current(k: &AnimusKernel) -> Option<String> {
+    k.agents["agent:a"].current_goal.clone()
+}
+
+/// `(correlation id, reason code)` of every event of `event_type` logged for `agent:a`, in order.
+fn logged(k: &AnimusKernel, event_type: &str) -> Vec<(String, String)> {
+    k.filter_events(Some("agent:a"), Some(event_type)).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone())).collect()
+}
+
+// ------------------------------------------------------------- the world is asked (NEXUS §7, §9)
+
+/// A goal the kernel selects for an actor is put to the world as the actor's own (`core:set_goal`: the actor's
+/// world entity and the goal's name), under an id a replay resubmits, and the world's answer is recorded and
+/// logged. What the world commits is then the actor's, and nothing is put again while the goal stands. When the
+/// actor switches, the goal it leaves is cancelled before the new one is set.
+#[test]
+fn a_selected_goal_is_put_to_the_world_and_a_switch_cancels_the_old_goal_before_it_sets_the_new() {
+    let (mut world, mut k) = with_world("chosen");
+    k.goals = vec![goal("goal:eat", 1), goal_when("goal:flee", 2, "agent:a.danger")];
+    k.actions = vec![action("goal:eat"), action("goal:flee")];
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:eat"));
+    let set = goal_command("chosen", "agent:a", "goal:eat", "set", 1);
+    assert_eq!(world.submitted(), vec![(set.clone(), set_goal("person:a", "goal:eat"))]);
+    assert_eq!(k.goal_receipts[&set].status, Status::Accepted, "the world's answer is recorded");
+    assert_eq!(logged(&k, event::GOAL_PUT), vec![("goal:eat".into(), "accepted".into())], "and logged with the receipt's code");
+
+    // What the world commits is the actor's: the projection is written, and nothing is put again while the goal stands.
+    Advance::advance_to(&mut world, 1, 100).unwrap();
+    k.step(2, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:eat"));
+    assert_eq!(world.submitted().len(), 1);
+
+    // Danger makes the higher-priority goal eligible: the goal left is cancelled first, then the new one is set.
+    danger(&mut k);
+    k.step(3, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:flee"));
+    assert_eq!(
+        world.submitted()[1..],
+        vec![
+            (goal_command("chosen", "agent:a", "goal:eat", "cancel", 3), cancel_goal("person:a", "goal:eat")),
+            (goal_command("chosen", "agent:a", "goal:flee", "set", 3), set_goal("person:a", "goal:flee")),
+        ]
+    );
+    assert_eq!(k.goal_receipts[&goal_command("chosen", "agent:a", "goal:eat", "cancel", 3)].status, Status::Accepted);
+    assert_eq!(k.goal_receipts[&goal_command("chosen", "agent:a", "goal:flee", "set", 3)].status, Status::Accepted);
+    assert_eq!(logged(&k, event::GOAL_PUT), vec![("goal:eat".into(), "accepted".into()), ("goal:eat".into(), "accepted".into()), ("goal:flee".into(), "accepted".into())]);
+    k.step(4, 100).unwrap();
+    assert_eq!(world.submitted().len(), 3, "the goal that stands is not put again");
+
+    // What the world commits from the two: the one left is cancelled, the new one set; both public.
+    Advance::advance_to(&mut world, 4, 100).unwrap();
+    assert_eq!(world.records(), vec![record("person:a", "goal:eat", "cancelled"), record("person:a", "goal:flee", "active")]);
+    let events = world.events();
+    assert_eq!(events.iter().map(|e| (e.event_type.as_str(), e.visibility.as_str())).collect::<Vec<_>>(), vec![(world::GOAL_SET, PUBLIC_POLICY), (world::GOAL_CANCELLED, PUBLIC_POLICY), (world::GOAL_SET, PUBLIC_POLICY)]);
+}
+
+/// A refused request leaves the local goal as it is, records the receipt, and is not asked again while the goal
+/// stands. A later switch is asked under its own ids.
+#[test]
+fn a_refused_put_leaves_the_local_goal_as_it_is_and_is_not_asked_again() {
+    let (world, mut k) = with_world("refused");
+    k.goals = vec![goal("goal:eat", 1), goal_when("goal:flee", 2, "agent:a.danger")];
+    k.actions = vec![action("goal:eat"), action("goal:flee")];
+    world.refuse();
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:eat"), "the local goal stands");
+    assert_eq!(world.submitted().len(), 1, "asked once");
+    let refused = goal_command("refused", "agent:a", "goal:eat", "set", 1);
+    assert_eq!(k.goal_receipts[&refused].status, Status::Rejected);
+    assert_eq!(logged(&k, event::GOAL_PUT), vec![("goal:eat".into(), "rejected".into())]);
+    k.step(2, 100).unwrap();
+    assert_eq!(world.submitted().len(), 1, "not asked again while the goal stands");
+    world.accept();
+    danger(&mut k);
+    k.step(3, 100).unwrap();
+    assert_eq!(world.submitted().len(), 3, "the switch is asked under its own ids");
+    // The world never held the goal it refused, so it refuses the cancellation too, as EDICT refuses an unknown
+    // goal; the new goal is taken.
+    let cancel = &k.goal_receipts[&goal_command("refused", "agent:a", "goal:eat", "cancel", 3)];
+    assert_eq!((cancel.status, cancel.code), (Status::Rejected, Some(ErrorCode::UnknownReference)));
+    assert_eq!(k.goal_receipts[&goal_command("refused", "agent:a", "goal:flee", "set", 3)].status, Status::Accepted);
+}
+
+/// A goal update is asked of the world through the provider contract (`request_goal_update`, addendum A11): `Some`
+/// sets a goal, `None` cancels the actor's current one by name. Nothing is copied into the kernel's own record,
+/// which changes only when the world commits and the actor perceives it. With no current goal there is nothing
+/// to cancel: refused locally, nothing sent. An unknown world or actor is refused; what the world refuses comes
+/// back as its receipt.
+#[test]
+fn a_goal_update_is_asked_of_the_world_and_a_cancel_without_a_goal_is_refused_locally() {
+    let (mut world, mut k) = with_world("asked");
+    let r = k.request_goal_update("tiny:world", "agent:a", Some("goal:eat"), "op:g:1").unwrap();
+    assert_eq!(r.status, Status::Accepted);
+    assert_eq!(world.submitted(), vec![("op:g:1".to_string(), set_goal("person:a", "goal:eat"))]);
+    assert!(current(&k).is_none(), "a request is not a local copy");
+
+    // The world commits the goal it took (the kernel has not stepped, so it has not perceived it). Cancelling
+    // names the actor's current goal, which the world must hold.
+    Advance::advance_to(&mut world, 1, 100).unwrap();
+    k.agents.get_mut("agent:a").unwrap().current_goal = Some("goal:eat".into());
+    assert_eq!(k.request_goal_update("tiny:world", "agent:a", None, "op:g:2").unwrap().status, Status::Accepted);
+    assert_eq!(world.submitted()[1], ("op:g:2".to_string(), cancel_goal("person:a", "goal:eat")));
+    assert_eq!(current(&k).as_deref(), Some("goal:eat"), "and still nothing is copied");
+
+    // With no current goal there is nothing to cancel: refused locally, nothing sent.
+    k.agents.get_mut("agent:a").unwrap().current_goal = None;
+    assert_eq!(k.request_goal_update("tiny:world", "agent:a", None, "op:g:3").unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(world.submitted().len(), 2);
+
+    // A goal the world does not hold cannot be cancelled there: the world's refusal is the answer.
+    k.agents.get_mut("agent:a").unwrap().current_goal = Some("goal:never".into());
+    let r = k.request_goal_update("tiny:world", "agent:a", None, "op:g:4").unwrap();
+    assert_eq!((r.status, r.code), (Status::Rejected, Some(ErrorCode::UnknownReference)));
+
+    assert_eq!(k.request_goal_update("nowhere", "agent:a", Some("goal:eat"), "op:x").unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(k.request_goal_update("tiny:world", "agent:nobody", Some("goal:eat"), "op:y").unwrap_err().code, ErrorCode::UnknownReference);
+    assert!(k.goal_receipts.is_empty(), "a host's request is answered to the host; the receipts kept are the kernel's own");
+}
+
+/// A world that does not declare the goals family (the reference graph world, a world of facts) is asked nothing:
+/// the kernel's own goal is the record, as it always was. An actor with no world entity has no goals in the
+/// world, and puts nothing to a world that owns them.
+#[test]
+fn with_a_world_that_owns_no_goals_nothing_is_put_to_it() {
+    // The reference graph world, read-only here: anything put to it would come back refused and be recorded.
+    let mut reference = ReferenceGraphWorld::new("world");
+    reference.read_only = true;
+    reference.add_route("settlement", "market", 2, true);
+    let mut k = AnimusKernel::new(KernelConfig::new("reference", 1));
+    k.goals = vec![goal("goal:eat", 1)];
+    k.actions = vec![action("goal:eat")];
+    let mut a = AgentRecord::new("agent:a", "trader");
+    a.world_entity = Some(RecordRef::new("world", "person", "a").unwrap());
+    k.create_agent(a).unwrap();
+    k.register_provider(Box::new(reference)).unwrap();
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:eat"), "the goal is selected as before");
+    assert!(k.goal_receipts.is_empty(), "nothing was put to a world that owns no goals");
+
+    // A world of facts that declares no goals family.
+    let world = GoalWorld::without_goals();
+    let mut k = AnimusKernel::new(KernelConfig::new("facts", 1));
+    k.goals = vec![goal("goal:eat", 1)];
+    k.actions = vec![action("goal:eat")];
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:eat"));
+    assert!(world.submitted().is_empty());
+    assert!(k.goal_receipts.is_empty());
+    assert!(world.queries().iter().all(|q| q.get("kind").and_then(Value::as_str) != Some("goals")), "and asked nothing about goals");
+
+    // An actor with no world entity beside the goals world: nothing is put for it.
+    let (world, mut k) = with_world("noentity");
+    k.create_agent(AgentRecord::new("agent:own", "trader")).unwrap();
+    k.goals = vec![goal("goal:eat", 1)];
+    k.actions = vec![action("goal:eat")];
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.agents["agent:own"].current_goal.as_deref(), Some("goal:eat"), "it pursues its goal as before");
+    assert_eq!(world.submitted(), vec![(goal_command("noentity", "agent:a", "goal:eat", "set", 1), set_goal("person:a", "goal:eat"))]);
+}
+
+/// Observation mode issues no goal update, neither the kernel's own request nor a host's (V-003). The actor
+/// still decides.
+#[test]
+fn observation_mode_issues_no_goal_update() {
+    let (world, mut k) = with_world("watching");
+    k.cfg.deployment_mode = DeploymentMode::Observation;
+    k.goals = vec![goal("goal:eat", 1)];
+    k.actions = vec![action("goal:eat")];
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:eat"), "the actor still decides");
+    assert!(world.submitted().is_empty());
+    assert!(k.goal_receipts.is_empty(), "nothing was issued, so nothing came back");
+    assert_eq!(k.request_goal_update("tiny:world", "agent:a", Some("goal:eat"), "op:x").unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.request_goal_update("tiny:world", "agent:a", None, "op:y").unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(world.submitted().is_empty());
+}

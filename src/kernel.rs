@@ -249,6 +249,9 @@ pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
 /// Belief receipts kept (oldest dropped first).
 pub const MAX_BELIEF_RECEIPTS: usize = 1024;
 
+/// Goal receipts kept (oldest dropped first).
+pub const MAX_GOAL_RECEIPTS: usize = 1024;
+
 /// The channel an observation came through: the one its sensor recorded (a world that grades what was learned
 /// names it under `channel`), else the perception rule that taught it, else that it was an observation.
 fn channel_of(obs: &Observation) -> String {
@@ -353,6 +356,11 @@ pub struct AnimusKernel {
     /// saved: the world's record is the world's, and a replay resubmits the same id (spec 17).
     pub belief_receipts: BTreeMap<String, nexus::Receipt>,
     belief_receipt_order: VecDeque<String>,
+    /// Goal updates the kernel itself put to the world for an actor (a goal it selected for the actor, or one the
+    /// actor left): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Not saved: the
+    /// world's record is the world's, and a replay resubmits the same id (spec 17).
+    pub goal_receipts: BTreeMap<String, nexus::Receipt>,
+    goal_receipt_order: VecDeque<String>,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
     next_intent_seq: u64,
@@ -421,6 +429,8 @@ impl AnimusKernel {
             nexus_receipts: BTreeMap::new(),
             belief_receipts: BTreeMap::new(),
             belief_receipt_order: VecDeque::new(),
+            goal_receipts: BTreeMap::new(),
+            goal_receipt_order: VecDeque::new(),
             resync_count: 0,
             backpressure_rejections: 0,
             next_intent_seq: 1,
@@ -1220,6 +1230,60 @@ impl AnimusKernel {
         )
     }
 
+    /// The world that owns persistent goals, when there is one: the first registered provider, in id order, whose
+    /// descriptor declares `nexus::ownership::family::GOALS` (NEXUS §7). `None` when the kernel runs alone or beside
+    /// a world of another kind: its own goal record is then the record (addendum A3).
+    fn goals_provider(&self) -> Option<&str> {
+        self.providers.iter().find(|(_, p)| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::GOALS)).map(|(id, _)| id.as_str())
+    }
+
+    /// Asks the world to record what the actor pursues (NEXUS §7: persistent goals are the world's in the
+    /// integrated profile, so the kernel submits the world's own `core:set_goal` instead of keeping the only
+    /// copy; addendum A3, A11). `Some(name)` sets the goal for the actor's world entity; `None` cancels the
+    /// actor's current goal by name, and with no current goal there is nothing to cancel: refused locally, nothing
+    /// sent. The kernel's own record does not change: it is rewritten when the world commits `goal.set` or
+    /// `goal.cancelled` and the actor perceives it. Observation mode issues nothing (V-003).
+    pub fn request_goal_update(&mut self, provider_id: &str, agent_id: &str, goal: Option<&str>, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "goal update")?;
+        let individual = self.agent(agent_id)?.entity_id();
+        let params = match goal {
+            Some(name) => Value::map([("individual", individual.as_str().into()), ("name", name.into())]),
+            None => match self.agent(agent_id)?.current_goal.as_deref() {
+                Some(name) => Value::map([("individual", individual.as_str().into()), ("name", name.into()), ("status", "cancelled".into())]),
+                None => return Err(NexusError::new(ErrorCode::InvalidTransition, format!("agent {agent_id} has no goal to cancel for {command_id}"))),
+            },
+        };
+        self.ask_provider(provider_id)?.submit(command_id, world::SET_GOAL, &params)
+    }
+
+    /// Puts a goal the actor now pursues (`set`), or one it leaves (`cancel`), to the world that owns goals, as
+    /// the actor's own `core:set_goal` under the id a replay would resubmit (NEXUS §9), and records the world's
+    /// answer and logs it (`goal.put`, with the receipt's code). An actor with no world entity has no goals in
+    /// the world; a put already made this tick is not made again; in observation mode nothing is issued (V-003).
+    /// A refused or failed request leaves the local goal as it is.
+    fn offer_goal(&mut self, provider_id: &str, agent_id: &str, set: bool, name: &str, tick: Tick) {
+        if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
+            return;
+        }
+        let verb = if set { "set" } else { "cancel" };
+        let command_id = format!("{}:goal:{}:{}:{}:{}", self.cfg.instance_id, agent_id, name, verb, tick);
+        if self.goal_receipts.contains_key(&command_id) {
+            return;
+        }
+        let receipt = match self.request_goal_update(provider_id, agent_id, if set { Some(name) } else { None }, &command_id) {
+            Ok(r) => r,
+            Err(e) => nexus::Receipt::rejected(&command_id, &e),
+        };
+        self.record_event(agent_id, event::GOAL_PUT, name, receipt.status.as_str());
+        self.goal_receipt_order.push_back(command_id.clone());
+        while self.goal_receipt_order.len() > MAX_GOAL_RECEIPTS {
+            if let Some(old) = self.goal_receipt_order.pop_front() {
+                self.goal_receipts.remove(&old);
+            }
+        }
+        self.goal_receipts.insert(command_id, receipt);
+    }
+
     /// Puts a belief the actor has just formed or confirmed to the world that owns beliefs, as the actor's own
     /// `core:set_belief` under the id a replay would resubmit (NEXUS §9), and records the world's answer. An
     /// actor with no world entity has no beliefs in the world; a belief already put this tick is not put again;
@@ -1354,6 +1418,7 @@ impl AnimusKernel {
         // belief either way: it is the projection, rewritten when the world commits (`project_belief`). Standalone,
         // the store is the record and nothing is put anywhere.
         let beliefs_world = self.beliefs_provider().map(str::to_string);
+        let goals_world = self.goals_provider().map(str::to_string);
         while let Some(obs) = self.observation_queue.pop_front() {
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
             let key = (obs.subject.clone(), obs.predicate.clone());
@@ -1537,8 +1602,18 @@ impl AnimusKernel {
                 }
                 continue;
             };
-            if let Some(a) = self.agents.get_mut(&aid) {
-                if a.current_goal.as_deref() != Some(goal.id.as_str()) {
+            // Persistent goals are the world's when a world declares the goals family (NEXUS §7; addendum A3, A11):
+            // the goal the actor takes up is put to that world as its own `core:set_goal`, and the one it leaves is
+            // cancelled first. Standalone, the kernel's own record is the goal and nothing is put anywhere.
+            let previous = self.agents.get(&aid).and_then(|a| a.current_goal.clone());
+            if previous.as_deref() != Some(goal.id.as_str()) {
+                if let Some(pid) = goals_world.as_deref() {
+                    if let Some(old) = previous.as_deref().filter(|old| *old != goal.id.as_str()) {
+                        self.offer_goal(pid, &aid, false, old, now);
+                    }
+                    self.offer_goal(pid, &aid, true, &goal.id, now);
+                }
+                if let Some(a) = self.agents.get_mut(&aid) {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
                     self.record_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason);
@@ -1903,6 +1978,8 @@ impl AnimusKernel {
         // resubmits each id, and the world answers from its receipts (NEXUS §9).
         self.belief_receipts.clear();
         self.belief_receipt_order.clear();
+        self.goal_receipts.clear();
+        self.goal_receipt_order.clear();
         // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
         self.provisional_backup = None;
         // Additions to schema 1; a snapshot without them restores them empty.
