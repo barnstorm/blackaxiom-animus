@@ -484,6 +484,21 @@ impl AgentPackage {
 
     /// Reads a package, rejecting another format, another version, or content that does not match its hash.
     pub fn from_value(v: &Value) -> Result<Self> {
+        /// Each entry of a section, parsed in turn. An entry that fails is reported at its place, `<section>/<index>`,
+        /// carried in the error's details beside the parser's own (`details.path`), so an authoring tool can take the
+        /// author to the entry (ANIMUS spec 8, 19: diagnostics name the definition).
+        fn entries<T>(items: &[Value], key: &str, parse: impl Fn(&Value) -> Result<T>) -> Result<Vec<T>> {
+            items.iter().enumerate().map(|(i, v)| {
+                parse(v).map_err(|e| {
+                    let mut details = match e.details {
+                        Value::Map(m) => m,
+                        _ => std::collections::BTreeMap::new(),
+                    };
+                    details.insert("path".to_string(), format!("{key}/{i}").into());
+                    NexusError { code: e.code, message: e.message, details: Value::Map(details) }
+                })
+            }).collect()
+        }
         if v.get("format").and_then(Value::as_str) != Some(PACKAGE_FORMAT) {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "not an ANIMUS agent package"));
         }
@@ -499,22 +514,19 @@ impl AgentPackage {
             goal_hysteresis: int(v, "goal_hysteresis", defaults.goal_hysteresis),
             failure_cooldown_ticks: int(v, "failure_cooldown_ticks", defaults.failure_cooldown_ticks).max(0),
             max_planning_expansions: int(v, "max_planning_expansions", defaults.max_planning_expansions as i64).max(1) as u64,
-            need_rules: section("need_rules").iter().map(NeedRule::from_value).collect::<Result<_>>()?,
-            goals: section("goals").iter().map(GoalDef::from_value).collect::<Result<_>>()?,
-            actions: section("actions").iter().map(AgentActionDef::from_value).collect::<Result<_>>()?,
-            inference_rules: section("inference_rules").iter().map(InferenceRule::from_value).collect::<Result<_>>()?,
-            agents: section("agents").iter().map(AgentSpec::from_value).collect::<Result<_>>()?,
-            profiles: section("profiles")
-                .iter()
-                .map(|p| Ok(ArchetypeProfile { id: req_str(p, "id")?, goals: strings(p, "goals"), actions: strings(p, "actions") }))
-                .collect::<Result<_>>()?,
-            perception_rules: section("perception_rules").iter().map(perception_from_value).collect::<Result<_>>()?,
-            belief_decay: section("belief_decay").iter().map(BeliefDecayRule::from_value).collect::<Result<_>>()?,
+            need_rules: entries(section("need_rules"), "need_rules", NeedRule::from_value)?,
+            goals: entries(section("goals"), "goals", GoalDef::from_value)?,
+            actions: entries(section("actions"), "actions", AgentActionDef::from_value)?,
+            inference_rules: entries(section("inference_rules"), "inference_rules", InferenceRule::from_value)?,
+            agents: entries(section("agents"), "agents", AgentSpec::from_value)?,
+            profiles: entries(section("profiles"), "profiles", |p| Ok(ArchetypeProfile { id: req_str(p, "id")?, goals: strings(p, "goals"), actions: strings(p, "actions") }))?,
+            perception_rules: entries(section("perception_rules"), "perception_rules", perception_from_value)?,
+            belief_decay: entries(section("belief_decay"), "belief_decay", BeliefDecayRule::from_value)?,
             fidelity: match v.get("fidelity") {
                 None | Some(Value::Null) => None,
                 Some(f) => Some(crate::life::FidelityPolicy::from_value(f)?),
             },
-            collectives: section("collectives").iter().map(crate::life::CollectiveDef::from_value).collect::<Result<_>>()?,
+            collectives: entries(section("collectives"), "collectives", crate::life::CollectiveDef::from_value)?,
             action_failure_cooldowns: v
                 .get("action_failure_cooldowns")
                 .and_then(Value::as_map)
