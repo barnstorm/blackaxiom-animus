@@ -17,7 +17,7 @@ use animus::vocabulary::{event, world};
 use animus::world_provider::ReferenceGraphWorld;
 use nexus::ownership::family;
 use nexus::provider::{event_readable, ProjectionPage, PUBLIC_POLICY};
-use nexus::{cap, Advance, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
+use nexus::{cap, Advance, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -815,4 +815,28 @@ fn a_goal_the_world_ended_is_not_selected_again_until_the_world_sets_it() {
     k.step(7, 100).unwrap();
     assert_eq!(current(&k), None);
     assert_eq!(world.submitted().len(), 1);
+}
+
+/// Through the composition (no world of the kernel's own) a goal the kernel selects for an actor is returned as a
+/// `core:set_goal` intent for B3, under the actor's world entity, and the world's receipt is handed back and
+/// recorded (NEXUS §7, §11).
+#[test]
+fn through_the_composition_a_selected_goal_reaches_the_world_as_an_intent_at_b3() {
+    let mut world = GoalWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new("composedg", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.goals = vec![goal_while("goal:patrol", 1, "duty", 500)];
+    k.actions = vec![action("goal:patrol")];
+    k.agents.get_mut("agent:a").unwrap().needs.insert("duty".into(), 1000);
+    k.start().unwrap();
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:composedg".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:g", &slots, &[&world]).unwrap();
+    comp.step_tick(&mut world, Some(&mut k), None, &Observer::unrestricted("coord"), 1, 100).unwrap();
+    let id = format!("{}:goal:{}:{}:set:{}", "composedg", "agent:a", "goal:patrol", 1);
+    let puts: Vec<_> = world.submitted().into_iter().filter(|(op, _)| op == &id).collect();
+    assert_eq!(puts.len(), 1, "the selected goal reached the world at B3: {:?}", world.submitted());
+    assert_eq!(puts[0].1.get("individual").and_then(Value::as_str), Some("person:a"));
+    assert_eq!(puts[0].1.get("name").and_then(Value::as_str), Some("goal:patrol"));
+    assert_eq!(k.goal_receipts[&id].status, Status::Accepted, "the composition handed the receipt back");
+    assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
 }

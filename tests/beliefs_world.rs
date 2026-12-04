@@ -16,7 +16,7 @@ use animus::vocabulary::{event, world};
 use animus::world_provider::ReferenceGraphWorld;
 use nexus::ownership::family;
 use nexus::provider::{event_readable, ProjectionPage, PUBLIC_POLICY};
-use nexus::{cap, Advance, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Status, Tick, Value};
+use nexus::{cap, Advance, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -749,3 +749,39 @@ fn a_kernel_restored_beside_its_world_takes_up_the_beliefs_the_world_holds() {
     assert!(facts.beliefs["agent:a"].beliefs.is_empty());
 }
 
+
+/// In the composition profile (no world of the kernel's own: the composition drives it as a DecisionCollector) the
+/// write path goes through the composition too. The families the world declares at B2 tell the kernel that the
+/// world owns beliefs; each belief an actor forms or confirms is returned as an intent for B3, and the world's
+/// receipt, handed back by the composition, is recorded (NEXUS §7, §9, §11).
+#[test]
+fn through_the_composition_the_world_declared_at_b2_receives_the_actors_beliefs_as_intents_at_b3() {
+    let mut world = BeliefWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new("composed", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.perception_rules.push(stock_rule(700));
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:composed".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:1", &slots, &[&world]).unwrap();
+    let report = comp.step_tick(&mut world, Some(&mut k), None, &Observer::unrestricted("coord"), 1, 100).unwrap();
+    let command = belief_command("composed", "agent:a", "market:1", "stock", 1);
+    assert_eq!(world.submitted(), vec![(command.clone(), belief_request("person:a", "market:1", "stock", 120.into(), 700, "tiny:world", "example:stock"))], "the put reached the world at B3 as an intent");
+    assert!(report.submitted_receipts.iter().any(|r| r.operation_id == command), "{:?}", report.submitted_receipts);
+    assert_eq!(k.belief_receipts[&command].status, Status::Accepted, "the composition handed the world's receipt back");
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into(), "kept locally");
+    // A world that owns no beliefs is put nothing (the kernel holds no provider of its own, so nothing is its own to put).
+    let mut world = BeliefWorld::without_beliefs();
+    let mut k = AnimusKernel::new(KernelConfig::new("composed2", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.perception_rules.push(stock_rule(700));
+    let (event_type, subjects, payload) = stock_event();
+    world.publish(&event_type, subjects, payload, PUBLIC_POLICY);
+    k.start().unwrap();
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:composed2".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:2", &slots, &[&world]).unwrap();
+    comp.step_tick(&mut world, Some(&mut k), None, &Observer::unrestricted("coord"), 1, 100).unwrap();
+    assert!(world.submitted().is_empty(), "nothing is put to a world that owns no beliefs");
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "stock").clone(), 120.into(), "the actor still believes it");
+}

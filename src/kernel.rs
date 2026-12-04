@@ -253,6 +253,10 @@ fn may_see(ev: &nexus::Event, agent_id: &str, agent: &AgentRecord) -> bool {
     event_readable(ev, &nexus::Observer::scoped(agent_id, &held)) || event_readable(ev, &nexus::Observer::scoped(&entity, &held))
 }
 
+/// The provider id the kernel passes itself for a put that goes to the world the composition hands it (the
+/// composition profile): no provider of the kernel's own, so the put is returned as an intent for B3.
+pub const CONTRACT_WORLD: &str = "contract:world";
+
 /// Default ticks before an agent retries an action that failed on the same targets.
 pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
 
@@ -374,6 +378,15 @@ pub struct AnimusKernel {
     /// world's record is the world's, and a replay resubmits the same id (spec 17).
     pub goal_receipts: BTreeMap<String, nexus::Receipt>,
     goal_receipt_order: VecDeque<String>,
+    /// In the composition profile (no world of the kernel's own) the state families the world the composition
+    /// hands the kernel at B2 declares (NEXUS §7): set for the length of a collection, so that the beliefs and
+    /// goals the kernel forms or selects are returned as intents for B3 instead of being submitted to a provider.
+    contract_families: BTreeSet<String>,
+    /// Belief and goal puts made for the composition to submit at B3 (NEXUS §9, §11), and by operation id what
+    /// each was (the actor, and the goal for a goal put), so the world's receipt can be logged when the
+    /// composition hands it back.
+    offered: Vec<nexus::Intent>,
+    offered_ids: BTreeMap<String, (String, Option<String>)>,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
     next_intent_seq: u64,
@@ -392,6 +405,9 @@ impl AnimusKernel {
             authority_map: BTreeMap::new(),
             providers: BTreeMap::new(),
             provider_cursors: BTreeMap::new(),
+            contract_families: BTreeSet::new(),
+            offered: Vec::new(),
+            offered_ids: BTreeMap::new(),
             decision_point: None,
             failed_providers: BTreeSet::new(),
             executors: BTreeSet::new(),
@@ -955,6 +971,8 @@ impl AnimusKernel {
         }
     }
 
+    /// Perceives events the composition delivers, naming their source after the event's own journal (`source`):
+    /// the world's instance id, as the own-provider path names its provider.
     fn perceive_nexus_events(&mut self, events: &[nexus::Event], now: Tick) {
         let mut bindings = BTreeMap::<String, BTreeMap<String, String>>::new();
         for agent in self.agents.values() {
@@ -974,7 +992,7 @@ impl AnimusKernel {
                     view.payload = Value::Map(payload);
                 }
             }
-            self.perceive_event("nexus", &view, now);
+            self.perceive_event(&event.source, &view, now);
         }
     }
 
@@ -1366,18 +1384,67 @@ impl AnimusKernel {
     /// nothing (V-003).
     pub fn request_belief_update(&mut self, provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, command_id: &str) -> Result<nexus::Receipt> {
         self.asking(provider_id, Some(agent_id), command_id, "belief update")?;
+        let params = self.belief_parameters(agent_id, subject, predicate, value, confidence, source, channel)?;
+        self.ask_provider(provider_id)?.submit(command_id, world::SET_BELIEF, &params)
+    }
+
+    /// What a belief put carries: the holder (the actor's world entity), the proposition, the confidence and where
+    /// the actor learned it. Shared by the own-provider path and the composition path.
+    fn belief_parameters(&self, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str) -> Result<Value> {
         let holder = self.agent(agent_id)?.entity_id();
-        self.ask_provider(provider_id)?.submit(
-            command_id,
-            world::SET_BELIEF,
-            &Value::map([
-                ("holder", holder.as_str().into()),
-                ("proposition", Value::map([("subject", subject.into()), ("predicate", predicate.into()), ("value", value)])),
-                ("confidence", confidence.clamp(0, 1000).into()),
-                ("source", source.into()),
-                ("channel", channel.into()),
-            ]),
-        )
+        Ok(Value::map([
+            ("holder", holder.as_str().into()),
+            ("proposition", Value::map([("subject", subject.into()), ("predicate", predicate.into()), ("value", value)])),
+            ("confidence", confidence.clamp(0, 1000).into()),
+            ("source", source.into()),
+            ("channel", channel.into()),
+        ]))
+    }
+
+    /// The intent a belief put becomes in the composition profile: submitted by the composition at B3 in the
+    /// kernel's name, under the actor, with the id a replay would resubmit (NEXUS §9).
+    fn offered_intent(&self, agent_id: &str, action_type: &str, parameters: Value, operation_id: &str) -> nexus::Intent {
+        nexus::Intent {
+            operation_id: operation_id.into(),
+            issuer_id: format!("animus:{}", self.cfg.instance_id),
+            actor_ref: Some(agent_id.into()),
+            action_type: action_type.into(),
+            schema_version: 1,
+            effective_tick: None,
+            expected_revisions: Default::default(),
+            execution_epoch: None,
+            parameters,
+        }
+    }
+
+    /// Whether the world the composition handed the kernel at B2 declares `family` (NEXUS §7): in the composition
+    /// profile that is how the kernel knows the world owns beliefs or goals.
+    fn contract_world_owns(&self, family: &str) -> bool {
+        self.contract_families.contains(family)
+    }
+
+    /// Records the world's answer to a put the kernel made through the composition, by the put's id.
+    fn remember_offer_receipt(&mut self, receipt: nexus::Receipt) {
+        let id = receipt.operation_id.clone();
+        let Some((agent, goal)) = self.offered_ids.remove(&id) else { return };
+        if id.contains(":belief:") {
+            self.belief_receipt_order.push_back(id.clone());
+            while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
+                if let Some(old) = self.belief_receipt_order.pop_front() {
+                    self.belief_receipts.remove(&old);
+                }
+            }
+            self.belief_receipts.insert(id, receipt);
+        } else {
+            self.record_event(&agent, event::GOAL_PUT, goal.as_deref().unwrap_or(""), receipt.status.as_str());
+            self.goal_receipt_order.push_back(id.clone());
+            while self.goal_receipt_order.len() > MAX_GOAL_RECEIPTS {
+                if let Some(old) = self.goal_receipt_order.pop_front() {
+                    self.goal_receipts.remove(&old);
+                }
+            }
+            self.goal_receipts.insert(id, receipt);
+        }
     }
 
     /// The world that owns persistent goals, when there is one: the first registered provider, in id order, whose
@@ -1395,15 +1462,20 @@ impl AnimusKernel {
     /// `goal.cancelled` and the actor perceives it. Observation mode issues nothing (V-003).
     pub fn request_goal_update(&mut self, provider_id: &str, agent_id: &str, goal: Option<&str>, command_id: &str) -> Result<nexus::Receipt> {
         self.asking(provider_id, Some(agent_id), command_id, "goal update")?;
+        let params = self.goal_parameters(agent_id, goal, command_id)?;
+        self.ask_provider(provider_id)?.submit(command_id, world::SET_GOAL, &params)
+    }
+
+    /// What a goal put carries: the actor's world entity, the goal, and `cancelled` for one the actor leaves.
+    fn goal_parameters(&self, agent_id: &str, goal: Option<&str>, command_id: &str) -> Result<Value> {
         let individual = self.agent(agent_id)?.entity_id();
-        let params = match goal {
+        Ok(match goal {
             Some(name) => Value::map([("individual", individual.as_str().into()), ("name", name.into())]),
             None => match self.agent(agent_id)?.current_goal.as_deref() {
                 Some(name) => Value::map([("individual", individual.as_str().into()), ("name", name.into()), ("status", "cancelled".into())]),
                 None => return Err(NexusError::new(ErrorCode::InvalidTransition, format!("agent {agent_id} has no goal to cancel for {command_id}"))),
             },
-        };
-        self.ask_provider(provider_id)?.submit(command_id, world::SET_GOAL, &params)
+        })
     }
 
     /// Puts a goal the actor now pursues (`set`), or one it leaves (`cancel`), to the world that owns goals, as
@@ -1417,7 +1489,15 @@ impl AnimusKernel {
         }
         let verb = if set { "set" } else { "cancel" };
         let command_id = format!("{}:goal:{}:{}:{}:{}", self.cfg.instance_id, agent_id, name, verb, tick);
-        if self.goal_receipts.contains_key(&command_id) {
+        if self.goal_receipts.contains_key(&command_id) || self.offered_ids.contains_key(&command_id) {
+            return;
+        }
+        // In the composition profile the put is an intent the composition submits at B3 (NEXUS §11).
+        if provider_id == CONTRACT_WORLD {
+            if let Ok(parameters) = self.goal_parameters(agent_id, if set { Some(name) } else { None }, &command_id) {
+                self.offered.push(self.offered_intent(agent_id, world::SET_GOAL, parameters, &command_id));
+                self.offered_ids.insert(command_id.clone(), (agent_id.to_string(), Some(if set { name.to_string() } else { format!("{name} (cancelled)") })));
+            }
             return;
         }
         let receipt = match self.request_goal_update(provider_id, agent_id, if set { Some(name) } else { None }, &command_id) {
@@ -1443,7 +1523,16 @@ impl AnimusKernel {
             return;
         }
         let command_id = format!("{}:belief:{}:{}:{}:{}", self.cfg.instance_id, agent_id, subject, predicate, tick);
-        if self.belief_receipts.contains_key(&command_id) {
+        if self.belief_receipts.contains_key(&command_id) || self.offered_ids.contains_key(&command_id) {
+            return;
+        }
+        // In the composition profile the put is an intent the composition submits at B3; the world's answer comes
+        // back through `apply_outcome` (NEXUS §11).
+        if provider_id == CONTRACT_WORLD {
+            if let Ok(parameters) = self.belief_parameters(agent_id, subject, predicate, value, confidence, source, channel) {
+                self.offered.push(self.offered_intent(agent_id, world::SET_BELIEF, parameters, &command_id));
+                self.offered_ids.insert(command_id.clone(), (agent_id.to_string(), None));
+            }
             return;
         }
         let receipt = match self.request_belief_update(provider_id, agent_id, subject, predicate, value, confidence, source, channel, &command_id) {
@@ -1567,8 +1656,10 @@ impl AnimusKernel {
         // `core:set_belief`, and so is each belief an inference rule forms or changes. The local store keeps the
         // belief either way: it is the projection, rewritten when the world commits (`project_belief`). Standalone,
         // the store is the record and nothing is put anywhere.
-        let beliefs_world = self.beliefs_provider().map(str::to_string);
-        let goals_world = self.goals_provider().map(str::to_string);
+        // The own provider's id, or the marker of the world the composition hands the kernel (which declares the
+        // family in its descriptor).
+        let beliefs_world = self.beliefs_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::BELIEFS).then(|| CONTRACT_WORLD.to_string()));
+        let goals_world = self.goals_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::GOALS).then(|| CONTRACT_WORLD.to_string()));
         while let Some(obs) = self.observation_queue.pop_front() {
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
             let key = (obs.subject.clone(), obs.predicate.clone());
@@ -2545,7 +2636,10 @@ impl nexus::DecisionCollector for AnimusKernel {
         self.prepare_provisional(tx_id)?;
         if self.providers.is_empty() {
             // With no world of its own, perceive what the world committed since the last collection through the
-            // contract: the phase view carries the journal up to the phase, observer-scoped.
+            // contract: the phase view carries the journal up to the phase, observer-scoped; and the families the
+            // world declares (NEXUS §7) tell the kernel, for this collection, whether the world owns beliefs and
+            // goals, so the puts it makes are returned as intents for B3.
+            self.contract_families = world.describe().authority_scopes.iter().cloned().collect();
             let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
             if let Ok(page) = world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, 256) {
                 self.perceive_nexus_events(&page.events, tick);
@@ -2553,11 +2647,12 @@ impl nexus::DecisionCollector for AnimusKernel {
             }
         }
         AnimusKernel::step(self, tick, budget)?;
+        self.contract_families.clear();
         if !self.providers.is_empty() {
             return Ok(Vec::new());
         }
         let instance = self.cfg.instance_id.clone();
-        Ok(self
+        let mut intents: Vec<nexus::Intent> = self
             .take_dispatched()
             .into_iter()
             .map(|i| nexus::Intent {
@@ -2571,7 +2666,10 @@ impl nexus::DecisionCollector for AnimusKernel {
                 execution_epoch: Some(i.execution_epoch),
                 parameters: i.parameters,
             })
-            .collect())
+            .collect();
+        // The belief and goal puts of this collection follow the dispatched intents (NEXUS §11: B3 submits them all).
+        intents.extend(std::mem::take(&mut self.offered));
+        Ok(intents)
     }
 
     fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
@@ -2579,6 +2677,10 @@ impl nexus::DecisionCollector for AnimusKernel {
     }
 
     fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        // A failed tick drops what the world queued (NEXUS §11): the puts made for it are forgotten, and no
+        // receipt will name them. The next collection puts again under its own ids.
+        self.offered.clear();
+        self.offered_ids.clear();
         self.abort_provisional(tx_id)
     }
 
@@ -2605,6 +2707,10 @@ impl nexus::DecisionCollector for AnimusKernel {
 
     /// Applies a terminal receipt for an intent the kernel took (`Provider::submit`) to that intent.
     fn apply_outcome(&mut self, receipt: &nexus::Receipt) -> Result<()> {
+        if self.offered_ids.contains_key(&receipt.operation_id) {
+            self.remember_offer_receipt(receipt.clone());
+            return Ok(());
+        }
         if !self.intents.contains_key(&receipt.operation_id) {
             return Ok(());
         }
