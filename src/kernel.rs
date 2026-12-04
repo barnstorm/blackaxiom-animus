@@ -17,7 +17,7 @@ use crate::types::{
 use crate::vocabulary::{assignment_event, event, place, world};
 use crate::world_provider::{command, WorldProvider};
 use nexus::message::{req, req_int, req_str};
-use nexus::provider::{event_readable, PUBLIC_POLICY};
+use nexus::provider::{event_readable, PUBLIC_POLICY, WITNESSED};
 use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -238,9 +238,19 @@ fn policies_of(agent: &AgentRecord) -> Vec<String> {
 /// names under `witnesses`; one under any other policy by an observer holding that policy. An actor's observer
 /// holds its own `belief:<entity>` policy and the policies the host granted it, and nothing else (`policies_of`).
 fn may_see(ev: &nexus::Event, agent_id: &str, agent: &AgentRecord) -> bool {
+    // The same answer as event_readable would give, without building an observer for the common cases: a public
+    // event is readable by every observer whatever it holds; a witnessed one by the ids it names. Only an event
+    // under another policy needs the actor's policies (its own belief policy and what the host granted it).
+    if ev.visibility == PUBLIC_POLICY {
+        return true;
+    }
+    let entity = agent.entity_id();
+    if ev.visibility == WITNESSED {
+        return ev.witnesses().iter().any(|w| w == agent_id || *w == entity);
+    }
     let policies = policies_of(agent);
     let held: Vec<&str> = policies.iter().map(String::as_str).collect();
-    event_readable(ev, &nexus::Observer::scoped(agent_id, &held)) || event_readable(ev, &nexus::Observer::scoped(&agent.entity_id(), &held))
+    event_readable(ev, &nexus::Observer::scoped(agent_id, &held)) || event_readable(ev, &nexus::Observer::scoped(&entity, &held))
 }
 
 /// Default ticks before an agent retries an action that failed on the same targets.
@@ -927,15 +937,14 @@ impl AnimusKernel {
         self.project_capability(ev);
         self.project_belief(ev);
         self.project_goal(ev);
-        // Visibility bounds every sensor (V-005): only existing agents the event may reach.
+        // Visibility bounds every sensor (V-005): only existing agents the event may reach. A public event reaches
+        // every agent that hears broadcasts, and no observer is built for it.
         let public = ev.visibility == PUBLIC_POLICY;
-        let visible: Vec<String> = self
-            .agents
-            .iter()
-            .filter(|(id, a)| may_see(ev, id, a))
-            .filter(|(id, _)| !public || self.hears_broadcasts(id))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let visible: Vec<String> = if public {
+            self.agents.keys().filter(|id| self.hears_broadcasts(id)).cloned().collect()
+        } else {
+            self.agents.iter().filter(|(id, a)| may_see(ev, id, a)).map(|(id, _)| id.clone()).collect()
+        };
         let observed: Vec<Observation> = self
             .perception_rules
             .iter()
