@@ -75,6 +75,9 @@ kernel_events! {
     MEMBERSHIP_PROJECTED = "membership.projected", "institution";
     CAPABILITY_PROJECTED = "capability.projected", "capability";
     BELIEF_PROJECTED = "belief.projected", "belief";
+    GOAL_PROJECTED = "goal.projected", "goal";
+    GOAL_UNKNOWN = "goal.unknown", "goal";
+    GOAL_PUT = "goal.put", "goal";
     NARRATIVE_REQUEST = "narrative.request", "narrative request";
 }
 
@@ -109,6 +112,19 @@ pub mod world {
     pub fn belief_policy(holder: &str) -> String {
         format!("{BELIEF_POLICY_PREFIX}{holder}")
     }
+    /// The action that sets or cancels an individual's goal (NEXUS §7: persistent goals are the world's in the
+    /// integrated profile, with authorised updates from agency; addendum A3, A11). Parameters: `individual` (a
+    /// world individual) and `name` (the goal); with `status` `cancelled` it ends a goal the individual holds,
+    /// and the world refuses one it does not. The world itself completes or expires what stays active.
+    pub const SET_GOAL: &str = "core:set_goal";
+    /// The events a world commits for an individual's goal: `goal.set` as `core:set_goal` commits it,
+    /// `goal.cancelled` as the command with `status: cancelled` commits it, and `goal.completed` and
+    /// `goal.expired` by the world's own evaluation. The individual is the subject; the payload holds `id`,
+    /// `individual` and `name`. All four are public.
+    pub const GOAL_SET: &str = "goal.set";
+    pub const GOAL_CANCELLED: &str = "goal.cancelled";
+    pub const GOAL_COMPLETED: &str = "goal.completed";
+    pub const GOAL_EXPIRED: &str = "goal.expired";
     /// The event a world commits when a relationship dimension changes. The two parties are its subjects, in
     /// the order `from`, `to`; the payload holds `dimension` and `value`.
     pub const RELATIONSHIP_DIMENSION_CHANGED: &str = "relationship.dimension_changed";

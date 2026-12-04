@@ -220,6 +220,11 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
         "capability.projected",
         // ... and when it rewrites an actor's belief from the world's committed record.
         "belief.projected",
+        // ... and when it rewrites an actor's goal from the world's committed record, when the world names a
+        // goal it has no definition for, and when it puts an actor's goal to the world and the world answers.
+        "goal.projected",
+        "goal.unknown",
+        "goal.put",
         // ... and when a narrative request naming an actor was put to the actor's decision point, and how it was answered.
         "narrative.request",
         // What `al_poll` returns after an `agent.create`.
@@ -227,7 +232,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     ] {
         assert!(v.contains(Event, event), "event {event} is missing");
     }
-    assert_eq!(v.of_kind(Event).count(), 24);
+    assert_eq!(v.of_kind(Event).count(), 27);
     let selected = v.get(Event, "goal.selected").unwrap();
     assert_eq!(selected.definition.get("correlation").and_then(Value::as_str), Some("goal"));
     let fields: Vec<&str> = selected.definition.get("fields").and_then(Value::as_list).unwrap().iter().filter_map(|f| f.get("name").and_then(Value::as_str)).collect();
@@ -251,7 +256,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 24 + 1 + 10);
+    assert_eq!(v.len(), 27 + 1 + 10);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);
