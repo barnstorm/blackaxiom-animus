@@ -195,6 +195,24 @@ fn an_actor_follows_its_own_arrival_whatever_others_may_see_and_nothing_is_guess
     assert!(k.filter_events(Some("agent:c"), Some(event::LOCATION_PROJECTED)).is_empty(), "and logs nothing");
 }
 
+/// In the composition profile (no world of the kernel's own) an actor with a world entity and no location of its own
+/// takes up the place the world holds its individual at through the contract, at its first collection (B2); an
+/// authored location is kept and an actor with no world entity is asked nothing.
+#[test]
+fn in_the_composition_profile_an_actor_takes_up_its_place_at_the_first_collection() {
+    let world = Places::default();
+    world.place("person:a", "tavern");
+    world.place("person:c", "square");
+    let mut k = kernel();
+    assert!(k.provider_mut("nexus").is_none(), "no world of its own: the composition hands the world over at B2");
+    k.start().unwrap();
+    let _ = nexus::DecisionCollector::collect_decisions(&mut k, "tx:1", 2, &world, &nexus::Observer::unrestricted("animus"), 100).unwrap();
+    assert_eq!(location(&k, "agent:a").as_deref(), Some("tavern"), "taken up through the contract world at the first collection");
+    assert_eq!(location(&k, "agent:c").as_deref(), Some("authored"), "an authored location is kept");
+    assert_eq!(location(&k, "agent:b"), None, "an actor with no world entity is asked nothing");
+    assert!(world.asked().iter().any(|q| q.get("entity_id").and_then(Value::as_str) == Some("person:a")), "asked as the shared query: {:?}", world.asked());
+}
+
 #[test]
 fn an_actor_with_no_location_of_its_own_starts_where_its_individual_is() {
     let world = Places::default();

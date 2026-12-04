@@ -99,6 +99,56 @@ fn running_kernel(id: &str) -> AnimusKernel {
     k
 }
 
+/// A kernel that joins a world at tick 1 steps to the collection's boundary in one call, so its first plan is made at
+/// tick 1; the intent goes to the world effective at the boundary it executes at (addendum A11: for the next permitted
+/// boundary). EDICT refuses an intent whose effective tick is not after its own, which is how a first collection lost
+/// its intents under the session.
+#[test]
+fn an_intent_of_a_catch_up_collection_is_effective_at_the_collection_tick() {
+    use animus::beliefs::Observation;
+    use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
+    use animus::types::AgentRecord;
+    use animus::GoapState;
+    use std::collections::BTreeSet;
+    let mut k = AnimusKernel::new(KernelConfig::new("catchup", 11));
+    k.create_agent(AgentRecord::new("agent:a", "soldier")).unwrap();
+    k.goals.push(GoalDef {
+        id: "goal:obey".into(),
+        priority_class: 5,
+        urgency: 500,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: GoapState::from([("agent.marched".to_string(), true.into())]),
+        min_commitment_ticks: 1,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: GoapState::default(),
+        terms: vec![],
+    });
+    k.actions.push(AgentActionDef {
+        id: "action:march".into(),
+        preconditions: [("{target}.ordered_to".to_string(), true.into())].into(),
+        predicted_effects: GoapState::from([("agent.marched".to_string(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![ActionParam { name: "target".into(), believed: "ordered_to".into(), equals: Some(true.into()), rank_by: None, also: vec![] }],
+    });
+    k.push_observation(Observation { recipient: "agent:a".into(), subject: "site:north".into(), predicate: "ordered_to".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+    k.start().unwrap();
+    assert_eq!(k.tick(), 0, "the kernel joins at 0; the world is at 1 after its setup");
+    let world = TinyWorld::new();
+    let intents = DecisionCollector::collect_decisions(&mut k, "tx:1", 2, &world, &Observer::unrestricted("animus"), 100).unwrap();
+    assert!(!intents.is_empty(), "the first plan dispatches an intent");
+    assert!(intents.iter().all(|i| i.effective_tick == Some(2)), "effective at the boundary it executes at: {:?}", intents.iter().map(|i| i.effective_tick).collect::<Vec<_>>());
+    assert!(k.intents.values().any(|i| i.requested_tick == 1), "the plan itself was made at tick 1, and the kernel's record keeps that");
+}
+
 #[test]
 fn committed_world_events_address_the_bound_actor_after_restore() {
     use animus::{AgentRecord, PerceptionRecipients, PerceptionRule, PerceptionSource};

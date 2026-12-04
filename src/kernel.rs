@@ -2847,6 +2847,19 @@ impl nexus::DecisionCollector for AnimusKernel {
                 self.provider_cursors.insert("nexus".into(), page.next_cursor);
             }
         }
+        // An actor with a world entity and no location of its own starts where the world holds its individual (AUTH-005):
+        // taken up through the contract at the first collection, as it is at a registration (spec 6.3).
+        let pending: Vec<(String, String)> = self.agents.values().filter(|a| a.location.is_none() && a.world_entity.is_some()).map(|a| (a.agent_id.clone(), a.entity_id())).collect();
+        for (agent_id, entity) in pending {
+            let query = nexus::SharedQuery::EntityAttr { entity_id: entity, key: world::PLACE_ATTR.to_string() }.to_value();
+            if let Ok(page) = world.query_at(None, &query, observer) {
+                if let Some(place) = page.items.first().and_then(|i| i.get("value")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(a) = self.agents.get_mut(&agent_id) {
+                        a.location = Some(place.to_string());
+                    }
+                }
+            }
+        }
         AnimusKernel::step(self, tick, budget)?;
         self.contract_families.clear();
         if !self.providers.is_empty() {
@@ -2862,7 +2875,9 @@ impl nexus::DecisionCollector for AnimusKernel {
                 actor_ref: Some(i.agent_id),
                 action_type: i.action_type,
                 schema_version: 1,
-                effective_tick: Some(i.requested_tick),
+                // Effective at the boundary this collection is for (addendum A11: the next permitted boundary), not at the
+                // tick a catch-up cycle planned it: the world refuses an intent whose effective tick is not after its own.
+                effective_tick: Some(tick),
                 expected_revisions: Default::default(),
                 execution_epoch: Some(i.execution_epoch),
                 parameters: i.parameters,
