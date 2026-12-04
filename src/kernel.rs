@@ -248,6 +248,12 @@ fn may_see(ev: &nexus::Event, agent_id: &str, agent: &AgentRecord) -> bool {
     if ev.visibility == WITNESSED {
         return ev.witnesses().iter().any(|w| w == agent_id || *w == entity);
     }
+    // An event under a belief policy reaches the actor whose world entity it names, or one the host granted that
+    // policy: the same answer event_readable gives, with no observer built (the echoes of an actor's own beliefs
+    // are many, one per belief put).
+    if let Some(holder) = ev.visibility.strip_prefix(world::BELIEF_POLICY_PREFIX) {
+        return entity == holder || agent.observer_policies.contains(&ev.visibility);
+    }
     let policies = policies_of(agent);
     let held: Vec<&str> = policies.iter().map(String::as_str).collect();
     event_readable(ev, &nexus::Observer::scoped(agent_id, &held)) || event_readable(ev, &nexus::Observer::scoped(&entity, &held))
