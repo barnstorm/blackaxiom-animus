@@ -2313,6 +2313,32 @@ impl AnimusKernel {
             // The transaction the kernel is in (addendum A11, A12: provisional transaction status). The decision state
             // itself is the kernel's own and is saved as it stands.
             ("provisional_tx", Value::Map(self.provisional_tx.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            // What the update cycle has pending (spec 17; V-015): the scheduler's queue with its cancellation tokens and
+            // its next token, the observations perceived and not yet delivered (in the composition profile, those the
+            // kernel perceived at B4 of the saved tick), and the activity id counter. Kept beside the hashed state, so
+            // a save made before them still loads, with nothing pending.
+            (
+                "scheduled_events",
+                Value::List(
+                    self.scheduled_events
+                        .values()
+                        .map(|ev| {
+                            Value::map([
+                                ("token", (ev.token as i64).into()),
+                                ("due_tick", (ev.due_tick as i64).into()),
+                                ("priority", ev.priority.into()),
+                                ("kind", ev.kind.as_str().into()),
+                                ("target", ev.target.as_str().into()),
+                                ("cancelled", ev.cancelled.into()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("cancelled_tokens", Value::List(self.cancelled_tokens.iter().map(|t| (*t as i64).into()).collect())),
+            ("next_sched_token", (self.next_sched_token as i64).into()),
+            ("next_activity_seq", (self.next_activity_seq as i64).into()),
+            ("observation_queue", Value::List(self.observation_queue.iter().map(Observation::to_value).collect())),
         ]);
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
@@ -2369,6 +2395,40 @@ impl AnimusKernel {
             }
         }
         self.next_intent_seq = req_int(&body, "next_intent_seq")? as u64;
+        // What the update cycle had pending (spec 17; V-015): the queue the live kernel held is cleared above; the
+        // saved one's is taken from the snapshot. A snapshot from before holds none.
+        self.scheduled_events.clear();
+        for ev in list_of(&body, "scheduled_events") {
+            let token = ev.get("token").and_then(Value::as_int).unwrap_or(0) as u64;
+            let due_tick = ev.get("due_tick").and_then(Value::as_int).unwrap_or(0) as Tick;
+            let priority = ev.get("priority").and_then(Value::as_int).unwrap_or(0);
+            let event = ScheduledEvent {
+                token,
+                due_tick,
+                priority,
+                kind: ev.get("kind").and_then(Value::as_str).unwrap_or_default().to_string(),
+                target: ev.get("target").and_then(Value::as_str).unwrap_or_default().to_string(),
+                cancelled: ev.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+            };
+            self.scheduled_events.insert((due_tick, priority, token), event);
+        }
+        self.cancelled_tokens.clear();
+        self.cancelled_tokens.extend(list_of(&body, "cancelled_tokens").iter().filter_map(|t| t.as_int().map(|t| t as u64)));
+        // The counter is never below a token the queue still holds, whatever a damaged snapshot says (a token is never reused).
+        self.next_sched_token = body
+            .get("next_sched_token")
+            .and_then(Value::as_int)
+            .map(|t| t as u64)
+            .unwrap_or(1)
+            .max(self.scheduled_events.keys().map(|(_, _, t)| t.saturating_add(1)).max().unwrap_or(1));
+        // Activity ids are never reused (spec 7.2): the counter is not below the number of activities the snapshot holds.
+        let saved_activities = st.get("activities").and_then(Value::as_map).map_or(0, |m| m.len() as u64);
+        self.next_activity_seq = body.get("next_activity_seq").and_then(Value::as_int).map(|t| t as u64).unwrap_or(1).max(saved_activities + 1);
+        for o in list_of(&body, "observation_queue") {
+            if let Some(obs) = Observation::from_value(o) {
+                self.observation_queue.push_back(obs);
+            }
+        }
         self.applied_outcomes = body
             .get("applied_outcomes")
             .and_then(Value::as_list)
