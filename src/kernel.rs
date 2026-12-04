@@ -18,7 +18,7 @@ use crate::vocabulary::{assignment_event, event, place, world};
 use crate::world_provider::{command, WorldProvider};
 use nexus::message::{req, req_int, req_str};
 use nexus::provider::{event_readable, PUBLIC_POLICY};
-use nexus::{json, ErrorCode, Lease, NexusError, Result, Status, Tick, Value};
+use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -2623,5 +2623,78 @@ impl nexus::DecisionCollector for AnimusKernel {
         };
         self.record_event(&agent_id, event::NARRATIVE_REQUEST, &req.request_id, reason);
         Ok(decision)
+    }
+}
+
+// --------------------------------------------------------------------------------------------------- NEXUS §13: activity hand-over
+
+/// The checkpoint version of the kernel's execution checkpoint (NEXUS §13: the destination refuses one it does
+/// not support). Bumped when the shape below changes.
+pub const CHECKPOINT_VERSION: u32 = 1;
+
+impl nexus::ActivityHandoff for AnimusKernel {
+    /// The actor's resumable activity at a safe point (spec 12.2 step 3): its profile, executor and epoch, where
+    /// it is, the tick, and the intents of it that are not terminal with their reservations and epochs, as data
+    /// the destination executor needs to carry the activity on. Between ticks is a safe point; the composition
+    /// hands over only at a barrier.
+    fn execution_checkpoint(&self, actor_id: &str) -> Result<Value> {
+        let a = self.agent(actor_id)?;
+        let lease = self.fidelity.leases.current(actor_id).ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("no execution lease for {actor_id}")))?;
+        let intents: Vec<Value> = self
+            .intents
+            .values()
+            .filter(|i| i.agent_id == actor_id && !i.status.is_terminal())
+            .map(|i| {
+                Value::map([
+                    ("id", i.intent_id.as_str().into()),
+                    ("action", i.action_type.as_str().into()),
+                    ("status", i.status.as_str().into()),
+                    ("executor", i.executor_id.as_str().into()),
+                    ("execution_epoch", (i.execution_epoch as i64).into()),
+                    ("reservations", Value::List(i.reservations.iter().map(|r| r.as_str().into()).collect())),
+                ])
+            })
+            .collect();
+        Ok(Value::map([
+            ("agent_id", actor_id.into()),
+            ("profile", a.fidelity.as_str().into()),
+            ("executor", lease.holder.as_str().into()),
+            ("execution_epoch", (lease.epoch as i64).into()),
+            ("location", a.location.as_deref().map_or(Value::Null, Value::from)),
+            ("tick", self.tick.into()),
+            ("intents", Value::List(intents)),
+        ]))
+    }
+
+    /// Transfers the actor (spec 12.2 steps 5 to 7; AUTH-006, AUTH-007; I-14): the executor named holds the actor's
+    /// lease at the revoked epoch, the checkpoint version is one the kernel supports and is the actor's own, the
+    /// granted epoch is the next one; then the old lease is revoked and the new one granted at that epoch. Any
+    /// refusal leaves the prior executor's lease as it was. The actor's intents from here carry the new epoch,
+    /// so a late result from the old executor is fenced when it comes (I-14).
+    fn hand_off(&mut self, req: &HandoffRequest) -> Result<nexus::Receipt> {
+        self.agent(&req.actor_id)?;
+        self.fidelity.validate_epoch(&req.actor_id, &req.from_executor, req.revoked_epoch)?;
+        if req.checkpoint_version != CHECKPOINT_VERSION {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("checkpoint version {} is not supported; this kernel writes version {CHECKPOINT_VERSION}", req.checkpoint_version)));
+        }
+        if req.checkpoint.get("agent_id").and_then(Value::as_str) != Some(req.actor_id.as_str()) {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "the checkpoint is not this actor's"));
+        }
+        if req.granted_epoch != req.revoked_epoch + 1 {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the epoch after {} is {}, not {}", req.revoked_epoch, req.revoked_epoch + 1, req.granted_epoch)));
+        }
+        let lease = self.fidelity.grant_lease(&req.actor_id, &req.to_executor);
+        self.record_event(&req.actor_id, event::FIDELITY_CHANGED, &req.to_executor, "handoff");
+        let mut r = nexus::Receipt::new(&req.operation_id, Status::Completed);
+        r.authority_revision = Some(format!("epoch:{}", lease.epoch));
+        r.details = Value::map([
+            ("actor", req.actor_id.as_str().into()),
+            ("from_executor", req.from_executor.as_str().into()),
+            ("to_executor", req.to_executor.as_str().into()),
+            ("revoked_epoch", (req.revoked_epoch as i64).into()),
+            ("granted_epoch", (lease.epoch as i64).into()),
+            ("resource_claims", Value::List(req.resource_claims.iter().map(|c| c.as_str().into()).collect())),
+        ]);
+        Ok(r)
     }
 }
