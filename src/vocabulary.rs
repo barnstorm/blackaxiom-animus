@@ -171,6 +171,9 @@ pub mod message {
     pub const AGENT_ID: &str = "agent_id";
     pub const ARCHETYPE: &str = "archetype";
     pub const OBSERVER_POLICIES: &str = "observer_policies";
+    /// The starting levels of a new actor's needs, when `agent.create` names any (a promoted actor enters with the
+    /// levels its promotion declares).
+    pub const NEEDS: &str = "needs";
 }
 
 fn field(name: &str, kind: &str) -> Value {
@@ -215,6 +218,8 @@ pub fn builtin_vocabulary() -> Vocabulary {
                 Value::map([("name", message::ARCHETYPE.into()), ("type", "string".into()), ("optional", true.into())]),
                 // What the host lets the actor read besides its own beliefs and what is public or witnessed (I-06).
                 Value::map([("name", message::OBSERVER_POLICIES.into()), ("type", "list".into()), ("optional", true.into())]),
+                // The starting levels of the actor's needs (a promoted actor enters with the declared levels).
+                Value::map([("name", message::NEEDS.into()), ("type", "map".into()), ("optional", true.into())]),
             ]),
         )]),
     );

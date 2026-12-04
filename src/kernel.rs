@@ -801,6 +801,14 @@ impl AnimusKernel {
         self.decision_point.take()
     }
 
+    /// In the composition profile the kernel reads the world's journal through the contract after a cursor; this sets
+    /// it. A host that opens a fresh session beside a world that has just run its setup sets it to 0, so the actors
+    /// perceive the setup: the world's initial state in event form (what link's `perceive_setup` did). A restore keeps
+    /// the cursor the snapshot holds (spec 6.3), so a loaded session never replays its past.
+    pub fn rewind_contract_events(&mut self, cursor: nexus::Cursor) {
+        self.provider_cursors.insert("nexus".into(), cursor);
+    }
+
     /// Attaches a world to the kernel. A kernel that holds no cursor for it starts from the provider's snapshot
     /// (spec 5.2 step 7). A kernel restored from its snapshot already holds the cursor it committed for a
     /// provider of this id: it resumes the stream strictly after that cursor (spec 6.3, 17), and the provider's
@@ -2702,6 +2710,8 @@ impl nexus::Provider for AnimusKernel {
             let mut record = AgentRecord::new(&id, archetype);
             // The observer policies the host grants the actor (I-06), when the message names any.
             record.observer_policies = intent.parameters.get(crate::vocabulary::message::OBSERVER_POLICIES).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            // The starting levels of the actor's needs, when the message names any: a promoted actor enters with them.
+            record.needs = intent.parameters.get(crate::vocabulary::message::NEEDS).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
             match self.create_agent(record) {
                 Err(e) => {
                     r.code = Some(e.code);
