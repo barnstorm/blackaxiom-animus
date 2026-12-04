@@ -754,13 +754,18 @@ impl AnimusKernel {
             let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
             self.provider_cursors.insert(info.id.clone(), cursor);
         }
-        // A world that owns beliefs holds the actors' beliefs already: they are taken up beside the stream the
+        // A world that owns beliefs or goals holds the actors' already: they are taken up beside the stream the
         // cursor resumes (spec 6.3).
         let takes_beliefs = info.authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS);
+        let takes_goals = info.authority_scopes.iter().any(|s| s == nexus::ownership::family::GOALS);
         self.providers.insert(info.id.clone(), provider);
         if takes_beliefs {
             let agents: Vec<String> = self.agents.keys().cloned().collect();
             self.take_up_beliefs(&info.id, agents);
+        }
+        if takes_goals {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_goals(&info.id, agents);
         }
         Ok(())
     }
@@ -807,10 +812,14 @@ impl AnimusKernel {
         self.beliefs.insert(id.clone(), BeliefStore::new(64));
         let has_entity = agent.world_entity.is_some();
         self.agents.insert(id.clone(), agent);
-        // What the world already holds of the actor's beliefs is taken up, when a world that owns them is present.
+        // What the world already holds of the actor's beliefs and goals is taken up, when a world that owns them is
+        // present.
         if has_entity {
             if let Some(pid) = self.beliefs_provider().map(str::to_string) {
-                self.take_up_beliefs(&pid, vec![id]);
+                self.take_up_beliefs(&pid, vec![id.clone()]);
+            }
+            if let Some(pid) = self.goals_provider().map(str::to_string) {
+                self.take_up_goals(&pid, vec![id]);
             }
         }
         Ok(())
@@ -1188,6 +1197,45 @@ impl AnimusKernel {
                     Belief { subject, predicate, value, confidence: confidence.clamp(0, 1000), sources: sources.clone(), updated_tick: self.tick, expiry_tick: None, inferred: false, evidence },
                     Some(sources),
                 );
+            }
+        }
+    }
+
+    /// Takes up the goal the world holds for each of `agent_ids`, from its answer to `SharedQuery::Goals` (spec
+    /// 6.3: a snapshot is taken up beside the event stream; addendum A11). Done when a world that owns goals is
+    /// registered, when an actor is created while one is registered, and on a restore with one present. The first
+    /// goal the world lists as active, among those the kernel has a definition for, becomes the actor's current
+    /// goal when it has none (it cannot plan a goal it has no definition for, spec 9.2); a goal the actor already
+    /// holds is kept. Where the kernel's observer may not read the answer, it is empty and nothing is written.
+    /// Nothing is put to the world, and nothing is logged: this is where the stream starts, not a change the
+    /// stream carries.
+    fn take_up_goals(&mut self, provider_id: &str, agent_ids: Vec<String>) {
+        if self.goals_provider() != Some(provider_id) {
+            return;
+        }
+        for agent_id in agent_ids {
+            if self.agents.get(&agent_id).map_or(true, |a| a.world_entity.is_none() || a.current_goal.is_some()) {
+                continue;
+            }
+            let entity = self.agents[&agent_id].entity_id();
+            let Ok(answer) = self
+                .providers
+                .get(provider_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))
+                .and_then(|p| p.query(&nexus::SharedQuery::Goals { holder: entity, name: None }.to_value()))
+            else {
+                continue;
+            };
+            let items = match answer {
+                Value::Null => Vec::new(),
+                Value::List(items) => items,
+                item => vec![item],
+            };
+            let active = || items.iter().filter(|i| i.get("status").and_then(Value::as_str) == Some("active")).filter_map(|i| i.get("name").and_then(Value::as_str));
+            let Some(name) = active().find(|n| self.goals.iter().any(|g| &g.id == *n)).map(str::to_string) else { continue };
+            if let Some(a) = self.agents.get_mut(&agent_id) {
+                a.current_goal = Some(name);
+                a.goal_since_tick = self.tick;
             }
         }
     }
@@ -2187,11 +2235,15 @@ impl AnimusKernel {
                 );
             }
         }
-        // A world that owns beliefs, present at the restore, holds what the actors believe beyond the snapshot:
-        // it is taken up beside the stream (spec 6.3; addendum A11).
+        // A world that owns beliefs or goals, present at the restore, holds what the actors believe or pursue beyond
+        // the snapshot: it is taken up beside the stream (spec 6.3; addendum A11).
         if let Some(pid) = self.beliefs_provider().map(str::to_string) {
             let agents: Vec<String> = self.agents.keys().cloned().collect();
             self.take_up_beliefs(&pid, agents);
+        }
+        if let Some(pid) = self.goals_provider().map(str::to_string) {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_goals(&pid, agents);
         }
         Ok(())
     }

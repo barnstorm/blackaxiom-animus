@@ -690,3 +690,80 @@ fn in_the_same_tick_profile_the_projection_is_written_from_the_delivered_events(
     assert_eq!(current(&k), None);
     assert_eq!(logged(&k, event::GOAL_PROJECTED), vec![("goal:patrol".into(), "SET".into()), ("goal:patrol".into(), "COMPLETED".into())]);
 }
+
+// ------------------------------------------------------ the snapshot beside the stream (spec 6.3)
+
+/// A kernel restored beside a world that already holds its actors' goals takes up the active one from the world's
+/// answer to `SharedQuery::Goals` (spec 6.3: the snapshot beside the stream): when the world is registered after
+/// the restore, when the restore follows the registration, and when an actor is created while such a world is
+/// registered. The first active goal the kernel has a definition for becomes the actor's when it has none; a
+/// goal the kernel already holds is kept; an active goal it has no definition for is not taken up (it cannot plan
+/// it). Where the kernel's observer may not read the answer, nothing is written, and a world that owns no goals
+/// is asked nothing. Nothing is put to the world, and nothing is logged: it is where the stream starts.
+#[test]
+fn a_kernel_restored_beside_its_world_takes_up_the_active_goal_the_world_holds() {
+    let mut k = AnimusKernel::new(KernelConfig::new("beside", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.create_agent(AgentRecord::new("agent:own", "trader")).unwrap();
+    let snapshot = k.export_snapshot();
+    let world = GoalWorld::new();
+    // A completed goal sorts before the active one: the status decides, not the order.
+    world.seed("person:a", "goal:done", "completed");
+    world.seed("person:a", "goal:patrol", "active");
+    world.seed("person:z", "goal:other", "active");
+    world.seed("person:u", "goal:alien", "active");
+    let goals = || vec![goal("goal:done", 1), goal("goal:other", 1), goal("goal:patrol", 1)];
+
+    // Restored first, then the world registered.
+    let mut restored = AnimusKernel::new(KernelConfig::new("beside", 1));
+    restored.restore_snapshot(&snapshot).unwrap();
+    restored.goals = goals();
+    assert!(restored.agents["agent:a"].current_goal.is_none());
+    restored.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    assert_eq!(restored.agents["agent:a"].current_goal.as_deref(), Some("goal:patrol"), "the first active goal, as the world keeps it");
+    assert!(restored.agents["agent:own"].current_goal.is_none(), "an actor with no world entity has no goals in the world");
+    assert!(restored.filter_events(Some("agent:a"), Some(event::GOAL_PROJECTED)).is_empty(), "nothing is logged: it is where the stream starts");
+    assert!(world.submitted().is_empty(), "nothing is put");
+    assert_eq!(restored.goal_receipts.is_empty(), true);
+    assert_eq!(world.queries().iter().filter(|q| q.get("kind").and_then(Value::as_str) == Some("goals")).cloned().collect::<Vec<_>>(), vec![SharedQuery::Goals { holder: "person:a".into(), name: None }.to_value()]);
+
+    // Registered first, then restored: the same. (The goal definitions are content the host loads before it
+    // restores: a goal is taken up only among those the kernel knows.)
+    let mut other = AnimusKernel::new(KernelConfig::new("beside", 1));
+    other.goals = goals();
+    other.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    other.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(other.agents["agent:a"].current_goal.as_deref(), Some("goal:patrol"));
+
+    // An actor created while such a world is registered takes up its goal too.
+    other.create_agent(actor("agent:late", "z")).unwrap();
+    assert_eq!(other.agents["agent:late"].current_goal.as_deref(), Some("goal:other"));
+
+    // An active goal the kernel has no definition for is not taken up: it cannot plan it.
+    other.create_agent(actor("agent:alien", "u")).unwrap();
+    assert!(other.agents["agent:alien"].current_goal.is_none());
+
+    // A goal the kernel already holds is kept: the world's answer does not replace it.
+    let mut keeps = AnimusKernel::new(KernelConfig::new("beside", 1));
+    keeps.goals = goals();
+    keeps.restore_snapshot(&snapshot).unwrap();
+    keeps.agents.get_mut("agent:a").unwrap().current_goal = Some("goal:done".into());
+    keeps.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    assert_eq!(keeps.agents["agent:a"].current_goal.as_deref(), Some("goal:done"));
+
+    // Where the kernel's observer may not read the answer, it is empty and nothing is written.
+    let mut blind = AnimusKernel::new(KernelConfig::new("beside", 1));
+    blind.goals = goals();
+    blind.restore_snapshot(&snapshot).unwrap();
+    blind.register_nexus_provider(Box::new(world.clone()), Observer::scoped("animus", &[PUBLIC_POLICY])).unwrap();
+    assert!(blind.agents["agent:a"].current_goal.is_none());
+
+    // A world that owns no goals is asked nothing.
+    let mut facts = AnimusKernel::new(KernelConfig::new("beside", 1));
+    facts.goals = goals();
+    facts.restore_snapshot(&snapshot).unwrap();
+    let facts_world = GoalWorld::without_goals();
+    facts.register_nexus_provider(Box::new(facts_world.clone()), Observer::unrestricted("animus")).unwrap();
+    assert!(facts.agents["agent:a"].current_goal.is_none());
+    assert!(facts_world.queries().iter().all(|q| q.get("kind").and_then(Value::as_str) != Some("goals")));
+}
