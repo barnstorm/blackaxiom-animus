@@ -824,6 +824,9 @@ impl AnimusKernel {
         let takes_beliefs = info.authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS);
         let takes_goals = info.authority_scopes.iter().any(|s| s == nexus::ownership::family::GOALS);
         self.providers.insert(info.id.clone(), provider);
+        // An actor with no location of its own starts where this world holds its individual (AUTH-005).
+        let here: Vec<String> = self.agents.iter().filter(|(_, a)| a.location.is_none() && a.world_entity.as_ref().map_or(false, |e| e.instance_id == info.id)).map(|(id, _)| id.clone()).collect();
+        self.take_up_location(here);
         if takes_beliefs {
             let agents: Vec<String> = self.agents.keys().cloned().collect();
             self.take_up_beliefs(&info.id, agents);
@@ -880,6 +883,7 @@ impl AnimusKernel {
         // What the world already holds of the actor's beliefs and goals is taken up, when a world that owns them is
         // present.
         if has_entity {
+            self.take_up_location(vec![id.clone()]);
             if let Some(pid) = self.beliefs_provider().map(str::to_string) {
                 self.take_up_beliefs(&pid, vec![id.clone()]);
             }
@@ -960,6 +964,7 @@ impl AnimusKernel {
     /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
     /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
     fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, now: Tick) {
+        self.project_location(ev);
         self.project_relationship(ev);
         self.project_membership(ev);
         self.project_capability(ev);
@@ -1005,6 +1010,29 @@ impl AnimusKernel {
                 }
             }
             self.perceive_event(&event.source, &view, now);
+        }
+    }
+
+    /// Writes an actor's location from the world's committed event: `individual.arrived`, which is what
+    /// `core:relocate_individual` commits (AUTH-005: the kernel updates its projections from provider events;
+    /// spec 15: an adapter keeps no copy of position). The individual is the payload's `individual` and the
+    /// place its `place`; only an actor that is the individual writes its location, the place as the world
+    /// names it (an actor with no world entity is its own entity, as for every projection). Who may see the
+    /// event is not asked: an actor's own whereabout is not information it may lack (5.3 applies events to
+    /// the projections in step 2 and sorts observations by visibility in step 3). An event that does not say
+    /// where writes nothing: nothing is guessed.
+    fn project_location(&mut self, ev: &nexus::Event) {
+        if ev.event_type != world::INDIVIDUAL_ARRIVED {
+            return;
+        }
+        let Some(individual) = ev.payload.get("individual").and_then(Value::as_str) else { return };
+        let Some(place) = ev.payload.get("place").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+        let written: Vec<String> = self.agents.iter().filter(|(_, a)| a.entity_id() == individual).map(|(id, _)| id.clone()).collect();
+        for id in written {
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.location = Some(place.to_string());
+            }
+            self.record_event(&id, event::LOCATION_PROJECTED, place, "COMMITTED");
         }
     }
 
@@ -1252,6 +1280,43 @@ impl AnimusKernel {
             a.next_decision_tick = a.next_decision_tick.min(self.tick);
         }
         self.record_event(&id, event::GOAL_PROJECTED, &name, status);
+    }
+
+    /// Takes up where the world holds each of `agent_ids`: an actor with a world entity and no location of its
+    /// own asks the world its entity names (its `instance_id`) for the record's `place_id`, as
+    /// `SharedQuery::EntityAttr` (spec 6.3: a snapshot is taken up beside the stream; AUTH-005; spec 15: the
+    /// adapter keeps no copy of position). Done when a world is registered, when an actor is created while its
+    /// world is, and on a restore with it present. A location the actor already has is kept: the world said
+    /// nothing about a change, and an arrival will. An actor with no world entity is not asked (AN-V042).
+    /// Nothing is logged: this is where the stream starts, not a change the stream carries.
+    fn take_up_location(&mut self, agent_ids: Vec<String>) {
+        for agent_id in agent_ids {
+            let Some((pid, entity)) = self
+                .agents
+                .get(&agent_id)
+                .filter(|a| a.location.is_none() && a.world_entity.is_some())
+                .map(|a| (a.world_entity.as_ref().map(|r| r.instance_id.clone()).unwrap_or_default(), a.entity_id()))
+            else {
+                continue;
+            };
+            let Ok(answer) = self
+                .providers
+                .get(&pid)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {pid}")))
+                .and_then(|p| p.query(&nexus::SharedQuery::EntityAttr { entity_id: entity, key: world::PLACE_ATTR.to_string() }.to_value()))
+            else {
+                continue;
+            };
+            let items = match answer {
+                Value::Null => Vec::new(),
+                Value::List(items) => items,
+                item => vec![item],
+            };
+            let Some(place) = items.first().and_then(|i| i.get("value")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            if let Some(a) = self.agents.get_mut(&agent_id) {
+                a.location = Some(place);
+            }
+        }
     }
 
     /// Takes up the beliefs the world holds for each of `agent_ids`, from its answer to `SharedQuery::Beliefs`
@@ -2447,6 +2512,9 @@ impl AnimusKernel {
             let agents: Vec<String> = self.agents.keys().cloned().collect();
             self.take_up_goals(&pid, agents);
         }
+        // An actor that had no location of its own when saved starts where its world holds its individual now.
+        let here: Vec<String> = self.agents.iter().filter(|(_, a)| a.location.is_none() && a.world_entity.is_some()).map(|(id, _)| id.clone()).collect();
+        self.take_up_location(here);
         Ok(())
     }
 

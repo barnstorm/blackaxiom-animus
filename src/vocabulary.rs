@@ -74,6 +74,7 @@ kernel_events! {
     RELATIONSHIP_SUMMARIZED = "relationship.summarized", "relationship summary";
     MEMBERSHIP_PROJECTED = "membership.projected", "institution";
     CAPABILITY_PROJECTED = "capability.projected", "capability";
+    LOCATION_PROJECTED = "location.projected", "place";
     BELIEF_PROJECTED = "belief.projected", "belief";
     GOAL_PROJECTED = "goal.projected", "goal";
     GOAL_UNKNOWN = "goal.unknown", "goal";
@@ -132,6 +133,14 @@ pub mod world {
     /// The event a world commits when a relationship dimension changes. The two parties are its subjects, in
     /// the order `from`, `to`; the payload holds `dimension` and `value`.
     pub const RELATIONSHIP_DIMENSION_CHANGED: &str = "relationship.dimension_changed";
+    /// The event a world commits when an individual arrives at a place, as `core:relocate_individual` does.
+    /// The individual and the place are its subjects, in that order; the payload holds `individual` and
+    /// `place`. It is public. The kernel writes an actor's location from it (AUTH-005: the record follows its
+    /// individual).
+    pub const INDIVIDUAL_ARRIVED: &str = "individual.arrived";
+    /// The attribute of an individual's record that says where it is (EDICT's own name). Asked as
+    /// `SharedQuery::EntityAttr` when an actor with no location of its own is taken up beside the stream.
+    pub const PLACE_ATTR: &str = "place_id";
     /// The action that makes an individual a member of an institution. Parameters: `institution` and
     /// `individual` (addendum A3, A5.1: membership is the world's; the kernel asks, the world changes).
     pub const ADD_MEMBER: &str = "core:add_member";
