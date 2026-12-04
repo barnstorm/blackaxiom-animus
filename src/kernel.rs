@@ -335,6 +335,9 @@ pub struct AnimusKernel {
     applied_outcomes: BTreeSet<String>,
     /// Bounded observation inbox for backpressure testing (V-021).
     observation_queue: VecDeque<Observation>,
+    /// Committed world events that did not fit the observation queue when the composition delivered them (B4), in
+    /// order; perceived first at the next collection (spec 13: deferred work is carried forward, nothing dropped).
+    deferred_events: VecDeque<nexus::Event>,
     /// Priority-ordered scheduled events with cancellation tokens (spec 13).
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
@@ -447,6 +450,7 @@ impl AnimusKernel {
             observation_proposals: Vec::new(),
             applied_outcomes: BTreeSet::new(),
             observation_queue: VecDeque::new(),
+            deferred_events: VecDeque::new(),
             scheduled_events: BTreeMap::new(),
             cancelled_tokens: BTreeSet::new(),
             executed_scheduled: Vec::new(),
@@ -2347,6 +2351,7 @@ impl AnimusKernel {
             ("next_sched_token", (self.next_sched_token as i64).into()),
             ("next_activity_seq", (self.next_activity_seq as i64).into()),
             ("observation_queue", Value::List(self.observation_queue.iter().map(Observation::to_value).collect())),
+            ("deferred_events", Value::List(self.deferred_events.iter().map(nexus::Event::to_value).collect())),
         ]);
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
@@ -2435,6 +2440,12 @@ impl AnimusKernel {
         for o in list_of(&body, "observation_queue") {
             if let Some(obs) = Observation::from_value(o) {
                 self.observation_queue.push_back(obs);
+            }
+        }
+        self.deferred_events.clear();
+        for e in list_of(&body, "deferred_events") {
+            if let Ok(ev) = nexus::Event::from_value(e) {
+                self.deferred_events.push_back(ev);
             }
         }
         self.applied_outcomes = body
@@ -2841,9 +2852,15 @@ impl nexus::DecisionCollector for AnimusKernel {
             // world declares (NEXUS §7) tell the kernel, for this collection, whether the world owns beliefs and
             // goals, so the puts it makes are returned as intents for B3.
             self.contract_families = world.describe().authority_scopes.iter().cloned().collect();
+            // What did not fit the observation queue when the composition last delivered the journal is perceived first,
+            // in order, before anything newer.
+            let deferred: Vec<nexus::Event> = self.deferred_events.drain(..).collect();
+            if !deferred.is_empty() {
+                self.perceive_bounded(deferred, tick);
+            }
             let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
             if let Ok(page) = world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, 256) {
-                self.perceive_nexus_events(&page.events, tick);
+                self.perceive_bounded(page.events, tick);
                 self.provider_cursors.insert("nexus".into(), page.next_cursor);
             }
         }
@@ -2917,9 +2934,11 @@ impl nexus::DecisionCollector for AnimusKernel {
         if let Some(last) = fresh.iter().map(|e| e.sequence).max() {
             self.provider_cursors.insert("nexus".into(), last);
         }
-        self.perceive_nexus_events(&fresh, self.tick);
+        self.perceive_bounded(fresh, self.tick);
         Ok(())
     }
+
+
 
     /// Applies a terminal receipt for an intent the kernel took (`Provider::submit`) to that intent.
     fn apply_outcome(&mut self, receipt: &nexus::Receipt) -> Result<()> {
@@ -3054,5 +3073,31 @@ impl nexus::ActivityHandoff for AnimusKernel {
             ("resource_claims", Value::List(req.resource_claims.iter().map(|c| c.as_str().into()).collect())),
         ]);
         Ok(r)
+    }
+}
+
+impl AnimusKernel {
+    /// Perceives the events in order while the observation queue has room for what they teach an actor; what does not
+    /// fit is carried to the next collection, ahead of anything newer (spec 13: deferred work is carried forward).
+    /// Nothing the world committed is dropped: a page larger than the queue (a large world's whole setup journal, a
+    /// crowded tick) is perceived over a few collections instead of losing its tail, as the bounded queue's refusal used
+    /// to (V-021 keeps the bound for what a host pours in through `al_receive`).
+    fn perceive_bounded(&mut self, events: Vec<nexus::Event>, now: Tick) {
+        // One event teaches at most one observation per agent.
+        let limit = self.cfg.max_queue_depth.saturating_sub(self.agents.len().max(1)).max(1);
+        let mut events: VecDeque<nexus::Event> = events.into();
+        while let Some(e) = events.pop_front() {
+            if !self.observation_queue.is_empty() && self.observation_queue.len() >= limit {
+                self.deferred_events.push_back(e);
+                self.deferred_events.extend(events);
+                return;
+            }
+            self.perceive_nexus_events(std::slice::from_ref(&e), now);
+        }
+    }
+
+    /// How many committed world events wait for the next collection, not yet perceived (spec 13).
+    pub fn deferred_events(&self) -> usize {
+        self.deferred_events.len()
     }
 }

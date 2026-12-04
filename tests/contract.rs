@@ -149,6 +149,61 @@ fn an_intent_of_a_catch_up_collection_is_effective_at_the_collection_tick() {
     assert!(k.intents.values().any(|i| i.requested_tick == 1), "the plan itself was made at tick 1, and the kernel's record keeps that");
 }
 
+/// A page larger than the observation queue is perceived over the next collections, in order, and nothing the world
+/// committed is dropped (spec 13: deferred work is carried forward). Under the session the first B4 page of a large
+/// world was its whole setup journal, and the bounded queue's refusal lost the tail of it.
+#[test]
+fn a_page_larger_than_the_observation_queue_is_carried_forward_and_nothing_is_dropped() {
+    use animus::types::AgentRecord;
+    use animus::{PerceptionRecipients, PerceptionRule, PerceptionSource};
+    let mut k = AnimusKernel::new(KernelConfig::new("page", 1));
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    k.perception_rules.push(PerceptionRule {
+        id: "perception:probe".into(),
+        event_type: "probe:seen".into(),
+        subject: PerceptionSource::Payload("who".into()),
+        predicate: PerceptionSource::Literal(Value::from("seen")),
+        value: PerceptionSource::Literal(Value::Bool(true)),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Payload("witnesses".into()),
+        expires_after: None,
+        evidence_fields: vec![],
+    });
+    k.start().unwrap();
+    let events: Vec<Event> = (1..=3000)
+        .map(|n| Event {
+            event_id: format!("edict:ev:{n}"),
+            source: "edict:world".into(),
+            sequence: n,
+            tick: 1,
+            event_type: "probe:seen".into(),
+            actor_id: None,
+            subject_ids: vec![format!("s{n}")],
+            payload: Value::map([("who", format!("s{n}").into()), ("witnesses", Value::List(vec![Value::from("agent:a")]))]),
+            cause_event_ids: vec![],
+            correlation_id: None,
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        })
+        .collect();
+    DecisionCollector::observe_events(&mut k, &events).unwrap();
+    assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
+    assert!(k.deferred_events() > 0, "more than the queue holds: {} carried", k.deferred_events());
+    let state = Provider::query_at(&k, None, &Value::map([("kind", "state".into())]), &Observer::unrestricted("animus")).unwrap().items[0].clone();
+    assert_eq!(state.get("provider_cursors").and_then(|c| c.get("nexus")).and_then(Value::as_int), Some(3000), "the cursor is past them all: the composition will not send them again");
+    let world = TinyWorld::new();
+    let observer = Observer::unrestricted("animus");
+    let mut collections = 0;
+    while k.deferred_events() > 0 {
+        collections += 1;
+        assert!(collections < 20, "carried forward over a few collections, not forever");
+        let _ = DecisionCollector::collect_decisions(&mut k, &format!("tx:{collections}"), 1 + collections as Tick, &world, &observer, 10_000).unwrap();
+    }
+    assert_eq!(k.backpressure_rejections, 0, "still nothing refused");
+    assert_eq!(k.beliefs["agent:a"].get("s3000", "seen").clone(), Value::Bool(true), "the last event of the page was perceived, not dropped");
+}
+
 #[test]
 fn committed_world_events_address_the_bound_actor_after_restore() {
     use animus::{AgentRecord, PerceptionRecipients, PerceptionRule, PerceptionSource};
