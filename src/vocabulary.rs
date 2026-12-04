@@ -398,6 +398,12 @@ impl AgentPackage {
         for action in self.action_failure_cooldowns.keys() {
             uses.name(SymbolKind::Action, action, &format!("action_failure_cooldowns/{action}"));
         }
+        for d in &self.activities {
+            let at = format!("activities/{}", d.id);
+            for c in &d.required_capabilities {
+                uses.name(SymbolKind::Capability, c, &at);
+            }
+        }
         for r in &self.belief_decay {
             if r.predicate != "*" {
                 uses.name(SymbolKind::Predicate, &r.predicate, &format!("belief_decay/{}", r.id));

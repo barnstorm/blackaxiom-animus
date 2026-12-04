@@ -391,6 +391,10 @@ pub struct AgentPackage {
     pub fidelity: Option<crate::life::FidelityPolicy>,
     /// Groups that assign their members to targets (A5); written only when present.
     pub collectives: Vec<crate::life::CollectiveDef>,
+    /// Persistent activities as content (addendum A4.1); written only when present.
+    pub activities: Vec<ActivityDefinition>,
+    /// Recurring activities as content (addendum A4.4); written only when present.
+    pub routines: Vec<RoutineSpec>,
 }
 
 impl AgentPackage {
@@ -414,6 +418,8 @@ impl AgentPackage {
             action_failure_cooldowns: BTreeMap::new(),
             belief_decay: Vec::new(),
             fidelity: None,
+            activities: Vec::new(),
+            routines: Vec::new(),
             collectives: Vec::new(),
         }
     }
@@ -462,6 +468,12 @@ impl AgentPackage {
             }
             if !self.collectives.is_empty() {
                 m.insert("collectives".into(), Value::List(self.collectives.iter().map(crate::life::CollectiveDef::to_value).collect()));
+            }
+            if !self.activities.is_empty() {
+                m.insert("activities".into(), Value::List(self.activities.iter().map(ActivityDefinition::to_value).collect()));
+            }
+            if !self.routines.is_empty() {
+                m.insert("routines".into(), Value::List(self.routines.iter().map(RoutineSpec::to_value).collect()));
             }
             if !self.profile_overrides.is_empty() {
                 m.insert("profile_overrides".into(), Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect()));
@@ -527,6 +539,8 @@ impl AgentPackage {
                 Some(f) => Some(crate::life::FidelityPolicy::from_value(f)?),
             },
             collectives: entries(section("collectives"), "collectives", crate::life::CollectiveDef::from_value)?,
+            activities: entries(section("activities"), "activities", ActivityDefinition::from_value)?,
+            routines: entries(section("routines"), "routines", RoutineSpec::from_value)?,
             action_failure_cooldowns: v
                 .get("action_failure_cooldowns")
                 .and_then(Value::as_map)
@@ -737,6 +751,44 @@ impl AgentPackage {
                 }
             }
         }
+        // Activities and routines as content (A4.1, A4.4): each names goals, archetypes, actors and activities the
+        // package defines.
+        let archetype_known = |a: &str| self.profiles.iter().any(|p| p.id == a) || self.agents.iter().any(|s| s.archetype == a);
+        for (section, ids) in [("activities", self.activities.iter().map(|d| d.id.as_str()).collect::<Vec<_>>()), ("routines", self.routines.iter().map(|r| r.id.as_str()).collect::<Vec<_>>())] {
+            for id in ids {
+                if id.is_empty() {
+                    issue(true, section.to_string(), "a definition has no identifier".into());
+                } else if !seen.insert((section, id)) {
+                    issue(true, format!("{section}/{id}"), format!("{id} is defined more than once"));
+                }
+            }
+        }
+        for d in &self.activities {
+            for g in &d.goals {
+                if !self.goals.iter().any(|x| &x.id == g) {
+                    issue(true, format!("activities/{}/goals", d.id), format!("names goal {g}, which is not defined"));
+                }
+            }
+            for a in &d.subject_archetypes {
+                if !archetype_known(a) {
+                    issue(true, format!("activities/{}/subject_archetypes", d.id), format!("names archetype {a}, which no profile or agent of this package has"));
+                }
+            }
+        }
+        for r in &self.routines {
+            match (&r.actor, &r.archetype) {
+                (Some(_), Some(_)) | (None, None) => issue(true, format!("routines/{}", r.id), "names one of actor or archetype".into()),
+                (Some(a), None) if !self.agents.iter().any(|s| &s.id == a) => issue(true, format!("routines/{}/actor", r.id), format!("names actor {a}, which is not defined")),
+                (None, Some(a)) if !archetype_known(a) => issue(true, format!("routines/{}/archetype", r.id), format!("names archetype {a}, which no profile or agent of this package has")),
+                _ => {}
+            }
+            if !self.activities.iter().any(|d| d.id == r.activity) {
+                issue(true, format!("routines/{}/activity", r.id), format!("names activity {}, which is not defined", r.activity));
+            }
+            if r.interval_ticks < 1 {
+                issue(true, format!("routines/{}/interval_ticks", r.id), "a routine recurs at least every tick".into());
+            }
+        }
         out
     }
 
@@ -764,6 +816,8 @@ impl AgentPackage {
         kernel.profile_overrides = self.profile_overrides.clone();
         kernel.perception_rules.extend(self.perception_rules.iter().cloned());
         kernel.action_failure_cooldowns = self.action_failure_cooldowns.clone();
+        // Activities as content (A4.1): the definitions gate which activities an actor may start.
+        kernel.activity_defs = self.activities.iter().map(|d| (d.id.clone(), d.clone())).collect();
         for spec in &self.agents {
             kernel.create_agent(spec.record())?;
             for b in &spec.beliefs {
@@ -779,7 +833,170 @@ impl AgentPackage {
                 })?;
             }
         }
+        // Routines as content (A4.4): one per actor the content names, so each actor's occurrences start on time.
+        for r in &self.routines {
+            let def = self.activities.iter().find(|d| d.id == r.activity).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("routines/{}: activity {} is not defined", r.id, r.activity)))?;
+            let subjects: Vec<String> = match (&r.actor, &r.archetype) {
+                (Some(a), None) => vec![a.clone()],
+                (None, Some(arche)) => self.agents.iter().filter(|s| &s.archetype == arche).map(|s| s.id.clone()).collect(),
+                _ => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("routines/{}: name one actor or one archetype", r.id))),
+            };
+            for subject in subjects {
+                kernel.register_routine(crate::agency::RoutineDef {
+                    routine_id: format!("{}:{subject}", r.id),
+                    subject_id: subject,
+                    activity_def_id: def.id.clone(),
+                    required_units: r.required_units.unwrap_or(def.progress_units),
+                    interval_ticks: r.interval_ticks.max(1),
+                    next_due_tick: r.first_tick.unwrap_or(1),
+                    recurrence_index: 1,
+                    max_overlap: r.max_overlap.unwrap_or(1),
+                    conflict_scope: r.conflict_scope.clone().unwrap_or_else(|| def.conflict_scope.clone()),
+                    created_keys: Default::default(),
+                    goal_refs: def.goals.clone(),
+                })?;
+            }
+        }
         kernel.start()?;
         Ok(kernel)
+    }
+}
+
+/// A persistent activity as content (addendum A4.1): what a course of behaviour is, for whom, and how its progress is
+/// counted. The kernel honours these fields: the subject archetypes permitted to carry it out, the capabilities it
+/// requires of them, the goal definitions it serves (an instance of it cites them), the progress it needs to be
+/// complete, the scope it conflicts in (urgent work interrupts activities in that scope) and whether it can be
+/// interrupted. An activity never commits a world effect itself (base §11: intents do, and their outcomes count).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityDefinition {
+    pub id: String,
+    pub version: u32,
+    /// Empty: any archetype may carry it out.
+    pub subject_archetypes: Vec<String>,
+    /// Shared capability symbols (the vocabulary's `capability` kind).
+    pub required_capabilities: Vec<String>,
+    /// Goal definitions of this package that the activity serves.
+    pub goals: Vec<String>,
+    /// Confirmed units that complete it.
+    pub progress_units: i64,
+    pub conflict_scope: String,
+    pub interruptible: bool,
+}
+
+impl ActivityDefinition {
+    pub fn new(id: &str, progress_units: i64) -> Self {
+        ActivityDefinition {
+            id: id.into(),
+            version: 1,
+            subject_archetypes: Vec::new(),
+            required_capabilities: Vec::new(),
+            goals: Vec::new(),
+            progress_units: progress_units.max(1),
+            conflict_scope: "default".into(),
+            interruptible: true,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        m.insert("id".into(), self.id.as_str().into());
+        m.insert("version".into(), (self.version as i64).into());
+        let strs = |v: &[String]| Value::List(v.iter().map(|s| s.as_str().into()).collect());
+        if !self.subject_archetypes.is_empty() {
+            m.insert("subject_archetypes".into(), strs(&self.subject_archetypes));
+        }
+        if !self.required_capabilities.is_empty() {
+            m.insert("required_capabilities".into(), strs(&self.required_capabilities));
+        }
+        if !self.goals.is_empty() {
+            m.insert("goals".into(), strs(&self.goals));
+        }
+        m.insert("progress_units".into(), self.progress_units.into());
+        if self.conflict_scope != "default" {
+            m.insert("conflict_scope".into(), self.conflict_scope.as_str().into());
+        }
+        if !self.interruptible {
+            m.insert("interruptible".into(), false.into());
+        }
+        Value::Map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let strs = |k: &str| v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Ok(ActivityDefinition {
+            id: req_str(v, "id")?,
+            version: u32::try_from(v.get("version").and_then(Value::as_int).unwrap_or(1)).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "version out of range"))?,
+            subject_archetypes: strs("subject_archetypes"),
+            required_capabilities: strs("required_capabilities"),
+            goals: strs("goals"),
+            progress_units: v.get("progress_units").and_then(Value::as_int).unwrap_or(1).max(1),
+            conflict_scope: v.get("conflict_scope").and_then(Value::as_str).unwrap_or("default").to_string(),
+            interruptible: v.get("interruptible").and_then(Value::as_bool).unwrap_or(true),
+        })
+    }
+}
+
+/// A recurring activity as content (addendum A4.4): for every actor of one archetype, or for one named actor; the
+/// activity it repeats, how often, when it first falls due, and what it overrides of the definition (the units that
+/// complete an occurrence, how many may overlap, the scope it conflicts in). A routine registered this way keeps a
+/// stable occurrence key per recurrence across save and restore (AN-V025).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutineSpec {
+    pub id: String,
+    /// Every actor of this archetype; exactly one of this and `actor`.
+    pub archetype: Option<String>,
+    /// One named actor; exactly one of this and `archetype`.
+    pub actor: Option<String>,
+    pub activity: String,
+    pub interval_ticks: nexus::Tick,
+    /// None: the first tick after the kernel starts.
+    pub first_tick: Option<nexus::Tick>,
+    /// None: the definition's progress units.
+    pub required_units: Option<i64>,
+    /// None: one occurrence at a time.
+    pub max_overlap: Option<usize>,
+    /// None: the definition's conflict scope.
+    pub conflict_scope: Option<String>,
+}
+
+impl RoutineSpec {
+    pub fn to_value(&self) -> Value {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        m.insert("id".into(), self.id.as_str().into());
+        if let Some(a) = &self.archetype {
+            m.insert("archetype".into(), a.as_str().into());
+        }
+        if let Some(a) = &self.actor {
+            m.insert("actor".into(), a.as_str().into());
+        }
+        m.insert("activity".into(), self.activity.as_str().into());
+        m.insert("interval_ticks".into(), self.interval_ticks.into());
+        if let Some(t) = self.first_tick {
+            m.insert("first_tick".into(), t.into());
+        }
+        if let Some(u) = self.required_units {
+            m.insert("required_units".into(), u.into());
+        }
+        if let Some(o) = self.max_overlap {
+            m.insert("max_overlap".into(), (o as i64).into());
+        }
+        if let Some(s) = &self.conflict_scope {
+            m.insert("conflict_scope".into(), s.as_str().into());
+        }
+        Value::Map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(RoutineSpec {
+            id: req_str(v, "id")?,
+            archetype: v.get("archetype").and_then(Value::as_str).map(str::to_string),
+            actor: v.get("actor").and_then(Value::as_str).map(str::to_string),
+            activity: req_str(v, "activity")?,
+            interval_ticks: v.get("interval_ticks").and_then(Value::as_int).unwrap_or(1),
+            first_tick: v.get("first_tick").and_then(Value::as_int),
+            required_units: v.get("required_units").and_then(Value::as_int),
+            max_overlap: v.get("max_overlap").and_then(Value::as_int).map(|o| o.max(0) as usize),
+            conflict_scope: v.get("conflict_scope").and_then(Value::as_str).map(str::to_string),
+        })
     }
 }

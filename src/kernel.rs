@@ -325,6 +325,9 @@ pub struct AnimusKernel {
     /// Addendum 01: Persistent activities, recurring routines, collectives, assignments, and adaptation.
     pub activities: BTreeMap<String, ActivityInstance>,
     pub routines: BTreeMap<String, RoutineDef>,
+    /// Activity definitions loaded from the package (A4.1). When any are loaded an activity must name one its
+    /// subject may carry out; a kernel that loaded none accepts any, as before.
+    pub activity_defs: BTreeMap<String, crate::content::ActivityDefinition>,
     pub collectives: BTreeMap<String, CollectiveAgent>,
     pub assignments: BTreeMap<String, AssignmentRecord>,
     /// Content collectives (A5): groups that rank targets from beliefs and assign members each round.
@@ -413,6 +416,7 @@ impl AnimusKernel {
             max_event_log: 4096,
             activities: BTreeMap::new(),
             routines: BTreeMap::new(),
+            activity_defs: BTreeMap::new(),
             collectives: BTreeMap::new(),
             assignments: BTreeMap::new(),
             collective_defs: Vec::new(),
@@ -441,7 +445,26 @@ impl AnimusKernel {
 
     // ---------------------------------------------------------------- Addendum 01: Activities & Routines (A4)
 
+    /// Starts a persistent activity for an actor (A4.2, A4.3). With activity definitions loaded (A4.1), the
+    /// activity must name one, its subject must be of a archetype the definition permits and hold the capabilities
+    /// it requires, and an instance that cites no goal takes up the definition's. The units and scope it was
+    /// started with are kept: they are the starter's to say (a routine overrides its definition's through its
+    /// own terms). An activity commits no world effect itself (base §11).
     pub fn start_activity(&mut self, mut activity: ActivityInstance) -> Result<String> {
+        if let Some(def) = self.activity_defs.get(&activity.definition_id) {
+            let subject = self.agent(&activity.subject_id)?;
+            if !def.subject_archetypes.is_empty() && !def.subject_archetypes.contains(&subject.archetype) {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is a {} and does not carry out {}", subject.agent_id, subject.archetype, def.id)));
+            }
+            if let Some(missing) = def.required_capabilities.iter().find(|c| !subject.capabilities.contains(*c)) {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{} lacks the capability {} that {} requires", subject.agent_id, missing, def.id)));
+            }
+            if activity.goal_refs.is_empty() {
+                activity.goal_refs = def.goals.clone();
+            }
+        } else if !self.activity_defs.is_empty() {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{} is not an activity definition of this package", activity.definition_id)));
+        }
         if activity.status == ActivityStatus::Proposed {
             activity.transition(ActivityStatus::Active)?;
         }
@@ -500,9 +523,9 @@ impl AnimusKernel {
             if !due {
                 continue;
             }
-            let (subj, def_id, req_units, scope, max_ov, interval, rec_idx) = {
+            let (subj, def_id, req_units, scope, max_ov, interval, rec_idx, goal_refs) = {
                 let r = &self.routines[&rid];
-                (r.subject_id.clone(), r.activity_def_id.clone(), r.required_units, r.conflict_scope.clone(), r.max_overlap, r.interval_ticks, r.recurrence_index)
+                (r.subject_id.clone(), r.activity_def_id.clone(), r.required_units, r.conflict_scope.clone(), r.max_overlap, r.interval_ticks, r.recurrence_index, r.goal_refs.clone())
             };
             let occ_key = format!("{rid}:{rec_idx}");
             if self.routines[&rid].created_keys.contains(&occ_key) {
@@ -518,6 +541,10 @@ impl AnimusKernel {
                 self.next_activity_seq += 1;
                 let mut act = ActivityInstance::new(&aid, &def_id, &subj, req_units, now);
                 act.conflict_scope = scope;
+                act.goal_refs = goal_refs;
+                if let Some(def) = self.activity_defs.get(&def_id) {
+                    act.interruptible = def.interruptible;
+                }
                 act.transition(ActivityStatus::Active)?;
                 self.activities.insert(aid.clone(), act);
                 self.record_event(&subj, event::ROUTINE_OCCURRENCE_CREATED, &occ_key, "DUE");

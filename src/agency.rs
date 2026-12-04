@@ -188,6 +188,9 @@ pub struct RoutineDef {
     pub conflict_scope: String,
     /// Stable occurrence keys (`<routine_id>:<recurrence_index>`) already created so restore never duplicates.
     pub created_keys: BTreeSet<String>,
+    /// The goal definitions the activity serves (addendum A4.1, A4.2): each occurrence cites them. Empty for a
+    /// routine registered by hand, or from a snapshot written before the field existed.
+    pub goal_refs: Vec<String>,
 }
 
 impl RoutineDef {
@@ -203,6 +206,7 @@ impl RoutineDef {
             max_overlap: 1,
             conflict_scope: "routine".into(),
             created_keys: BTreeSet::new(),
+            goal_refs: Vec::new(),
         }
     }
 
@@ -218,6 +222,7 @@ impl RoutineDef {
             ("max_overlap", (self.max_overlap as i64).into()),
             ("conflict_scope", self.conflict_scope.as_str().into()),
             ("created_keys", Value::List(self.created_keys.iter().map(|s| s.as_str().into()).collect())),
+            ("goal_refs", Value::List(self.goal_refs.iter().map(|s| s.as_str().into()).collect())),
         ])
     }
 
@@ -238,6 +243,7 @@ impl RoutineDef {
             .and_then(Value::as_list)
             .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
+        r.goal_refs = v.get("goal_refs").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         Some(r)
     }
 }

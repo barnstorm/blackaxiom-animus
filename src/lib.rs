@@ -27,7 +27,7 @@ pub use agency::{
     RoutineDef,
 };
 pub use beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
-pub use content::{AgentPackage, AgentSpec, ContentIssue, InitialBelief};
+pub use content::{ActivityDefinition, AgentPackage, AgentSpec, ContentIssue, InitialBelief, RoutineSpec};
 pub use decision::{ActionCandidate, DecisionAnswer, DecisionPoint, DecisionRequest, GoalCandidate, RelationshipSummaries};
 pub use reference::{plan_goap, GoapAction, GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator, UtilityRanking};
 pub use fidelity::{AggregateCohort, FidelityCheckpoint, FidelityManager};
