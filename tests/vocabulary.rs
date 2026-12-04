@@ -7,7 +7,7 @@
 
 use animus::content::AgentPackage;
 use animus::world_provider::{Location, ReferenceGraphWorld, WorldProvider};
-use animus::{builtin_vocabulary, reference_world_vocabulary, REFERENCE_WORLD_OWNER, VOCABULARY_OWNER};
+use animus::{builtin_vocabulary, reference_world_vocabulary, REFERENCE_WORLD_OWNER, TOPOLOGY_OWNER, VOCABULARY_OWNER};
 use nexus::{json, ErrorCode, Reference, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The specification's reference scenario (section 21) as a package, with a watch that takes orders, so that
@@ -468,14 +468,21 @@ fn names(list: Option<&Value>) -> Vec<String> {
 fn the_reference_world_declares_exactly_the_commands_it_accepts_and_the_events_it_emits() {
     let v = reference_world_vocabulary();
     assert_eq!(REFERENCE_WORLD_OWNER, "animus:reference_world");
-    assert!(v.symbols().all(|s| s.owner == REFERENCE_WORLD_OWNER && s.version == env!("CARGO_PKG_VERSION")));
+    assert_eq!(TOPOLOGY_OWNER, "edict:topology");
+    assert!(v.symbols().all(|s| s.version == env!("CARGO_PKG_VERSION")));
+    assert!(
+        v.symbols().filter(|s| s.kind != Capability).all(|s| s.owner == REFERENCE_WORLD_OWNER),
+        "the reference world's commands and events are its own"
+    );
     let actions: Vec<&str> = v.of_kind(Action).map(|s| s.id.as_str()).collect();
     assert_eq!(actions, ["consume_stock", "produce_stock", "release", "reserve", "travel"]);
     let events: Vec<&str> = v.of_kind(Event).map(|s| s.id.as_str()).collect();
     assert_eq!(events, ["agent.travelled", "location.changed", "resource.consumed", "resource.produced", "resource.released", "resource.reserved", "route.status_changed"]);
-    // The kinds of topology it may serve are capability names it defines (spec 6.4).
+    // The kinds of topology it may serve are capability names (spec 6.4). The names are the world's, owned
+    // edict:topology (D6 follow-up, ruled 2026-12-04): the reference world republishes them and owns none of them.
     let capabilities: Vec<&str> = v.of_kind(Capability).map(|s| s.id.as_str()).collect();
     assert_eq!(capabilities, ["topology.conditions", "topology.connectivity", "topology.locations", "topology.opportunities", "topology.proximity", "topology.route"]);
+    assert!(v.of_kind(Capability).all(|s| s.owner == TOPOLOGY_OWNER), "the topology names are the world's");
     assert_eq!(v.len(), 5 + 7 + 6, "it defines commands, events and the topology names, nothing else");
     assert_eq!(names(v.get(Action, "reserve").unwrap().definition.get("parameters")), ["reservation_id", "location", "resource", "amount", "owner"]);
 

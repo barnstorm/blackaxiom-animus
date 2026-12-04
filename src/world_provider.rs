@@ -51,7 +51,8 @@ reference_names! {
 
 /// The kinds of topology a world can serve (spec 6.4). A provider says which it serves (`WorldProvider::topology`)
 /// and a consumer asks only for those. A graph, a grid, a continuous space, a hierarchy or no spatial model: the
-/// kernel keeps none of them and takes what they return as opaque values and quantities.
+/// kernel keeps none of them and takes what they return as opaque values and quantities. The names are the
+/// world's, owned `edict:topology` (D6 follow-up, ruled 2026-12-04): the kernel asks with them and does not own them.
 pub mod topology {
     /// Semantic locations and containment.
     pub const LOCATIONS: &str = "topology.locations";

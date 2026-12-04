@@ -13,7 +13,7 @@ use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::AgentRecord;
 use animus::world_provider::{Location, ReferenceGraphWorld, RouteEdge, WorldProvider, topology};
 use animus::life::AFFORDANCE_OFFERS;
-use animus::{builtin_vocabulary, reference_world_vocabulary, GoapState};
+use animus::{builtin_vocabulary, reference_world_vocabulary, TOPOLOGY_OWNER, GoapState};
 use nexus::provider::{ProjectionPage, PUBLIC_POLICY};
 use nexus::{cap, Cursor, ErrorCode, Frontier, Observer, Provider, RecordRef, Result, Revision, ServiceDescriptor, Status, Value};
 use std::cell::RefCell;
@@ -122,7 +122,8 @@ fn a_world_says_which_topology_it_serves_and_the_names_are_shared() {
     assert!(!t.iter().any(|x| x == topology::PROXIMITY), "a graph has no geometry to query");
     let v = reference_world_vocabulary();
     for c in [topology::LOCATIONS, topology::CONNECTIVITY, topology::ROUTE, topology::PROXIMITY, topology::CONDITIONS, topology::OPPORTUNITIES] {
-        assert!(v.contains(nexus::SymbolKind::Capability, c), "{c} is not in the reference world's vocabulary");
+        let s = v.get(nexus::SymbolKind::Capability, c).unwrap();
+        assert_eq!(s.owner, TOPOLOGY_OWNER, "{c} is the world's name (edict:topology), not the reference world's");
     }
     assert!(v.contains(nexus::SymbolKind::Event, "location.changed"));
     // The kernel's own vocabulary names what it teaches from a location and a route answer.

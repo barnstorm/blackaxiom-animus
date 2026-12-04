@@ -258,6 +258,11 @@ pub fn builtin_vocabulary() -> Vocabulary {
 /// project whose world is something else does not load them.
 pub const REFERENCE_WORLD_OWNER: &str = "animus:reference_world";
 
+/// The owner of the shared topology capability names: the kinds of space a world can serve (spec 6.4). Ruled
+/// 2026-12-04 (D6 follow-up): the world knows and describes its facts, so the names are the world's, with the
+/// world engine as their owner. The kernel and its reference world use the names and do not own them.
+pub const TOPOLOGY_OWNER: &str = "edict:topology";
+
 /// The names of the optional reference world provider (ARC-004), for a project that puts it in the world slot:
 /// the commands it accepts as `action` symbols with their parameters, and the events it emits as `event`
 /// symbols with their payload fields. Owned by [`REFERENCE_WORLD_OWNER`] at [`VOCABULARY_VERSION`].
@@ -287,8 +292,9 @@ pub fn reference_world_vocabulary() -> Vocabulary {
         }
     }
     // The kinds of topology a world can serve (spec 6.4), as `capability` names a provider advertises and a
-    // consumer asks for. The names are the reference world's to define; which a world serves is its own to say
-    // (`WorldProvider::topology`), and this one does not serve proximity.
+    // consumer asks for. The names are the world's ([`TOPOLOGY_OWNER`], D6 ruled 2026-12-04), not this world's
+    // own: it serves five of the six and republishes them. Which a world serves is its own to say
+    // (`WorldProvider::topology`); this one does not serve proximity.
     for (name, label) in [
         (topology::LOCATIONS, "Semantic locations and containment"),
         (topology::CONNECTIVITY, "Connectivity and traversal cost"),
@@ -297,10 +303,10 @@ pub fn reference_world_vocabulary() -> Vocabulary {
         (topology::CONDITIONS, "Environmental conditions"),
         (topology::OPPORTUNITIES, "Resource availability and interaction opportunities"),
     ] {
-        let symbol = Symbol::new(SymbolKind::Capability, name, REFERENCE_WORLD_OWNER, VOCABULARY_VERSION, Value::Map(std::collections::BTreeMap::new()))
+        let symbol = Symbol::new(SymbolKind::Capability, name, TOPOLOGY_OWNER, VOCABULARY_VERSION, Value::Map(std::collections::BTreeMap::new()))
             .expect("a topology name is a valid symbol")
             .with_label(label);
-        v.define(symbol).expect("the reference world defines each of its names once");
+        v.define(symbol).expect("each name is defined once");
     }
     v
 }
