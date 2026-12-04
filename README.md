@@ -186,6 +186,36 @@ was, and nothing is put anywhere.
 
 Tests: `tests/beliefs_world.rs`, against a world that is not EDICT.
 
+## Persistent goals are the world's (`src/kernel.rs`)
+
+NEXUS specification 7 and addendum A3 and A11: a world whose descriptor declares the `agent.goals` family owns
+every actor's persistent goals, and the kernel's `current_goal` is then a projection of them. Without such a
+world (the reference graph world, a world of facts, no world at all) the kernel's own goal is the record, as it
+always was, and nothing is put anywhere.
+
+- Asked, not copied: `request_goal_update` submits the world's own `core:set_goal` (the individual is the actor's
+  world entity and the name is the goal; with `status: cancelled` it cancels the actor's current goal by name,
+  and with no current goal nothing is sent). The kernel puts it itself when it selects a goal for an actor with a
+  world entity, cancelling the goal the actor leaves before it sets the new one, under
+  `<instance>:goal:<agent>:<name>:set:<tick>` and `...:cancel:<tick>`, so a replay resubmits the same id and the
+  world answers from its receipts (NEXUS §9). The answers are kept in `goal_receipts` and logged as `goal.put`
+  with the receipt's code; a refused one leaves the local goal as it is and is not asked again while the goal
+  stands. Observation mode issues none of them (V-003).
+- Written from what the world commits: `goal.set` for the actor's world entity, naming a goal the kernel has a
+  definition for, makes it the actor's current goal from the event's tick; a name it has no definition for is
+  logged `goal.unknown` and not adopted, since it cannot plan it. `goal.cancelled`, `goal.completed` and
+  `goal.expired` for the actor's current goal clear it: the world's word is final for whether the actor still
+  pursues the goal. Each marks the plan for validation and wakes the actor, and is logged `goal.projected` with
+  `SET`, `CANCELLED`, `COMPLETED` or `EXPIRED`.
+- Taken up beside the stream (spec 6.3): when such a world is registered, when an actor with a world entity is
+  created while one is registered, and on a restore with one present, the actor's goal is read from the world's
+  answer to `SharedQuery::Goals` through the kernel's registered observer: the first goal listed active, among
+  those the kernel has a definition for, becomes the actor's when it has none. Where that observer may not read
+  the answer, nothing is written.
+
+Tests: `tests/goals_world.rs`, against a world that is not EDICT.
+
+
 ## Calibration (`src/calibration.rs`)
 
 Spec 14.4 and A10: an action should end the same way about as often, and take about as long, whether the simulation
