@@ -191,7 +191,7 @@ impl Advance for BeliefWorld {
     fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
         self.0.lock().unwrap().tick = target;
         self.commit();
-        Ok(self.frontier())
+        Ok(Frontier { tick: target, ..self.frontier() })
     }
 }
 
