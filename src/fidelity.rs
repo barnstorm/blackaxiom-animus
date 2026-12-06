@@ -94,8 +94,11 @@ impl AggregateCohort {
         let len = out.len();
         let offset = (seed % (n as u64)) as usize;
         for (res, &total) in &self.conserved_totals {
-            let base = total / n;
-            let rem = (total % n) as usize;
+            // Euclidean division: the remainder is never negative, so a signed total is shared out to sum to itself
+            // as a nonnegative one is (a truncating remainder went negative, and cast to usize it gave every member
+            // the extra unit).
+            let base = total.div_euclid(n);
+            let rem = total.rem_euclid(n) as usize;
             for (idx, (_, alloc, _)) in out.iter_mut().enumerate() {
                 let extra = if (idx + len - offset) % len < rem { 1 } else { 0 };
                 alloc.insert(res.clone(), base + extra);
