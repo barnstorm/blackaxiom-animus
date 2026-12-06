@@ -3,13 +3,14 @@
 //! (spec 6.3): attaching the provider again must not replace it with a fresh feed's cursor, or the kernel takes
 //! the events the feed still holds for a gap in the stream and perceives them a tick late.
 
-use animus::beliefs::{PerceptionRecipients, PerceptionRule, PerceptionSource};
+use animus::beliefs::{Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use animus::kernel::{AnimusKernel, KernelConfig};
-use animus::types::AgentRecord;
+use animus::types::{AgentRecord, FidelityProfile};
+use animus::CollectiveDef;
 use animus::world_provider::{ProviderInfo, WorldSnapshot, WorldProvider};
 use nexus::provider::PUBLIC_POLICY;
 use nexus::{ErrorCode, Event, NexusError, Receipt, Result, Tick, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// A world that feeds events under its own sequence numbers, as a host's adapter does: it keeps what the kernel
@@ -179,6 +180,149 @@ fn a_restored_kernel_resumes_its_providers_stream_after_the_cursor_it_committed(
     );
     assert_eq!(raids(&k.beliefs["agent:a"]), vec![("voss".to_string(), 1), ("hale".to_string(), 2), ("pike".to_string(), 3)]);
     assert_eq!(k2.resync_count, k.resync_count, "nothing was taken for a gap in the stream");
+    assert_eq!(k2.canonical_state().get("beliefs"), k.canonical_state().get("beliefs"), "beliefs, memory included, are the same");
+    assert_eq!(k2.state_hash(), k.state_hash());
+}
+
+
+/// A company that sends its two watchmen where its captain believes there is unrest (A5).
+const WATCH: &str = r#"{
+  "id": "collective:watch", "group": "watch", "speaks_for": "agent:a",
+  "targets": {"believed": "unrest", "equals": true}, "score": [{"belief": "notice", "weight": 10}],
+  "per_target": 1, "max_active": 2, "assigns": "ordered_to", "lease_ticks": 6, "interval": 1, "priority_class": 5
+}"#;
+
+fn watch() -> CollectiveDef {
+    CollectiveDef::from_value(&nexus::json::parse(WATCH).unwrap()).unwrap()
+}
+
+fn trust_rule() -> animus::AdaptationRule {
+    animus::AdaptationRule { rule_id: "trust".into(), target_field: "trust:agent:c".into(), min_value: 0, max_value: 1000, learning_rate: 500 }
+}
+
+fn tell(k: &mut AnimusKernel, agent: &str, subject: &str, predicate: &str, value: Value) {
+    k.push_observation(Observation { recipient: agent.into(), subject: subject.into(), predicate: predicate.into(), value, tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null })
+        .unwrap();
+}
+
+/// A resident who hears of raids, two watchmen who muster where they believe they were ordered and whom the
+/// company sends, and what the captain believes of two sites. The collective definition, the goal, the action and
+/// the adaptation rule are content, and are loaded again into a kernel that is restored.
+fn company() -> AnimusKernel {
+    let mut k = kernel();
+    for id in ["agent:b", "agent:c"] {
+        let mut a = AgentRecord::new(id, "watchman");
+        a.memberships.insert("watch".into());
+        k.create_agent(a).unwrap();
+    }
+    k.goals.push(animus::GoalDef {
+        id: "goal:muster".into(),
+        priority_class: 5,
+        urgency: 500,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: animus::GoapState::from([("agent.mustered".to_string(), true.into())]),
+        min_commitment_ticks: 1,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: animus::GoapState::default(),
+        terms: vec![],
+    });
+    k.actions.push(animus::AgentActionDef {
+        id: "action:muster".into(),
+        preconditions: [("{target}.ordered_to".to_string(), true.into())].into(),
+        predicted_effects: animus::GoapState::from([("agent.mustered".to_string(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![animus::ActionParam { name: "target".into(), believed: "ordered_to".into(), equals: Some(true.into()), rank_by: None, also: vec![] }],
+    });
+    k.collective_defs.push(watch());
+    for (site, notice) in [("site:x", 5), ("site:y", 9)] {
+        tell(&mut k, "agent:a", site, "unrest", true.into());
+        tell(&mut k, "agent:a", site, "notice", notice.into());
+    }
+    k.adaptation.register_rule(trust_rule());
+    k
+}
+
+/// The raids the resident heard of, and when (its told beliefs of the two sites are not raids).
+fn raids_of(k: &AnimusKernel) -> Vec<(String, Tick)> {
+    k.beliefs["agent:a"].episodes.iter().filter(|e| e.predicate == "raided_by").map(|e| (e.value.as_str().unwrap_or("").to_string(), e.tick)).collect()
+}
+
+/// The decision events of the ticks after a restore, as the kernel's journal holds them.
+fn events_after(k: &AnimusKernel, tick: Tick) -> Vec<(Tick, String, String, String, String)> {
+    k.filter_events(None, None).iter().filter(|e| e.tick > tick).map(|e| (e.tick, e.entity.clone(), e.event_type.clone(), e.correlation_id.clone(), e.reason_code.clone())).collect()
+}
+
+/// A restored kernel goes on as the uninterrupted one after a fidelity change, a collective round and an adaptation
+/// before the save (spec 17; V-015; A12: "collective records, adaptation keys ... controller scopes and epochs"): the
+/// next ticks' events are perceived at the same ticks and the same decisions are journaled, and the state hash is
+/// the saved one's and stays equal as both go on. A transition used to be counted in the hashed state but not saved,
+/// so a restore after a fidelity change never hashed equal.
+#[test]
+fn a_restored_kernel_goes_on_as_the_uninterrupted_one_after_a_fidelity_change_and_a_collective_round() {
+    let feed = Feed::new(0);
+    let mut k = company();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    k.start().unwrap();
+    for (tick, leader) in [(1, "voss"), (2, "hale")] {
+        k.step(tick, 100).unwrap();
+        feed.commit("example:raid", "place:square", Value::map([("place", "place:square".into()), ("leader", leader.into())]), tick);
+    }
+    // A collective round has sent both watchmen (their orders wait in the queue for the next tick), and one piece
+    // of evidence has moved the captain's estimate.
+    assert_eq!(k.tick(), 1);
+    assert_eq!(k.collectives.len(), 1, "the round registered the collective");
+    assert_eq!(k.assignments.len(), 2);
+    assert_eq!(k.assignments["assignment.0"].recipient_id, "agent:b", "the round sent agent:b where the captain believes the unrest is worst");
+    assert_eq!(k.adaptation.adapt("trust", "agent:a", "ev:1", 1000, true).unwrap(), Some(750));
+    // A fidelity change at a safe point: agent:b has nothing out.
+    assert!(k.request_fidelity("agent:b", FidelityProfile::Embodied, Some("executor:host")).unwrap().is_some(), "a transition before the save");
+    assert_eq!(k.fidelity.leases.current("agent:b").unwrap().epoch, 2);
+
+    // Between ticks: save both.
+    let _ = feed.poll_events(1, 256).unwrap();
+    let snapshot = k.export_snapshot();
+    let saved_feed = feed.checkpoint();
+    // Load: the same content, the snapshot, then the world attached again with what lies after the kernel's cursor.
+    let feed2 = Feed::new(0);
+    let mut k2 = company();
+    k2.restore_snapshot(&snapshot).unwrap();
+    k2.register_provider(Box::new(feed2.clone())).unwrap();
+    feed2.restore(saved_feed);
+    k2.start().unwrap();
+    assert_eq!(k2.state_hash(), k.state_hash(), "a restored kernel hashes as the saved one, fidelity change, collective round and adaptation included");
+    assert_eq!(k2.collectives, k.collectives);
+    assert_eq!(k2.adaptation.estimates, k.adaptation.estimates);
+    assert_eq!((k2.agents["agent:b"].fidelity, k2.fidelity.leases.current("agent:b").cloned()), (FidelityProfile::Embodied, k.fidelity.leases.current("agent:b").cloned()));
+
+    // Both go on identically: a step (the orders reach the watchmen, who decide), a third raid, a step, a fourth,
+    // a step.
+    for (kx, fx) in [(&mut k, &feed), (&mut k2, &feed2)] {
+        kx.step(3, 100).unwrap();
+        fx.commit("example:raid", "place:square", Value::map([("place", "place:square".into()), ("leader", "pike".into())]), 3);
+        kx.step(4, 100).unwrap();
+        fx.commit("example:raid", "place:square", Value::map([("place", "place:square".into()), ("leader", "nash".into())]), 4);
+        kx.step(5, 100).unwrap();
+    }
+    assert_eq!(k2.tick(), k.tick());
+    assert_eq!(k2.tick(), 4);
+    assert_eq!(raids_of(&k2), raids_of(&k), "the same events, perceived at the same ticks");
+    assert_eq!(raids_of(&k), vec![("voss".to_string(), 1), ("hale".to_string(), 2), ("pike".to_string(), 3), ("nash".to_string(), 4)]);
+    assert_eq!(k2.beliefs["agent:b"].get("site:y", "ordered_to"), &Value::Bool(true), "the order reached the watchman after the restore as before it");
+    assert_eq!(events_after(&k2, 1), events_after(&k, 1), "the same decision events in the ticks after the restore");
+    assert!(events_after(&k2, 1).iter().any(|e| e.2 == "plan.generated"), "the watchmen planned on their orders: {:?}", events_after(&k2, 1));
+    let dispatched = |k: &AnimusKernel| k.intents.values().map(|i| (i.intent_id.clone(), i.agent_id.clone(), i.parameters.clone())).collect::<Vec<_>>();
+    assert_eq!(dispatched(&k2), dispatched(&k), "the same intents under the same ids");
+    assert_eq!(k2.resync_count, k.resync_count, "nothing was taken for a gap in the stream");
+    assert_eq!(k2.adaptation.adapt("trust", "agent:a", "ev:1", 1000, true).unwrap(), None, "the evidence before the save is not applied again");
     assert_eq!(k2.canonical_state().get("beliefs"), k.canonical_state().get("beliefs"), "beliefs, memory included, are the same");
     assert_eq!(k2.state_hash(), k.state_hash());
 }
