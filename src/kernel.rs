@@ -15,7 +15,7 @@ use crate::types::{
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
 use crate::vocabulary::{assignment_event, event, place, world};
-use crate::world_provider::{command, WorldProvider};
+use crate::world_provider::{command, WorldProvider, WorldSnapshot};
 use nexus::message::{req, req_int, req_str};
 use nexus::provider::{event_readable, PUBLIC_POLICY, WITNESSED};
 use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Status, Tick, Value};
@@ -1684,6 +1684,72 @@ impl AnimusKernel {
         }
     }
 
+    /// Resynchronizes the scope of provider `pid` after a gap in its event stream (spec 6.3: "On a gap, suspend
+    /// operations that depend on affected facts and request a replacement snapshot"; spec 18: "Provider event gap
+    /// | Resynchronize the affected scope"). `before` are the events committed contiguously before the gap: they
+    /// are perceived as any others. The snapshot's cursor is where the stream resumes, strictly after it (the
+    /// events after the gap in the same page are not perceived: the snapshot is the state they led to). Each fact
+    /// of the snapshot reaches, as an observation named after the snapshot, the actors that hold a belief it is
+    /// about (what it confirms stands, what it contradicts is replaced: a stale belief, refreshed; spec 18) and
+    /// teaches nobody else (V-005); a fact with arguments names no belief and is not applied. The place the
+    /// snapshot holds for an actor's individual is that actor's location, as the record's is at a registration
+    /// (AUTH-005). What the lost events changed cannot be known, so every plan resting on a belief whose source is
+    /// the gapped provider is suspended and its actor wakes, as a changed fact does today (spec 10.3, 13); a plan
+    /// resting on nothing of that provider's stands (V-017: the unaffected goes on). One kernel event records the
+    /// resynchronization with the old and the new cursor (spec 19).
+    fn resynchronize(&mut self, pid: &str, old_cursor: u64, before: &[nexus::Event], snap: &WorldSnapshot, now: Tick) {
+        for ev in before {
+            self.perceive_event(pid, ev, now);
+        }
+        self.provider_cursors.insert(pid.to_string(), snap.cursor);
+        for fact in &snap.facts {
+            if fact.arguments.is_empty() {
+                let holders: Vec<String> = self.beliefs.iter().filter(|(_, bs)| bs.beliefs.contains_key(&(fact.subject.clone(), fact.predicate.clone()))).map(|(id, _)| id.clone()).collect();
+                for recipient in holders {
+                    let _ = self.push_observation(Observation {
+                        recipient,
+                        subject: fact.subject.clone(),
+                        predicate: fact.predicate.clone(),
+                        value: fact.value.clone(),
+                        tick: now,
+                        source: format!("snapshot:{pid}"),
+                        confidence: 1000,
+                        expiry_tick: None,
+                        evidence: Value::map([("revision", snap.revision.as_str().into()), ("authority", fact.authority.as_str().into())]),
+                    });
+                }
+            }
+            if fact.predicate == world::PLACE_ATTR {
+                if let Some(place) = fact.value.as_str().filter(|s| !s.is_empty()) {
+                    for a in self.agents.values_mut().filter(|a| a.entity_id() == fact.subject) {
+                        a.location = Some(place.to_string());
+                    }
+                }
+            }
+        }
+        let mut woken: Vec<String> = Vec::new();
+        for (agent_id, plan) in self.plans.iter_mut() {
+            let rests_on_provider = self.beliefs.get(agent_id).map_or(false, |bs| {
+                plan.dependencies.iter().any(|key| {
+                    crate::content::split_fact(key)
+                        .and_then(|(s, p)| bs.beliefs.get(&(s.to_string(), p.to_string())))
+                        .is_some_and(|b| b.sources.contains(pid))
+                })
+            });
+            if rests_on_provider {
+                plan.valid = false;
+                woken.push(agent_id.clone());
+            }
+        }
+        for id in woken {
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+        }
+        self.record_event(pid, event::PROVIDER_RESYNCHRONIZED, &format!("{old_cursor}->{}", snap.cursor), ErrorCode::HistoryGap.as_str());
+        self.resync_count += 1;
+    }
+
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
     /// what a location exposes through authorized queries) and tells the actor what came back: one observation
     /// per field the answer holds (`offers`, `capacity`, `access`, `hazard`, `within`), under the predicates
@@ -1757,19 +1823,19 @@ impl AnimusKernel {
                 Ok(events) => {
                     self.failed_providers.remove(&pid);
                     let mut expected_next = cursor + 1;
-                    let mut gap_detected = false;
+                    let mut contiguous = 0usize;
                     for ev in &events {
                         if ev.sequence > expected_next {
-                            gap_detected = true;
                             break;
                         }
                         expected_next = ev.sequence + 1;
+                        contiguous += 1;
                     }
-                    if gap_detected {
-                        // V-016: Gap triggers resynchronization via replacement snapshot.
+                    if contiguous < events.len() {
+                        // V-016: a gap resynchronizes the scope from a replacement snapshot (spec 6.3, 18). One the
+                        // provider cannot give leaves the cursor: the page is polled again next tick, as before.
                         if let Ok(snap) = self.providers.get(&pid).unwrap().snapshot() {
-                            self.provider_cursors.insert(pid.clone(), snap.cursor);
-                            self.resync_count += 1;
+                            self.resynchronize(&pid, cursor, &events[..contiguous], &snap, now);
                         }
                     } else if let Some(last) = events.last() {
                         self.provider_cursors.insert(pid.clone(), last.sequence);

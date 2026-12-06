@@ -80,6 +80,7 @@ kernel_events! {
     GOAL_UNKNOWN = "goal.unknown", "goal";
     GOAL_PUT = "goal.put", "goal";
     NARRATIVE_REQUEST = "narrative.request", "narrative request";
+    PROVIDER_RESYNCHRONIZED = "provider.resynchronized", "provider stream, from cursor and to cursor";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.
