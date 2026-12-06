@@ -458,8 +458,8 @@ pub struct AnimusKernel {
     /// Per-agent profile overrides: agent id -> profile id (spec A6.1).
     pub profile_overrides: BTreeMap<String, String>,
     /// Decision profiles (addendum A6.1, A9): which decision provider decides each stage for a subject, and its
-    /// work budget, by id. Content: loaded by the package, never saved (the snapshot carries the content it
-    /// loaded, and a subject's profile is read again from its record).
+    /// work budget, by id. Content: loaded by the package; the snapshot records each profile's identity and
+    /// version beside the content hash (A12), and a subject's profile is read again from its record on restore.
     pub decision_profiles: BTreeMap<String, DecisionProfile>,
     /// Host decision providers by name (addendum A6.1; AN-V033, AN-V043): what a decision profile's stage names
     /// besides `"reference"`. Not saved: a host registers them again after a restore.
@@ -2494,9 +2494,18 @@ impl AnimusKernel {
                         }
                         match outcome.result {
                             Ok(plan) => {
-                                self.plans.insert(aid.clone(), plan);
-                                let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
-                                self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                                let valid_plan = plan.goal_id == goal.id
+                                    && plan.steps.iter().all(|step| {
+                                        let (action_id, _) = crate::motivation::split_grounded(step);
+                                        actions.iter().any(|a| a.id == action_id)
+                                    });
+                                if valid_plan {
+                                    self.plans.insert(aid.clone(), plan);
+                                    let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
+                                    self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                                } else {
+                                    self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "INVALID_RESULT", named, work);
+                                }
                             }
                             // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
                             Err(outcome) => {
@@ -2513,7 +2522,7 @@ impl AnimusKernel {
             }
             // The action choice: the plan's remaining steps in order, put to the decision point when one holds it.
             let offered: Option<String> = match self.decision_point.as_mut() {
-                None => self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }),
+                None => self.plans.get(&aid).and_then(|p| if p.valid && p.goal_id == goal.id { p.current_action().map(str::to_string) } else { None }),
                 Some(point) => {
                     // Each step goes with what the actor believes and remembers of the entities it names (spec 8,
                     // 14.3: a hazard, an access rule or a route it has learned is among them).
@@ -2521,13 +2530,13 @@ impl AnimusKernel {
                     let candidates: Vec<crate::decision::ActionCandidate> = self
                         .plans
                         .get(&aid)
-                        .filter(|p| p.valid)
+                        .filter(|p| p.valid && p.goal_id == goal.id)
                         .map(|p| p.steps[p.next_step.min(p.steps.len())..].iter().map(|step| candidate_for(&bs, step)).collect())
                         .unwrap_or_default();
                     let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.clone(), tick: now, goal_id: goal.id.clone(), candidates, relationships: bs.relationships.clone() };
                     match point.decide(&request) {
                         crate::decision::DecisionAnswer::Choose(i) => {
-                            match self.plans.get_mut(&aid).filter(|p| p.valid) {
+                            match self.plans.get_mut(&aid).filter(|p| p.valid && p.goal_id == goal.id) {
                                 None => None,
                                 Some(plan) => {
                                     let at = plan.next_step + i;
@@ -2898,6 +2907,14 @@ impl AnimusKernel {
             ("profile_overrides", Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect())),
             ("content", self.content.as_ref().map_or(Value::Null, |c| Value::map([("package_id", c.package_id.as_str().into()), ("version", c.version.as_str().into()), ("hash", c.hash.as_str().into())]))),
         ]);
+        if !self.decision_profiles.is_empty() {
+            if let Value::Map(m) = &mut body {
+                m.insert(
+                    "decision_profiles".into(),
+                    Value::Map(self.decision_profiles.iter().map(|(id, p)| (id.clone(), (p.version as i64).into())).collect()),
+                );
+            }
+        }
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
         }

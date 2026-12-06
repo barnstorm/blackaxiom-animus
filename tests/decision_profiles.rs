@@ -418,3 +418,195 @@ fn two_subjects_use_different_providers_and_budgets_in_one_session() {
         assert_eq!(plain.plans[who].steps.len(), 4, "{who} plans with the kernel's own budget");
     }
 }
+
+/// AN-04.T3: "Profile identity and version survive restoration." The snapshot records each loaded decision profile's
+/// id and version beside the content identity (A12: "decision profiles ... Save content and provider hashes"), and
+/// restoring into a kernel with the same content resolves the subject to the same profile and version.
+#[test]
+fn a_snapshot_preserves_profile_identity_and_version() {
+    let mut pkg = package();
+    let mut fast = profile("profile:fast");
+    fast.version = 3;
+    fast.agent = Some("agent:a".into());
+    fast.goal = Some(stage(REFERENCE_PROVIDER, 10));
+    fast.plan = Some(stage(REFERENCE_PROVIDER, 400));
+    pkg.decision_profiles.push(fast);
+    let mut k = pkg.instantiate().unwrap();
+    k.step(1, 100).unwrap();
+    let snap = k.export_snapshot();
+    let body = snap.get("body").unwrap();
+    assert_eq!(
+        body.get("decision_profiles").and_then(|m| m.get("profile:fast")).and_then(Value::as_int),
+        Some(3),
+        "the snapshot records each decision profile's identity and version"
+    );
+    let mut restored = pkg.instantiate().unwrap();
+    restored.restore_snapshot(&snap).unwrap();
+    let resolved = restored.decision_profile_for("agent:a").unwrap().unwrap();
+    assert_eq!((resolved.id.as_str(), resolved.version), ("profile:fast", 3));
+    assert_eq!(restored.export_snapshot(), snap, "the restored kernel writes the same snapshot");
+    // A package with no decision profiles writes no key, keeping prior snapshots byte-identical.
+    let plain = package().instantiate().unwrap().export_snapshot();
+    assert!(plain.get("body").and_then(|b| b.get("decision_profiles")).is_none());
+}
+
+// ------------------------------------------------------------------------- provider failure and budget exhaustion (AN-05.T2)
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Ok,
+    Fail,
+    Budget,
+    Invalid,
+}
+
+/// A host provider whose goal and plan stages can be switched between answering, failing, exhausting their budget,
+/// and returning an invalid decision.
+struct Faulty {
+    name: String,
+    goal_mode: Rc<RefCell<Mode>>,
+    plan_mode: Rc<RefCell<Mode>>,
+}
+
+impl animus::decision::DecisionProvider for Faulty {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        match *self.goal_mode.borrow() {
+            Mode::Ok => Ok(request.candidates.first().map_or(animus::decision::GoalResult::None, |c| animus::decision::GoalResult::Selected(c.goal_id.clone()))),
+            Mode::Fail => Err(nexus::NexusError::new(nexus::ErrorCode::Internal, "goal provider failed")),
+            Mode::Budget => Ok(animus::decision::GoalResult::BudgetExhausted),
+            Mode::Invalid => Ok(animus::decision::GoalResult::Selected("goal:nonexistent".into())),
+        }
+    }
+    fn plan(&mut self, request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        match *self.plan_mode.borrow() {
+            Mode::Ok => Ok(animus::decision::PlanOutcome {
+                work: Some(1),
+                ..animus::decision::PlanOutcome::planned(animus::ActivePlan {
+                    goal_id: request.goal.id.clone(),
+                    steps: vec![request.actions[0].id.clone()],
+                    next_step: 0,
+                    cost: 1,
+                    dependencies: Default::default(),
+                    valid: true,
+                })
+            }),
+            Mode::Fail => Err(nexus::NexusError::new(nexus::ErrorCode::Internal, "plan provider failed")),
+            Mode::Budget => Ok(animus::decision::PlanOutcome { result: Err(animus::GoapOutcome::BudgetExhausted { expansions: request.budget }), cut: vec![], work: Some(request.budget) }),
+            Mode::Invalid => Ok(animus::decision::PlanOutcome::planned(animus::ActivePlan {
+                goal_id: request.goal.id.clone(),
+                steps: vec!["action:not_offered".into()],
+                next_step: 0,
+                cost: 1,
+                dependencies: Default::default(),
+                valid: true,
+            })),
+        }
+    }
+}
+
+/// AN-05.T2: "A provider failure or exhausted work budget produces a defined result. It does not commit an invalid
+/// decision or prevent unrelated subjects from advancing."
+#[test]
+fn a_failing_provider_gives_a_defined_result_and_other_subjects_advance() {
+    let mut pkg = package();
+    let mut a = profile("profile:a");
+    a.agent = Some("agent:a".into());
+    a.goal = Some(stage("host:flaky", 10));
+    a.plan = Some(stage("host:flaky", 40));
+    pkg.decision_profiles.push(a);
+
+    // 1. Goal provider failure: after tick 1 establishes a goal and plan, tick 2 fails the goal provider; agent:a
+    // keeps its previous goal and plan, logs one goal.rejected (PROVIDER_FAILED, naming the provider), and agent:b
+    // still advances.
+    let goal_mode = Rc::new(RefCell::new(Mode::Ok));
+    let plan_mode = Rc::new(RefCell::new(Mode::Ok));
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:flaky", Box::new(Faulty { name: "host:flaky".into(), goal_mode: goal_mode.clone(), plan_mode: plan_mode.clone() })).unwrap();
+    k.step(1, 100).unwrap();
+    let prev_goal = k.agents["agent:a"].current_goal.clone();
+    let prev_plan = k.plans["agent:a"].clone();
+    assert_eq!(prev_goal.as_deref(), Some("goal:guard"));
+    // Commit both agents' tick-1 intents so both are free to decide again on tick 2.
+    for intent in k.take_dispatched() {
+        k.apply_outcome(animus::ActionOutcome {
+            intent_id: intent.intent_id,
+            outcome_id: format!("ok:{}", intent.agent_id),
+            status: animus::IntentStatus::Committed,
+            completion_tick: 1,
+            effects: Value::Null,
+            event_refs: vec![],
+            reason_code: "OK".into(),
+        })
+        .unwrap();
+    }
+    let after_t1_plan = k.plans["agent:a"].clone();
+    *goal_mode.borrow_mut() = Mode::Fail;
+    k.step(2, 100).unwrap();
+    let t2_a: Vec<_> = k.filter_events(Some("agent:a"), None).into_iter().filter(|e| e.tick == 2).collect();
+    assert_eq!(
+        t2_a.iter().map(|e| (e.event_type.as_str(), e.reason_code.as_str(), e.provider.as_deref(), e.work)).collect::<Vec<_>>(),
+        vec![("goal.rejected", "PROVIDER_FAILED", Some("host:flaky"), None)]
+    );
+    assert_eq!(k.agents["agent:a"].current_goal, prev_goal, "keeps its previous goal");
+    assert_eq!(k.plans["agent:a"], after_t1_plan, "keeps its previous plan");
+    let dispatched_t2 = k.take_dispatched();
+    assert!(dispatched_t2.iter().all(|i| i.agent_id != "agent:a"), "agent:a issues no intent on provider failure");
+    assert!(dispatched_t2.iter().any(|i| i.agent_id == "agent:b"), "unrelated subject agent:b advances");
+    let _ = prev_plan;
+
+    // 2. Plan provider failure, invalid plan, and budget exhaustion: agent:a keeps its previous plan, commits no
+    // invalid decision, logs plan.rejected naming the provider, and agent:b advances.
+    for (mode, expected_reason, expected_work) in [
+        (Mode::Fail, "PROVIDER_FAILED", None),
+        (Mode::Invalid, "INVALID_RESULT", None),
+        (Mode::Budget, "BUDGET_EXHAUSTED", Some(40)),
+    ] {
+        *goal_mode.borrow_mut() = Mode::Ok;
+        *plan_mode.borrow_mut() = Mode::Ok;
+        let mut k = pkg.instantiate().unwrap();
+        k.register_decision_provider("host:flaky", Box::new(Faulty { name: "host:flaky".into(), goal_mode: goal_mode.clone(), plan_mode: plan_mode.clone() })).unwrap();
+        k.step(1, 100).unwrap();
+        for intent in k.take_dispatched() {
+            k.apply_outcome(animus::ActionOutcome {
+                intent_id: intent.intent_id,
+                outcome_id: format!("ok:{}", intent.agent_id),
+                status: animus::IntentStatus::Committed,
+                completion_tick: 1,
+                effects: Value::Null,
+                event_refs: vec![],
+                reason_code: "OK".into(),
+            })
+            .unwrap();
+        }
+        let prev_plan = k.plans["agent:a"].clone();
+        *plan_mode.borrow_mut() = mode;
+        k.step(2, 100).unwrap();
+        let t2_a: Vec<_> = k.filter_events(Some("agent:a"), None).into_iter().filter(|e| e.tick == 2).collect();
+        assert_eq!(
+            t2_a.iter().map(|e| (e.event_type.as_str(), e.reason_code.as_str(), e.provider.as_deref(), e.work)).collect::<Vec<_>>(),
+            vec![("plan.rejected", expected_reason, Some("host:flaky"), expected_work)]
+        );
+        assert_eq!(k.plans["agent:a"], prev_plan, "agent:a keeps its previous plan ({expected_reason})");
+        let dispatched_t2 = k.take_dispatched();
+        assert!(dispatched_t2.iter().all(|i| i.agent_id != "agent:a"), "no intent dispatched on {expected_reason}");
+        assert!(dispatched_t2.iter().any(|i| i.agent_id == "agent:b"), "agent:b advances on {expected_reason}");
+    }
+
+    // 3. Goal provider budget exhaustion and invalid goal result: same defined result, other subject advances.
+    for (mode, expected_reason) in [(Mode::Budget, "BUDGET_EXHAUSTED"), (Mode::Invalid, "INVALID_RESULT")] {
+        *goal_mode.borrow_mut() = mode;
+        *plan_mode.borrow_mut() = Mode::Ok;
+        let mut k = pkg.instantiate().unwrap();
+        k.register_decision_provider("host:flaky", Box::new(Faulty { name: "host:flaky".into(), goal_mode: goal_mode.clone(), plan_mode: plan_mode.clone() })).unwrap();
+        k.step(1, 100).unwrap();
+        assert_eq!(
+            decided(&k, "agent:a"),
+            vec![("goal.rejected".into(), expected_reason.into(), Some("host:flaky".into()), None)]
+        );
+        assert!(k.agents["agent:a"].current_goal.is_none() && !k.plans.contains_key("agent:a"));
+        assert!(k.agents["agent:b"].current_goal.is_some() && k.plans.contains_key("agent:b"));
+    }
+}
