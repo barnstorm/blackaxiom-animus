@@ -1686,8 +1686,11 @@ impl AnimusKernel {
 
     /// Resynchronizes the scope of provider `pid` after a gap in its event stream (spec 6.3: "On a gap, suspend
     /// operations that depend on affected facts and request a replacement snapshot"; spec 18: "Provider event gap
-    /// | Resynchronize the affected scope"). `before` are the events committed contiguously before the gap: they
-    /// are perceived as any others. The snapshot's cursor is where the stream resumes, strictly after it (the
+    /// | Resynchronize the affected scope"). A detected gap hands the events committed contiguously before it as
+    /// `before`, and they are perceived as any others; a history the provider says is gone (`HISTORY_GAP`, NEXUS
+    /// §10, §20) hands none. The caller has set the cursor to `new_cursor` under its own key; on the composition
+    /// path the snapshot is the world's facts at its frontier and `pid` its instance id, the name its events are
+    /// perceived under. The snapshot's cursor is where the stream resumes, strictly after it (the
     /// events after the gap in the same page are not perceived: the snapshot is the state they led to). Each fact
     /// of the snapshot reaches, as an observation named after the snapshot, the actors that hold a belief it is
     /// about (what it confirms stands, what it contradicts is replaced: a stale belief, refreshed; spec 18) and
@@ -1697,11 +1700,10 @@ impl AnimusKernel {
     /// the gapped provider is suspended and its actor wakes, as a changed fact does today (spec 10.3, 13); a plan
     /// resting on nothing of that provider's stands (V-017: the unaffected goes on). One kernel event records the
     /// resynchronization with the old and the new cursor (spec 19).
-    fn resynchronize(&mut self, pid: &str, old_cursor: u64, before: &[nexus::Event], snap: &WorldSnapshot, now: Tick) {
+    fn resynchronize(&mut self, pid: &str, old_cursor: u64, new_cursor: u64, before: &[nexus::Event], snap: &WorldSnapshot, now: Tick) {
         for ev in before {
             self.perceive_event(pid, ev, now);
         }
-        self.provider_cursors.insert(pid.to_string(), snap.cursor);
         for fact in &snap.facts {
             if fact.arguments.is_empty() {
                 let holders: Vec<String> = self.beliefs.iter().filter(|(_, bs)| bs.beliefs.contains_key(&(fact.subject.clone(), fact.predicate.clone()))).map(|(id, _)| id.clone()).collect();
@@ -1746,7 +1748,7 @@ impl AnimusKernel {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
         }
-        self.record_event(pid, event::PROVIDER_RESYNCHRONIZED, &format!("{old_cursor}->{}", snap.cursor), ErrorCode::HistoryGap.as_str());
+        self.record_event(pid, event::PROVIDER_RESYNCHRONIZED, &format!("{old_cursor}->{new_cursor}"), ErrorCode::HistoryGap.as_str());
         self.resync_count += 1;
     }
 
@@ -1835,7 +1837,8 @@ impl AnimusKernel {
                         // V-016: a gap resynchronizes the scope from a replacement snapshot (spec 6.3, 18). One the
                         // provider cannot give leaves the cursor: the page is polled again next tick, as before.
                         if let Ok(snap) = self.providers.get(&pid).unwrap().snapshot() {
-                            self.resynchronize(&pid, cursor, &events[..contiguous], &snap, now);
+                            self.provider_cursors.insert(pid.clone(), snap.cursor);
+                            self.resynchronize(&pid, cursor, snap.cursor, &events[..contiguous], &snap, now);
                         }
                     } else if let Some(last) = events.last() {
                         self.provider_cursors.insert(pid.clone(), last.sequence);
@@ -1843,6 +1846,15 @@ impl AnimusKernel {
                         for ev in &events {
                             self.perceive_event(&pid, ev, now);
                         }
+                    }
+                }
+                Err(e) if e.code == ErrorCode::HistoryGap => {
+                    // The provider says its history after the cursor is gone (NEXUS §10, §20): the same resynchronization
+                    // from its snapshot. It answered, so it is not a failed provider (V-017 is for one that cannot).
+                    self.failed_providers.remove(&pid);
+                    if let Ok(snap) = self.providers.get(&pid).unwrap().snapshot() {
+                        self.provider_cursors.insert(pid.clone(), snap.cursor);
+                        self.resynchronize(&pid, cursor, snap.cursor, &[], &snap, now);
                     }
                 }
                 Err(_) => {
@@ -2925,9 +2937,32 @@ impl nexus::DecisionCollector for AnimusKernel {
                 self.perceive_bounded(deferred, tick);
             }
             let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
-            if let Ok(page) = world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, 256) {
-                self.perceive_bounded(page.events, tick);
-                self.provider_cursors.insert("nexus".into(), page.next_cursor);
+            match world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, 256) {
+                Ok(page) => {
+                    self.perceive_bounded(page.events, tick);
+                    self.provider_cursors.insert("nexus".into(), page.next_cursor);
+                }
+                Err(e) if e.code == ErrorCode::HistoryGap => {
+                    // The world's history after the cursor is gone (NEXUS §10, §20): resynchronize the scope from the
+                    // world's facts at its frontier, as a detected gap is from a provider's snapshot (spec 6.3, 18).
+                    let snapshot = world.get_frontier(nexus::journal::WORLD).and_then(|f| {
+                        world
+                            .query_at(None, &nexus::SharedQuery::Facts { subject: None, predicate: None }.to_value(), observer)
+                            .map(|page| WorldSnapshot {
+                                revision: f.revision.0,
+                                cursor: f.cursor,
+                                watermark: f.tick,
+                                facts: page.items.iter().filter_map(|i| nexus::Fact::from_value(i).ok()).collect(),
+                            })
+                    });
+                    if let Ok(snapshot) = snapshot {
+                        let source = world.describe().instance_id;
+                        self.provider_cursors.insert("nexus".into(), snapshot.cursor);
+                        self.resynchronize(&source, cursor, snapshot.cursor, &[], &snapshot, tick);
+                    }
+                }
+                // Any other read error leaves the cursor where it was; the world's next answer is read at the next collection.
+                Err(_) => {}
             }
         }
         // An actor with a world entity and no location of its own starts where the world holds its individual (AUTH-005):

@@ -6,7 +6,7 @@ use animus::world_provider::WorldProvider;
 use animus::{AnimusKernel, KernelConfig, ReferenceGraphWorld};
 use nexus::ownership::family;
 use nexus::provider::{ProjectionPage, PUBLIC_POLICY, WITNESSED};
-use nexus::{cap, Advance, Checkpoint, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, NarrativeRunner, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
+use nexus::{cap, Advance, Checkpoint, Composition, Cursor, DecisionCollector, ErrorCode, Event, Frontier, Intent, NarrativeRunner, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
 use std::collections::BTreeSet;
 
 /// A small world that is not EDICT and not ANIMUS's reference world.
@@ -21,11 +21,14 @@ struct TinyWorld {
     /// An intent the world commits inside each `advance_to`, as a world resolving work in its tick does: the
     /// journal grows between B2 and B4.
     commits_on_advance: Option<Intent>,
+    /// A world that keeps only its recent history (NEXUS §20): a read after a cursor before this is `HISTORY_GAP`.
+    /// Settable after the world is handed to a kernel, which owns it from then on: a test keeps its own handle.
+    compact_before: std::rc::Rc<std::cell::Cell<Option<Cursor>>>,
 }
 
 impl TinyWorld {
     fn new() -> Self {
-        TinyWorld { tick: 0, rev: 0, events: Vec::new(), facts: Vec::new(), submitted: Vec::new(), intents: Vec::new(), commits_on_advance: None }
+        TinyWorld { tick: 0, rev: 0, events: Vec::new(), facts: Vec::new(), submitted: Vec::new(), intents: Vec::new(), commits_on_advance: None, compact_before: std::rc::Rc::new(std::cell::Cell::new(None)) }
     }
     fn frontier(&self) -> Frontier {
         Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
@@ -53,6 +56,10 @@ impl Provider for TinyWorld {
     }
     fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
         assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
+        let gone = self.compact_before.get().unwrap_or(0);
+        if after < gone {
+            return Err(NexusError::new(ErrorCode::HistoryGap, format!("history before {gone} is gone")));
+        }
         let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect();
         Ok(nexus::provider::EventPage { events, next_cursor: self.events.len() as u64, frontier: self.frontier() })
     }
@@ -98,6 +105,71 @@ fn running_kernel(id: &str) -> AnimusKernel {
     k.start().unwrap();
     k
 }
+
+/// NEXUS §10: "Suspend dependent processing on an unresolved gap. Recover by replay or compatible snapshot and
+/// cursor"; §20: a world reports `HISTORY_GAP`. When the world's journal can no longer be read after the kernel's
+/// cursor, the collection resynchronizes the scope as a detected gap does (spec 6.3, 18; V-016): the world's facts
+/// reach the beliefs they concern and nobody else, a plan resting on a belief learned from that world is suspended
+/// and the actor wakes, the cursor becomes the world's frontier, one kernel event records the old and the new
+/// cursor, and nothing of the lost events is guessed. The stream then goes on after that cursor.
+#[test]
+fn a_history_gap_from_the_world_resynchronizes_the_scope() {
+    use animus::beliefs::Observation;
+    use animus::motivation::ActivePlan;
+    use animus::types::AgentRecord;
+    use std::collections::BTreeSet;
+    let plan_on = |dependency: &str| ActivePlan { goal_id: "goal:go".into(), steps: vec![format!("go?to={dependency}")], next_step: 0, cost: 1, dependencies: BTreeSet::from([dependency.to_string()]), valid: true };
+    let mut k = running_kernel("gap");
+    for id in ["agent:a", "agent:b"] {
+        k.create_agent(AgentRecord::new(id, "trader")).unwrap();
+    }
+    let observer = Observer::unrestricted("animus");
+    let mut world = TinyWorld::new();
+    let state = |op: &str, subject: &str| Intent { operation_id: op.into(), issuer_id: "tiny:world".into(), actor_ref: Some(subject.into()), action_type: "example:state".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([("open", true.into())]) };
+    // The first collection perceives the world's first event: the bridge is open, learned from the world.
+    world.submit(&state("op:1", "bridge")).unwrap();
+    DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &world, &observer, 100).unwrap();
+    assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), &Value::Bool(true));
+    assert_eq!(k.beliefs["agent:b"].beliefs.get(&("bridge".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["tiny:world".to_string()]));
+    // agent:a was told at setup that the market is open; each plans on what it holds.
+    k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
+    k.plans.insert("agent:a".into(), plan_on("market:1.open"));
+    k.plans.insert("agent:b".into(), plan_on("bridge.open"));
+    for a in k.agents.values_mut() {
+        a.next_decision_tick = 99;
+    }
+
+    // The world keeps only its recent history: event 2 is committed and what lies before it is gone. Its facts
+    // say the market is shut, and say nothing of the bridge.
+    world.submit(&state("op:2", "quay")).unwrap();
+    world.compact_before.set(Some(2));
+    world.facts.push(nexus::Fact::new("market:1", "open", false.into(), 2, "r2", "tiny:world"));
+    let before = k.event_log.len();
+    DecisionCollector::collect_decisions(&mut k, "tx:2", 2, &world, &observer, 100).unwrap();
+
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "open"), &Value::Bool(false), "the world's fact replaced the stale belief");
+    assert_eq!(k.beliefs["agent:a"].beliefs.get(&("market:1".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["snapshot:tiny:world".to_string()]));
+    assert_eq!(k.beliefs["agent:b"].get("market:1", "open"), &Value::Unknown, "a fact reaches only the beliefs it concerns (V-005)");
+    assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), &Value::Bool(true), "the lost event is not guessed: what the world's facts do not say stands");
+    assert_eq!(k.beliefs["agent:b"].get("quay", "open"), &Value::Unknown, "the event the journal can no longer serve was not perceived either");
+    assert!(!k.plans["agent:a"].valid, "a plan resting on a changed fact is invalid");
+    assert!(!k.plans["agent:b"].valid, "a plan resting on a belief learned from the world is suspended though the value stands");
+    assert!(k.agents["agent:b"].next_decision_tick <= 2, "and the actor wakes");
+    assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("nexus")).and_then(Value::as_int), Some(2), "the cursor is the world's frontier");
+    let resyncs: Vec<_> = k.filter_events(None, Some(animus::vocabulary::event::PROVIDER_RESYNCHRONIZED)).into_iter().cloned().collect();
+    assert_eq!(resyncs.len(), 1, "one event for the resynchronization: {:?}", k.event_log.iter().skip(before).collect::<Vec<_>>());
+    assert_eq!((resyncs[0].entity.as_str(), resyncs[0].correlation_id.as_str(), resyncs[0].reason_code.as_str()), ("tiny:world", "1->2", "HISTORY_GAP"));
+    assert_eq!(k.resync_count, 1);
+    assert_eq!(k.backpressure_rejections, 0);
+
+    // The stream goes on strictly after that cursor.
+    world.submit(&state("op:3", "tower")).unwrap();
+    DecisionCollector::collect_decisions(&mut k, "tx:3", 3, &world, &observer, 100).unwrap();
+    assert_eq!(k.beliefs["agent:b"].get("tower", "open"), &Value::Bool(true));
+    assert_eq!(k.resync_count, 1, "no second gap");
+    assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("nexus")).and_then(Value::as_int), Some(3));
+}
+
 
 /// A kernel that joins a world at tick 1 steps to the collection's boundary in one call, so its first plan is made at
 /// tick 1; the intent goes to the world effective at the boundary it executes at (addendum A11: for the next permitted
@@ -148,6 +220,47 @@ fn an_intent_of_a_catch_up_collection_is_effective_at_the_collection_tick() {
     assert!(intents.iter().all(|i| i.effective_tick == Some(2)), "effective at the boundary it executes at: {:?}", intents.iter().map(|i| i.effective_tick).collect::<Vec<_>>());
     assert!(k.intents.values().any(|i| i.requested_tick == 1), "the plan itself was made at tick 1, and the kernel's record keeps that");
 }
+
+/// The same for a kernel with a world of its own wrapped in `NexusWorld`: when the world's journal answers
+/// `HISTORY_GAP` to the kernel's poll, the scope is resynchronized from the world's snapshot and the provider is
+/// not held as failed (V-017 is for a world that cannot answer at all).
+#[test]
+fn a_history_gap_answered_to_a_kernel_with_its_own_world_resynchronizes_too() {
+    use animus::beliefs::Observation;
+    use animus::motivation::ActivePlan;
+    use animus::types::AgentRecord;
+    let mut world = TinyWorld::new();
+    let compact = std::rc::Rc::clone(&world.compact_before);
+    world.tick = 10; // the kernel's strict watermark (spec 6.3) is the world's tick
+    world.facts.push(nexus::Fact::new("market:1", "open", false.into(), 1, "r1", "tiny:world"));
+    world.submit(&Intent { operation_id: "op:1".into(), issuer_id: "tiny:world".into(), actor_ref: Some("bridge".into()), action_type: "example:state".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([("open", true.into())]) }).unwrap();
+    let mut k = running_kernel("own");
+    k.create_agent(AgentRecord::new("agent:a", "trader")).unwrap();
+    k.register_nexus_provider(Box::new(world), Observer::unrestricted("animus")).unwrap();
+    assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("tiny:world")).and_then(Value::as_int), Some(1), "the kernel starts after the world's frontier, from the snapshot");
+    k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
+    k.plans.insert("agent:a".into(), ActivePlan { goal_id: "goal:go".into(), steps: vec!["go?to=market:1".into()], next_step: 0, cost: 1, dependencies: ["market:1.open".to_string()].into(), valid: true });
+
+    // The world commits a second event and keeps only its history from there.
+    k.provider_mut("tiny:world").unwrap().submit("op:2", "example:state", &Value::map([("open", true.into())])).unwrap();
+    compact.set(Some(2));
+    k.step(1, 100).unwrap();
+
+    assert!(k.inspect().failed_providers.is_empty(), "a world that answers HISTORY_GAP answered; it is not a failed provider");
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "open"), &Value::Bool(false));
+    assert_eq!(k.beliefs["agent:a"].beliefs.get(&("market:1".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["snapshot:tiny:world".to_string()]));
+    assert!(!k.plans["agent:a"].valid);
+    assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("tiny:world")).and_then(Value::as_int), Some(2), "the cursor is the snapshot's");
+    let resyncs: Vec<_> = k.filter_events(None, Some(animus::vocabulary::event::PROVIDER_RESYNCHRONIZED)).into_iter().cloned().collect();
+    assert_eq!(resyncs.len(), 1);
+    assert_eq!((resyncs[0].entity.as_str(), resyncs[0].correlation_id.as_str(), resyncs[0].reason_code.as_str()), ("tiny:world", "1->2", "HISTORY_GAP"));
+    assert_eq!(k.resync_count, 1);
+    // The poll goes on after that cursor.
+    k.step(2, 100).unwrap();
+    assert_eq!(k.resync_count, 1);
+    assert!(k.inspect().failed_providers.is_empty());
+}
+
 
 /// A page larger than the observation queue is perceived over the next collections, in order, and nothing the world
 /// committed is dropped (spec 13: deferred work is carried forward). Under the session the first B4 page of a large
