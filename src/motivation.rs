@@ -435,6 +435,7 @@ pub fn plan_for_agent(
 
 /// What the planner concluded, in ANIMUS's own words, so a caller (an authoring tool, a host) needs no
 /// decision library to read a verdict. Where the search itself lives is decision D1; this only reports it.
+/// The kernel logs a verdict as the reason code of its `plan.rejected` event (spec 19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanVerdict {
     /// A plan with at least one step.
@@ -451,12 +452,30 @@ pub enum PlanVerdict {
 
 /// [`plan_for_agent`]'s result as a [`PlanVerdict`].
 pub fn plan_verdict(agent: &AgentRecord, beliefs: &BeliefStore, goal: &GoalDef, actions: &[AgentActionDef], max_expansions: u64) -> PlanVerdict {
-    match plan_for_agent(agent, beliefs, goal, actions, max_expansions) {
-        Ok(Ok(p)) if p.steps.is_empty() => PlanVerdict::AlreadyMet,
-        Ok(Ok(_)) | Ok(Err(GoapOutcome::Solved { .. })) => PlanVerdict::Planned,
-        Ok(Err(GoapOutcome::ProvenInfeasible { .. })) => PlanVerdict::ProvenInfeasible,
-        Ok(Err(GoapOutcome::BudgetExhausted { .. })) => PlanVerdict::BudgetExhausted,
-        Err(_) => PlanVerdict::CouldNotRun,
+    PlanVerdict::of(&plan_for_agent(agent, beliefs, goal, actions, max_expansions))
+}
+
+impl PlanVerdict {
+    /// The verdict on one planning call's result, read from the call that was made (no second search).
+    pub fn of(result: &Result<std::result::Result<ActivePlan, GoapOutcome>>) -> PlanVerdict {
+        match result {
+            Ok(Ok(p)) if p.steps.is_empty() => PlanVerdict::AlreadyMet,
+            Ok(Ok(_)) | Ok(Err(GoapOutcome::Solved { .. })) => PlanVerdict::Planned,
+            Ok(Err(GoapOutcome::ProvenInfeasible { .. })) => PlanVerdict::ProvenInfeasible,
+            Ok(Err(GoapOutcome::BudgetExhausted { .. })) => PlanVerdict::BudgetExhausted,
+            Err(_) => PlanVerdict::CouldNotRun,
+        }
+    }
+
+    /// The verdict as the kernel logs it: the reason code of its `plan.rejected` event.
+    pub fn reason_code(self) -> &'static str {
+        match self {
+            PlanVerdict::Planned => "PLANNED",
+            PlanVerdict::AlreadyMet => "ALREADY_MET",
+            PlanVerdict::ProvenInfeasible => "PROVEN_INFEASIBLE",
+            PlanVerdict::BudgetExhausted => "BUDGET_EXHAUSTED",
+            PlanVerdict::CouldNotRun => "COULD_NOT_RUN",
+        }
     }
 }
 

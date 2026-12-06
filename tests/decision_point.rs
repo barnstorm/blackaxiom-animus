@@ -137,6 +137,59 @@ fn the_request_is_data_and_its_default_is_the_fixed_order() {
     assert_eq!(v.get("candidates").and_then(nexus::Value::as_list).map(|l| l.len()), Some(2));
 }
 
+// ------------------------------------------------------------------------- an exhausted planning budget (spec 18, 19)
+
+/// A goal reached in two steps, so a plan has a step left after the first was committed.
+fn two_step_kernel() -> AnimusKernel {
+    let mut k = AnimusKernel::new(KernelConfig::new("budget", 1));
+    k.goals = vec![goal("goal:hunt", "quarry.caught")];
+    let go = action("action:go", "quarry.at");
+    let mut hunt = action("action:hunt", "quarry.caught");
+    hunt.preconditions = GoapState::from([("quarry.at".into(), true.into())]);
+    hunt.cost = 1;
+    k.actions = vec![go, hunt];
+    k.create_agent(AgentRecord::new("agent:a", "hunter")).unwrap();
+    k.start().unwrap();
+    k
+}
+
+/// Spec 18: "Planner budget exhausted | Defer or use a declared fallback goal."; spec 19: "Implement structured
+/// events for ... plan rejection"; spec 10.2: "Return BUDGET_EXHAUSTED when the search reaches a limit." When the
+/// search runs out of its budget the actor keeps the plan it had, no new plan and no intent, and one kernel event
+/// names the goal and says why there is no plan.
+#[test]
+fn an_exhausted_planning_budget_is_recorded_and_the_actor_keeps_its_plan() {
+    let mut k = two_step_kernel();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.plans["agent:a"].steps, vec!["action:go", "action:hunt"]);
+    let sent = k.take_dispatched();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].action_type, "action:go");
+    k.apply_outcome(animus::ActionOutcome { intent_id: sent[0].intent_id.clone(), outcome_id: "outcome:go".into(), status: animus::IntentStatus::Committed, completion_tick: 1, effects: nexus::Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap();
+    assert_eq!(k.plans["agent:a"].next_step, 1, "the hunt is still to do");
+
+    // The actor learns it is not at the quarry: the hunt's precondition is a dependency of the plan, so the plan is
+    // marked for validation (spec 10.3), and a search of one expansion cannot remake a two-step plan.
+    let previous = k.plans["agent:a"].clone();
+    k.cfg.max_planning_expansions = 1;
+    k.push_observation(Observation { recipient: "agent:a".into(), subject: "quarry".into(), predicate: "at".into(), value: false.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null }).unwrap();
+    k.step(2, 100).unwrap();
+    assert!(!k.plans["agent:a"].valid, "marked for validation");
+    assert_eq!(k.plans["agent:a"].steps, previous.steps, "the actor keeps its plan: nothing replaced it");
+    assert_eq!((k.plans["agent:a"].next_step, k.plans["agent:a"].cost, k.plans["agent:a"].goal_id.as_str()), (previous.next_step, previous.cost, previous.goal_id.as_str()));
+    assert!(k.take_dispatched().is_empty(), "and issues nothing on a budget that ran out");
+    let rejected: Vec<(String, String)> = k.filter_events(Some("agent:a"), Some(event::PLAN_REJECTED)).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone())).collect();
+    assert_eq!(rejected, vec![("goal:hunt".to_string(), "BUDGET_EXHAUSTED".to_string())], "the exhausted budget is recorded, in ANIMUS's own words");
+    assert_eq!(k.filter_events(Some("agent:a"), Some(event::PLAN_GENERATED)).len(), 1, "no second plan was generated");
+
+    // With its budget back, the next decision plans again and goes.
+    k.cfg.max_planning_expansions = 100;
+    k.step(3, 100).unwrap();
+    assert_eq!(k.plans["agent:a"].steps, vec!["action:go", "action:hunt"], "planned again");
+    assert!(k.plans["agent:a"].valid);
+    assert_eq!(k.take_dispatched()[0].action_type, "action:go");
+}
+
 // ------------------------------------------------------------------------- narrative requests (NEXUS §14, AUTH-003, AUTH-004)
 
 /// A narrative request that names an actor: a motivation request the narrative asks for.

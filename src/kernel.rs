@@ -2236,15 +2236,21 @@ impl AnimusKernel {
                 let a = &self.agents[&aid];
                 let bs = &self.beliefs[&aid];
                 let cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
-                if let Ok((planned, cut)) = crate::motivation::plan_for_agent_excluding(a, bs, &goal, &actions, &cooling, self.cfg.max_planning_expansions) {
-                    // A candidate set cut at the limit is reported, never dropped in silence (spec 10.2: `BUDGET_EXHAUSTED`
-                    // when the search reaches a limit; spec 19).
-                    for action in &cut {
-                        self.record_event(&aid, event::PLAN_GROUNDED, action, "BUDGET_EXHAUSTED");
-                    }
-                    if let Ok(plan) = planned {
+                let planned = crate::motivation::plan_for_agent_excluding(a, bs, &goal, &actions, &cooling, self.cfg.max_planning_expansions);
+                // A limit the search reached is reported, never dropped in silence (spec 10.2; spec 19): an action
+                // whose candidate set was cut, and a plan the search could not make, each in its own event.
+                for action in planned.as_ref().map_or(&[] as &[String], |(_, cut)| cut) {
+                    self.record_event(&aid, event::PLAN_GROUNDED, action, "BUDGET_EXHAUSTED");
+                }
+                match planned {
+                    Ok((Ok(plan), _)) => {
                         self.plans.insert(aid.clone(), plan);
                         self.record_event(&aid, event::PLAN_GENERATED, &goal.id, "GOAP");
+                    }
+                    // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
+                    other => {
+                        let verdict = crate::motivation::PlanVerdict::of(&other.map(|(result, _)| result));
+                        self.record_event(&aid, event::PLAN_REJECTED, &goal.id, verdict.reason_code());
                     }
                 }
             }

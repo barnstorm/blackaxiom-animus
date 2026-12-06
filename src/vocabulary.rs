@@ -70,6 +70,7 @@ kernel_events! {
     GOAL_SELECTED = "goal.selected", "goal";
     PLAN_GENERATED = "plan.generated", "goal";
     PLAN_GROUNDED = "plan.grounded", "action";
+    PLAN_REJECTED = "plan.rejected", "goal";
     ACTION_COOLDOWN = "action.cooldown", "plan step";
     FIDELITY_CHANGED = "fidelity.changed", "fidelity profile";
     RELATIONSHIP_SUMMARIZED = "relationship.summarized", "relationship summary";
