@@ -2236,9 +2236,16 @@ impl AnimusKernel {
                 let a = &self.agents[&aid];
                 let bs = &self.beliefs[&aid];
                 let cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
-                if let Ok(Ok(plan)) = crate::motivation::plan_for_agent_excluding(a, bs, &goal, &actions, &cooling, self.cfg.max_planning_expansions) {
-                    self.plans.insert(aid.clone(), plan);
-                    self.record_event(&aid, event::PLAN_GENERATED, &goal.id, "GOAP");
+                if let Ok((planned, cut)) = crate::motivation::plan_for_agent_excluding(a, bs, &goal, &actions, &cooling, self.cfg.max_planning_expansions) {
+                    // A candidate set cut at the limit is reported, never dropped in silence (spec 10.2: `BUDGET_EXHAUSTED`
+                    // when the search reaches a limit; spec 19).
+                    for action in &cut {
+                        self.record_event(&aid, event::PLAN_GROUNDED, action, "BUDGET_EXHAUSTED");
+                    }
+                    if let Ok(plan) = planned {
+                        self.plans.insert(aid.clone(), plan);
+                        self.record_event(&aid, event::PLAN_GENERATED, &goal.id, "GOAP");
+                    }
                 }
             }
             if awaiting_outcome {

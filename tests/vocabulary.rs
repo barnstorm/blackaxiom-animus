@@ -211,6 +211,9 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
         "intent.timeout",
         "goal.selected",
         "plan.generated",
+        // ... and when an action's candidate set was cut at the limit the plan was made from (spec 10.2: the
+        // correlation id is the action, the reason code names the limit).
+        "plan.grounded",
         "action.cooldown",
         "fidelity.changed",
         // What the kernel writes when the world's committed event moves an actor's relationship summary, and
@@ -235,7 +238,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     ] {
         assert!(v.contains(Event, event), "event {event} is missing");
     }
-    assert_eq!(v.of_kind(Event).count(), 29);
+    assert_eq!(v.of_kind(Event).count(), 30);
     let selected = v.get(Event, "goal.selected").unwrap();
     assert_eq!(selected.definition.get("correlation").and_then(Value::as_str), Some("goal"));
     let fields: Vec<&str> = selected.definition.get("fields").and_then(Value::as_list).unwrap().iter().filter_map(|f| f.get("name").and_then(Value::as_str)).collect();
@@ -259,7 +262,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 29 + 1 + 10);
+    assert_eq!(v.len(), 30 + 1 + 10);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);

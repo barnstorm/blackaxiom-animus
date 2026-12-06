@@ -250,14 +250,18 @@ impl AgentActionDef {
     /// deterministic order, at most `MAX_GROUNDINGS_PER_ACTION`. A grounded action's id is
     /// `id?name=value&...` (see `split_grounded`). An action whose parameter has no candidate yields nothing.
     pub fn ground(&self, beliefs: &BeliefStore) -> Vec<GoapAction> {
-        self.ground_at(beliefs, None)
+        self.ground_at(beliefs, None).0
     }
 
-    /// As `ground`, for an agent at `location` (what `$location` in a parameter's `also` stands for).
-    pub fn ground_at(&self, beliefs: &BeliefStore, location: Option<&str>) -> Vec<GoapAction> {
+    /// As `ground`, for an agent at `location` (what `$location` in a parameter's `also` stands for). The second
+    /// value says whether the candidate set was cut at [`MAX_GROUNDINGS_PER_ACTION`] (spec 10.2: a limit the search
+    /// reaches is reported as `BUDGET_EXHAUSTED`, never dropped in silence): the plan is made from the first
+    /// candidates in the order shown.
+    pub fn ground_at(&self, beliefs: &BeliefStore, location: Option<&str>) -> (Vec<GoapAction>, bool) {
         if self.parameters.is_empty() {
-            return vec![self.to_goap()];
+            return (vec![self.to_goap()], false);
         }
+        let mut truncated = false;
         let mut bindings: Vec<Vec<(String, String)>> = vec![Vec::new()];
         for p in &self.parameters {
             let mut candidates = beliefs.subjects_with(&p.believed, p.equals.as_ref());
@@ -279,6 +283,7 @@ impl AgentActionDef {
             'outer: for b in &bindings {
                 for c in &candidates {
                     if next.len() >= MAX_GROUNDINGS_PER_ACTION {
+                        truncated = true;
                         break 'outer;
                     }
                     let mut nb = b.clone();
@@ -288,7 +293,7 @@ impl AgentActionDef {
             }
             bindings = next;
         }
-        bindings
+        let grounded: Vec<GoapAction> = bindings
             .into_iter()
             .map(|b| {
                 let subst = |text: &str| b.iter().fold(text.to_string(), |acc, (n, v)| acc.replace(&format!("{{{n}}}"), v));
@@ -305,7 +310,8 @@ impl AgentActionDef {
                     effects: state(&self.predicted_effects),
                 }
             })
-            .collect()
+            .collect();
+        (grounded, truncated)
     }
 }
 
@@ -424,7 +430,7 @@ pub fn plan_for_agent(
     actions: &[AgentActionDef],
     max_expansions: u64,
 ) -> Result<std::result::Result<ActivePlan, GoapOutcome>> {
-    plan_for_agent_excluding(agent, beliefs, goal, actions, &BTreeSet::new(), max_expansions)
+    plan_for_agent_excluding(agent, beliefs, goal, actions, &BTreeSet::new(), max_expansions).map(|(result, _)| result)
 }
 
 /// What the planner concluded, in ANIMUS's own words, so a caller (an authoring tool, a host) needs no
@@ -455,6 +461,8 @@ pub fn plan_verdict(agent: &AgentRecord, beliefs: &BeliefStore, goal: &GoalDef, 
 }
 
 /// Plans as [`plan_for_agent`], leaving out the grounded actions in `excluded` (those cooling down after a failure).
+/// The second value names, in order, the action definitions whose candidate sets were cut at
+/// [`MAX_GROUNDINGS_PER_ACTION`] (spec 10.2: a limit the search reaches is reported, `BUDGET_EXHAUSTED`).
 pub fn plan_for_agent_excluding(
     agent: &AgentRecord,
     beliefs: &BeliefStore,
@@ -462,19 +470,24 @@ pub fn plan_for_agent_excluding(
     actions: &[AgentActionDef],
     excluded: &BTreeSet<String>,
     max_expansions: u64,
-) -> Result<std::result::Result<ActivePlan, GoapOutcome>> {
+) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>)> {
     let mut initial = beliefs.to_symbolic_state();
     if let Some(loc) = &agent.location {
         initial.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
     }
     // Ranked parameters break ties between equally good plans: costs are scaled by RANK_SCALE and a ranked
     // grounding adds its position (below RANK_SCALE), so a base cost difference always outweighs rank.
+    let mut cut: Vec<String> = Vec::new();
     let eligible_actions: Vec<GoapAction> = actions
         .iter()
         .filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c)))
         .flat_map(|a| {
             let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
-            a.ground_at(beliefs, agent.location.as_deref()).into_iter().enumerate().map(move |(i, mut g)| {
+            let (grounded, truncated) = a.ground_at(beliefs, agent.location.as_deref());
+            if truncated {
+                cut.push(a.id.clone());
+            }
+            grounded.into_iter().enumerate().map(move |(i, mut g)| {
                 g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
                 g
             })
@@ -482,7 +495,7 @@ pub fn plan_for_agent_excluding(
         .filter(|g| !excluded.contains(&g.id))
         .collect();
     let outcome = plan_goap(initial, goal.desired_state.clone(), eligible_actions.clone(), max_expansions)?;
-    match outcome {
+    let result = match outcome {
         GoapOutcome::Solved { plan, cost, .. } => {
             let cost = cost / RANK_SCALE;
             let mut deps = BTreeSet::new();
@@ -491,8 +504,9 @@ pub fn plan_for_agent_excluding(
                     deps.extend(g.preconditions.keys().cloned());
                 }
             }
-            Ok(Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true }))
+            Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true })
         }
-        other => Ok(Err(other)),
-    }
+        other => Err(other),
+    };
+    Ok((result, cut))
 }
