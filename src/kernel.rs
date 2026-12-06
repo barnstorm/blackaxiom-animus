@@ -2542,6 +2542,13 @@ impl AnimusKernel {
             if let Some(plan) = self.plans.get_mut(&agent_id) {
                 plan.advance();
             }
+            // A committed outcome of an intent an activity holds (A4.2: `active_intent_ids`) is a committed effect of
+            // the activity, and counts as one confirmed unit of its progress, in its definition's units; a failed
+            // outcome is none (addendum A4.1: "Use the intent and outcome protocol in base §11. Progress must
+            // distinguish estimated progress, confirmed progress, and committed effects").
+            for activity in self.activities.values_mut().filter(|a| a.active_intent_ids.contains(&outcome.intent_id)) {
+                activity.record_confirmed_progress(1)?;
+            }
             // Apply any need satisfaction reported in committed outcome effects
             if let Some(sat) = outcome.effects.get("satisfy_need").and_then(Value::as_str) {
                 let delta = outcome.effects.get("amount").and_then(Value::as_int).unwrap_or(500);

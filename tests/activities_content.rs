@@ -1,11 +1,13 @@
 //! Activities and routines as content (addendum A4.1, A4.4): an activity definition and a routine are authored in
 //! the actor package, loaded with the rest, checked against the package's own definitions and the shared
 //! vocabulary, and a kernel built from the package carries them: the definitions gate which activities an actor may
-//! start, and a routine registers for every actor it names so its occurrences start on time.
+//! start, a routine registers for every actor it names so its occurrences start on time, and a committed outcome of
+//! an activity's intent counts toward its progress.
 
 use animus::agency::{ActivityInstance, ActivityStatus};
 use animus::content::{ActivityDefinition, AgentPackage, AgentSpec, InitialBelief, RoutineSpec};
-use animus::types::AgentRecord;
+use animus::kernel::AnimusKernel;
+use animus::types::{AgentRecord, IntentStatus};
 use animus::vocabulary::builtin_vocabulary;
 use nexus::{ErrorCode, Symbol, SymbolKind, Value, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +149,73 @@ fn a_definition_or_routine_that_names_something_the_package_lacks_is_reported_at
     let mut p = package();
     p.routines[0].activity = "activity:none".into();
     assert!(p.instantiate().is_err());
+}
+
+/// A4.1: "An activity must not directly commit a world effect. Use the intent and outcome protocol in base §11.
+/// Progress must distinguish estimated progress, confirmed progress, and committed effects." The activity's
+/// intents are its instance's `active_intent_ids` (A4.2); a committed outcome of one of them is a committed effect
+/// and counts as one confirmed unit of the activity's progress, in the definition's units (its `progress_units` are
+/// the confirmed units that complete it), and a failed outcome counts as none.
+#[test]
+fn a_committed_outcome_of_the_activity_counts_toward_its_progress() {
+    let mut k = package().instantiate().unwrap();
+    // The guards' goal is reached by one action of theirs.
+    k.goals[0].desired_state = animus::GoapState::from([("wall.checked".into(), true.into())]);
+    k.actions = vec![animus::motivation::AgentActionDef {
+        id: "action:check".into(),
+        preconditions: animus::GoapState::new(),
+        predicted_effects: animus::GoapState::from([("wall.checked".into(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    }];
+    k.cfg.failure_cooldown_ticks = 0;
+    // One round of the guard's: three units complete it.
+    k.start_activity(ActivityInstance::new("activity.round", "activity:patrol", "agent:a", 3, 1)).unwrap();
+    assert_eq!((k.activities["activity.round"].required_units, k.activities["activity.round"].confirmed_units), (3, 0));
+
+    // Each tick everyone checks the wall once (the goal and the action are everyone's), and the world answers each
+    // check. The guard's check is the round's work, as its starter or a routine says it is (A4.2: `active_intent_ids`);
+    // the others' checks are not.
+    let check = |k: &mut AnimusKernel, tick: i64, commit: bool| -> String {
+        for agent in ["agent:a", "agent:b", "agent:c"] {
+            // The wall is reported unchecked again, so there is something to do.
+            k.push_observation(animus::beliefs::Observation { recipient: agent.into(), subject: "wall".into(), predicate: "checked".into(), value: false.into(), tick, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+        }
+        k.step(tick, 100).unwrap();
+        let sent = k.take_dispatched();
+        assert_eq!(sent.len(), 3, "tick {tick}: one check each");
+        let mine = sent.iter().find(|i| i.agent_id == "agent:a").expect("the guard's check").intent_id.clone();
+        k.activities.get_mut("activity.round").unwrap().active_intent_ids.push(mine.clone());
+        for i in &sent {
+            let status = if i.intent_id == mine && !commit { IntentStatus::Failed } else { IntentStatus::Committed };
+            k.apply_outcome(animus::ActionOutcome { intent_id: i.intent_id.clone(), outcome_id: format!("outcome:{}", i.intent_id), status, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: if status == IntentStatus::Committed { "OK".into() } else { "REFUSED".into() } }).unwrap();
+        }
+        mine
+    };
+
+    let first = check(&mut k, 1, true);
+    assert_eq!(k.activities["activity.round"].confirmed_units, 1, "a committed outcome of the round's intent is one confirmed unit");
+    assert_eq!(k.activities["activity.round"].estimated_units, 1);
+    assert_eq!(k.activities["activity.round"].status, ActivityStatus::Active);
+    let _ = check(&mut k, 2, true);
+    assert_eq!(k.activities["activity.round"].confirmed_units, 2);
+
+    // A failed check is no progress.
+    let _ = check(&mut k, 3, false);
+    assert_eq!(k.activities["activity.round"].confirmed_units, 2, "a failed outcome counts as none");
+    assert_eq!(k.activities["activity.round"].status, ActivityStatus::Active);
+
+    // The third committed check completes the round.
+    let _ = check(&mut k, 4, true);
+
+    let round = &k.activities["activity.round"];
+    assert_eq!((round.confirmed_units, round.status), (3, ActivityStatus::Completed), "three committed effects complete a three-unit round");
+    // A fourth cannot count twice: the same outcome again applies once (V-009).
+    assert_eq!(k.apply_outcome(animus::ActionOutcome { intent_id: first.clone(), outcome_id: format!("outcome:{first}"), status: IntentStatus::Committed, completion_tick: 1, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap(), false);
 }
 
 #[test]
