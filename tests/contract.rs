@@ -329,6 +329,46 @@ fn a_filtered_streams_cursor_follows_its_page_and_invisible_events_are_not_gaps(
 }
 
 
+/// The kernel's decision journal is kept with bounded retention (spec 19) and read through the contract (NEXUS
+/// §8), which answers `STALE_CURSOR` when the required frontier is unavailable. Once the bound is reached the
+/// journal's cursor still counts every event recorded: the frontier goes on, the same entry keeps its id and its
+/// sequence, a reader at the frontier receives what was recorded since, and a cursor into what was dropped, or
+/// past the head, is refused rather than answered with other entries under those numbers.
+#[test]
+fn the_decision_journal_keeps_a_monotone_cursor_when_it_is_full() {
+    let mut k = running_kernel("journal");
+    k.max_event_log = 8;
+    let read = |k: &AnimusKernel, after: Cursor, limit: usize| {
+        Provider::read_events(k, nexus::journal::DECISION, after, None, &nexus::EventFilter::any(), &Observer::unrestricted("reader"), limit)
+            .map(|p| (p.events.iter().map(|e| (e.sequence, e.event_id.clone(), e.correlation_id.clone().unwrap_or_default())).collect::<Vec<_>>(), p.next_cursor))
+    };
+    for i in 0..8 {
+        k.record_event("agent:a", "goal.selected", &format!("g{i}"), "UTILITY");
+    }
+    let f1 = Provider::get_frontier(&k, "animus").unwrap().cursor;
+    assert_eq!(f1, 8);
+    let (before, next) = read(&k, 5, 100).unwrap();
+    assert_eq!(next, 8);
+    assert_eq!(before, [(6, "animus:ev:6".to_string(), "g5".to_string()), (7, "animus:ev:7".to_string(), "g6".to_string()), (8, "animus:ev:8".to_string(), "g7".to_string())]);
+
+    // Three more: the first three fall off the bound.
+    for i in 8..11 {
+        k.record_event("agent:c", "plan.generated", &format!("p{i}"), "GOAP");
+    }
+    assert_eq!(k.event_log.len(), 8, "the bound holds");
+    let f2 = Provider::get_frontier(&k, "animus").unwrap().cursor;
+    assert_eq!(f2, 11, "the frontier counts every event recorded, past what the bound keeps");
+    assert_eq!(Advance::advance_to(&mut k, 9, 100).unwrap().cursor, f2, "and so does the frontier an advance returns");
+    assert_eq!(read(&k, f1, 100).unwrap(), ([9, 10, 11].map(|n| (n as u64, format!("animus:ev:{n}"), format!("p{}", n - 1))).into(), 11), "a reader at the old frontier receives the new events");
+    assert_eq!(read(&k, 5, 100).unwrap().0[..3], before[..], "the same entries keep their ids and sequences");
+    let (page, next) = read(&k, f1, 2).unwrap();
+    assert_eq!((page.len(), next), (2, 10), "the limit is honoured and the cursor moves past it");
+    assert_eq!(read(&k, 3, 100).unwrap().0[0].0, 4, "the oldest kept entry is read from its own cursor");
+    assert_eq!(read(&k, 2, 100).unwrap_err().code, ErrorCode::StaleCursor, "a cursor into what the bound dropped is refused, not answered with other entries");
+    assert_eq!(read(&k, f2 + 1, 100).unwrap_err().code, ErrorCode::StaleCursor, "and one past the head, as before");
+}
+
+
 /// A page larger than the observation queue is perceived over the next collections, in order, and nothing the world
 /// committed is dropped (spec 13: deferred work is carried forward). Under the session the first B4 page of a large
 /// world was its whole setup journal, and the bounded queue's refusal lost the tail of it.

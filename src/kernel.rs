@@ -365,6 +365,10 @@ pub struct AnimusKernel {
     /// Bounded structured diagnostic event log (spec 19).
     pub event_log: VecDeque<KernelEvent>,
     pub max_event_log: usize,
+    /// Every event ever recorded, past what the bound keeps: the journal's cursor (NEXUS §10), so the frontier
+    /// and the ids of its entries stay monotone when the log is full. Not saved: the journal is not in the
+    /// snapshot, and a restored kernel starts it empty.
+    journal_seq: u64,
     /// Addendum 01: Persistent activities, recurring routines, collectives, assignments, and adaptation.
     pub activities: BTreeMap<String, ActivityInstance>,
     pub routines: BTreeMap<String, RoutineDef>,
@@ -477,6 +481,7 @@ impl AnimusKernel {
             executed_scheduled: Vec::new(),
             event_log: VecDeque::new(),
             max_event_log: 4096,
+            journal_seq: 0,
             activities: BTreeMap::new(),
             routines: BTreeMap::new(),
             activity_defs: BTreeMap::new(),
@@ -728,6 +733,7 @@ impl AnimusKernel {
         if self.event_log.len() >= self.max_event_log {
             self.event_log.pop_front();
         }
+        self.journal_seq += 1;
         self.event_log.push_back(KernelEvent {
             tick: self.tick,
             instance_id: self.cfg.instance_id.clone(),
@@ -2823,7 +2829,7 @@ impl nexus::Provider for AnimusKernel {
     fn get_frontier(&self, _scope: &str) -> Result<nexus::Frontier> {
         Ok(nexus::Frontier {
             revision: nexus::Revision(format!("r{}", self.tick)),
-            cursor: self.event_log.len() as u64,
+            cursor: self.journal_seq,
             tick: self.tick,
         })
     }
@@ -2849,13 +2855,19 @@ impl nexus::Provider for AnimusKernel {
         if scope != nexus::journal::DECISION {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("the kernel keeps the {} journal, not {scope}", nexus::journal::DECISION)));
         }
-        let head = self.event_log.len() as u64;
+        let head = self.journal_seq;
         let through = through.unwrap_or(head);
         if after > head || through > head {
             return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
         }
+        // The oldest entry the bound still holds, and the one a cursor before it asks for: refused, never answered
+        // with a later entry under that number (NEXUS §8).
+        let first_kept = head - self.event_log.len() as u64;
+        if after < first_kept {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} is before the oldest entry the journal keeps ({first_kept})")));
+        }
         let end = through.min(after.saturating_add(limit as u64));
-        let slice: Vec<_> = self.event_log.iter().skip(after as usize).take((end - after) as usize).collect();
+        let slice: Vec<_> = self.event_log.iter().skip((after - first_kept) as usize).take((end - after) as usize).collect();
         let next_cursor = end;
         let source = format!("animus:{}", self.cfg.instance_id);
         let events = slice
@@ -2998,7 +3010,7 @@ impl AnimusKernel {
 impl nexus::Advance for AnimusKernel {
     fn advance_to(&mut self, target: Tick, budget: usize) -> Result<nexus::Frontier> {
         AnimusKernel::step(self, target, budget)?;
-        Ok(nexus::Frontier { revision: nexus::Revision(format!("r{}", self.tick)), cursor: self.event_log.len() as u64, tick: self.tick })
+        Ok(nexus::Frontier { revision: nexus::Revision(format!("r{}", self.tick)), cursor: self.journal_seq, tick: self.tick })
     }
 }
 
