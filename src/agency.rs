@@ -136,8 +136,11 @@ impl ActivityInstance {
         Ok(())
     }
 
+    /// The instance as a snapshot writes it. The five fields a save used to lose (goal_refs, commitment_refs,
+    /// active_intent_ids, reservation_refs and interruption_cause; spec 17, A12) are written when they hold
+    /// anything, so a snapshot from before keeps its hash.
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("activity_id", self.activity_id.as_str().into()),
             ("definition_id", self.definition_id.as_str().into()),
             ("subject_id", self.subject_id.as_str().into()),
@@ -151,7 +154,26 @@ impl ActivityInstance {
             ("active_plan_id", self.active_plan_id.as_deref().map_or(Value::Null, Value::from)),
             ("next_wake_tick", self.next_wake_tick.into()),
             ("revision", (self.revision as i64).into()),
-        ])
+        ]);
+        let strings = |list: &[String]| Value::List(list.iter().map(|s| s.as_str().into()).collect());
+        if let Value::Map(m) = &mut v {
+            if !self.goal_refs.is_empty() {
+                m.insert("goal_refs".into(), strings(&self.goal_refs));
+            }
+            if !self.commitment_refs.is_empty() {
+                m.insert("commitment_refs".into(), strings(&self.commitment_refs));
+            }
+            if !self.active_intent_ids.is_empty() {
+                m.insert("active_intent_ids".into(), strings(&self.active_intent_ids));
+            }
+            if !self.reservation_refs.is_empty() {
+                m.insert("reservation_refs".into(), strings(&self.reservation_refs));
+            }
+            if let Some(cause) = &self.interruption_cause {
+                m.insert("interruption_cause".into(), cause.as_str().into());
+            }
+        }
+        v
     }
 
     pub fn from_value(v: &Value) -> Option<Self> {
@@ -170,6 +192,13 @@ impl ActivityInstance {
         a.active_plan_id = v.get("active_plan_id").and_then(Value::as_str).map(str::to_string);
         a.next_wake_tick = v.get("next_wake_tick").and_then(Value::as_int).unwrap_or(0);
         a.revision = v.get("revision").and_then(Value::as_int).unwrap_or(1) as u64;
+        // Saved with schema 2; a snapshot from before holds none of them.
+        let list = |k: &str| v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        a.goal_refs = list("goal_refs");
+        a.commitment_refs = list("commitment_refs");
+        a.active_intent_ids = list("active_intent_ids");
+        a.reservation_refs = list("reservation_refs");
+        a.interruption_cause = v.get("interruption_cause").and_then(Value::as_str).map(str::to_string);
         Some(a)
     }
 }
@@ -333,6 +362,31 @@ impl CollectiveAgent {
             shared_plan_steps: Vec::new(),
             revision: 1,
         }
+    }
+
+    /// The collective as a snapshot writes it (A12: "collective records"): a registered collective and the scopes
+    /// delegated to it survive a restore, so an assignment it issues afterwards is authorised.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("subject_id", self.subject_id.as_str().into()),
+            ("members", Value::List(self.members.iter().map(|s| s.as_str().into()).collect())),
+            ("delegated_scopes", Value::List(self.delegated_scopes.iter().map(|s| s.as_str().into()).collect())),
+            ("collective_goals", Value::List(self.collective_goals.iter().map(|s| s.as_str().into()).collect())),
+            ("shared_plan_steps", Value::List(self.shared_plan_steps.iter().map(|s| s.as_str().into()).collect())),
+            ("revision", (self.revision as i64).into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let names = |k: &str| v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Some(CollectiveAgent {
+            subject_id: v.get("subject_id")?.as_str()?.to_string(),
+            members: names("members"),
+            delegated_scopes: names("delegated_scopes"),
+            collective_goals: v.get("collective_goals").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            shared_plan_steps: v.get("shared_plan_steps").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            revision: v.get("revision").and_then(Value::as_int).unwrap_or(1) as u64,
+        })
     }
 }
 

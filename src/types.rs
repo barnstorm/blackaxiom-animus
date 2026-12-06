@@ -279,8 +279,10 @@ pub struct ActionIntent {
 }
 
 impl ActionIntent {
+    /// The intent as the journal and a snapshot write it. The revisions each authority is expected at and the
+    /// reservations (spec 11.1, 17) are written when the intent holds any, so a snapshot from before keeps its hash.
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("intent_id", self.intent_id.as_str().into()),
             ("agent_id", self.agent_id.as_str().into()),
             ("action_type", self.action_type.as_str().into()),
@@ -292,7 +294,16 @@ impl ActionIntent {
             ("status", self.status.as_str().into()),
             ("executor_id", self.executor_id.as_str().into()),
             ("progress", self.progress.into()),
-        ])
+        ]);
+        if let Value::Map(m) = &mut v {
+            if !self.expected_revisions.is_empty() {
+                m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, r)| (k.clone(), r.as_str().into())).collect()));
+            }
+            if !self.reservations.is_empty() {
+                m.insert("reservations".into(), Value::List(self.reservations.iter().map(|s| s.as_str().into()).collect()));
+            }
+        }
+        v
     }
 }
 

@@ -348,8 +348,11 @@ fn v020_c_abi_lifecycle_and_buffers() {
 
         let prov = br#"{"id":"world:1","authority_scopes":["world.facts"]}"#;
         assert_eq!(al_register_provider(inst, AlView { data: prov.as_ptr(), len: prov.len() }), AL_OK);
-        // Duplicate scope rejected via ABI
-        assert_eq!(al_register_provider(inst, AlView { data: prov.as_ptr(), len: prov.len() }), AL_CONFLICT);
+        // The same descriptor again is the same owner: one owner still (AUTH-001), no conflict.
+        assert_eq!(al_register_provider(inst, AlView { data: prov.as_ptr(), len: prov.len() }), AL_OK);
+        // Overlapping ownership is rejected via ABI: another owner for a scope already owned (V-004)
+        let other = br#"{"id":"world:2","authority_scopes":["world.facts"]}"#;
+        assert_eq!(al_register_provider(inst, AlView { data: other.as_ptr(), len: other.len() }), AL_CONFLICT);
 
         let exec = br#"{"id":"exec:1"}"#;
         assert_eq!(al_register_executor(inst, AlView { data: exec.as_ptr(), len: exec.len() }), AL_OK);

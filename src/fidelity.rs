@@ -52,6 +52,33 @@ impl AggregateCohort {
         AggregateCohort { cohort_id: cohort_id.into(), member_ids, conserved_totals, member_obligations }
     }
 
+    /// The ledger as a snapshot writes it (spec 17; A12: identities and committed obligations are kept across a save).
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("cohort_id", self.cohort_id.as_str().into()),
+            ("member_ids", Value::List(self.member_ids.iter().map(|s| s.as_str().into()).collect())),
+            ("conserved_totals", Value::Map(self.conserved_totals.iter().map(|(r, q)| (r.clone(), (*q).into())).collect())),
+            (
+                "member_obligations",
+                Value::Map(self.member_obligations.iter().map(|(id, obligations)| (id.clone(), Value::List(obligations.iter().map(|s| s.as_str().into()).collect()))).collect()),
+            ),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let strings = |k: &str| v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Some(AggregateCohort {
+            cohort_id: v.get("cohort_id")?.as_str()?.to_string(),
+            member_ids: strings("member_ids"),
+            conserved_totals: v.get("conserved_totals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(r, q)| q.as_int().map(|q| (r.clone(), q))).collect()).unwrap_or_default(),
+            member_obligations: v
+                .get("member_obligations")
+                .and_then(Value::as_map)
+                .map(|m| m.iter().filter_map(|(id, l)| l.as_list().map(|l| (id.clone(), l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))).collect())
+                .unwrap_or_default(),
+        })
+    }
+
     /// Expands the cohort back into per-member allocations, conserving every declared quantity exactly (V-013).
     pub fn expand(&self, seed: u64) -> Vec<(String, BTreeMap<String, i64>, Vec<String>)> {
         let n = self.member_ids.len() as i64;
@@ -88,7 +115,11 @@ pub struct FidelityManager {
     pub min_residence_ticks: Tick,
     /// Each agent's execution lease, by agent id (the lease's scope).
     pub leases: LeaseManager,
+    /// Cohort ledgers (spec 12.2): state, saved with the snapshot and part of the hashed state.
     pub cohorts: BTreeMap<String, AggregateCohort>,
+    /// Every transition made, newest last: history, not state. Each is published as a kernel event (spec 12.2 step 9),
+    /// nothing reads a checkpoint back once its transition is done, and the list is not bounded; so it is not saved
+    /// and not hashed, and a restored kernel's state hash equals the saved one's after a transition.
     pub transitions: Vec<FidelityCheckpoint>,
 }
 
@@ -164,9 +195,11 @@ impl FidelityManager {
     }
 
     /// The leases as a checkpoint records them (spec 17: execution epochs): a list of
-    /// `{agent_id, executor_id, epoch, active}`, the agent the lease's scope and the executor its holder.
+    /// `{agent_id, executor_id, epoch, active}`, the agent the lease's scope and the executor its holder; and the
+    /// cohort ledgers, written when there are any (so a kernel without them keeps its hash). The transitions are
+    /// history and are not written.
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             (
                 "leases",
                 Value::List(
@@ -183,7 +216,12 @@ impl FidelityManager {
                         .collect(),
                 ),
             ),
-            ("transition_count", (self.transitions.len() as i64).into()),
-        ])
+        ]);
+        if !self.cohorts.is_empty() {
+            if let Value::Map(m) = &mut v {
+                m.insert("cohorts".into(), Value::Map(self.cohorts.iter().map(|(id, c)| (id.clone(), c.to_value())).collect()));
+            }
+        }
+        v
     }
 }

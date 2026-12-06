@@ -7,7 +7,7 @@ use crate::agency::{
     CollectiveAgent, RoutineDef,
 };
 use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
-use crate::fidelity::FidelityManager;
+use crate::fidelity::{AggregateCohort, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
 use crate::types::{
@@ -294,8 +294,19 @@ struct DeferredEvent {
     event: nexus::Event,
 }
 
+/// The content a kernel was instantiated from (A12: "Save content and provider hashes"): the package's id, its
+/// version and its hash. Set by `AgentPackage::instantiate`; a host that builds a kernel by hand may set it; written
+/// with the snapshot, never taken from one (a restored kernel knows the content it loaded).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentIdentity {
+    pub package_id: String,
+    pub version: String,
+    pub hash: String,
+}
+
 pub struct AnimusKernel {
     pub cfg: KernelConfig,
+    pub content: Option<ContentIdentity>,
     pub state: InstanceState,
     tick: Tick,
     /// Authorised tick when `ClockAuthority::External` is configured (V-018).
@@ -436,6 +447,7 @@ impl AnimusKernel {
         let min_res = cfg.min_fidelity_residence_ticks;
         AnimusKernel {
             cfg,
+            content: None,
             state: InstanceState::Created,
             tick: 0,
             external_authorized_tick: 0,
@@ -810,15 +822,58 @@ impl AnimusKernel {
     }
 
     /// Registers authoritative ownership of a mutable field scope; rejects overlapping ownership (AUTH-001, V-004).
+    /// The owner of a scope registering it again is no overlap: after a restore the authority map is the saved one,
+    /// and a world attached again registers the scopes it owned.
     pub fn register_authority(&mut self, scope: &str, owner: &str) -> Result<()> {
         if let Some(prev) = self.authority_map.get(scope) {
-            return Err(NexusError::new(
-                ErrorCode::DuplicateConflict,
-                format!("authority conflict on scope {scope}: already owned by {prev}, cannot assign to {owner}"),
-            ));
+            if prev != owner {
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    format!("authority conflict on scope {scope}: already owned by {prev}, cannot assign to {owner}"),
+                ));
+            }
+            return Ok(());
         }
         self.authority_map.insert(scope.into(), owner.into());
         Ok(())
+    }
+
+    /// The hash of the kernel's configuration (spec 17: "A kernel snapshot must contain the configuration hash"):
+    /// what a host compares with the one a snapshot was saved under.
+    pub fn configuration_hash(&self) -> String {
+        json::hash(&self.configuration_value())
+    }
+
+    fn configuration_value(&self) -> Value {
+        let mode = |m: &DeploymentMode| match m {
+            DeploymentMode::Headless => "headless",
+            DeploymentMode::Integrated => "integrated",
+            DeploymentMode::ExternalWorld => "external_world",
+            DeploymentMode::Distributed => "distributed",
+            DeploymentMode::Observation => "observation",
+        };
+        let clock = match self.cfg.clock_authority {
+            ClockAuthority::Kernel => "kernel",
+            ClockAuthority::External => "external",
+        };
+        let sync = match self.cfg.sync_mode {
+            SyncMode::Strict => Value::from("strict"),
+            SyncMode::BoundedStaleness(t) => Value::map([("bounded_staleness", t.into())]),
+        };
+        Value::map([
+            ("instance_id", self.cfg.instance_id.as_str().into()),
+            ("seed", (self.cfg.seed as i64).into()),
+            ("deployment_mode", mode(&self.cfg.deployment_mode).into()),
+            ("clock_authority", clock.into()),
+            ("sync_mode", sync),
+            ("max_agents", (self.cfg.max_agents as i64).into()),
+            ("max_planning_expansions", (self.cfg.max_planning_expansions as i64).into()),
+            ("max_outstanding_requests", (self.cfg.max_outstanding_requests as i64).into()),
+            ("max_queue_depth", (self.cfg.max_queue_depth as i64).into()),
+            ("min_fidelity_residence_ticks", self.cfg.min_fidelity_residence_ticks.into()),
+            ("goal_hysteresis", self.cfg.goal_hysteresis.into()),
+            ("failure_cooldown_ticks", self.cfg.failure_cooldown_ticks.into()),
+        ])
     }
 
     /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
@@ -2446,9 +2501,24 @@ impl AnimusKernel {
     /// Canonical state value for deterministic hashing and replay comparison (V-014).
     pub fn canonical_state(&self) -> Value {
         let mut v = self.canonical_base();
-        // Written only when there are any, so a kernel without collectives keeps its hash.
-        if let (false, Value::Map(m)) = (self.assignments.is_empty(), &mut v) {
-            m.insert("assignments".into(), self.assignments_value());
+        // Written only when there are any, so a kernel without them keeps its hash: the assignment ledger, the
+        // collectives with their delegated scopes (A5), and the adaptation estimates with their applied keys (A8).
+        if let Value::Map(m) = &mut v {
+            if !self.assignments.is_empty() {
+                m.insert("assignments".into(), self.assignments_value());
+            }
+            if !self.collectives.is_empty() {
+                m.insert("collectives".into(), Value::Map(self.collectives.iter().map(|(id, c)| (id.clone(), c.to_value())).collect()));
+            }
+            if !self.adaptation.estimates.is_empty() || !self.adaptation.applied_keys.is_empty() {
+                m.insert(
+                    "adaptation".into(),
+                    Value::map([
+                        ("estimates", Value::List(self.adaptation.estimates.iter().map(|((s, f), e)| Value::map([("subject", s.as_str().into()), ("field", f.as_str().into()), ("estimate", (*e).into())])).collect())),
+                        ("applied_keys", Value::List(self.adaptation.applied_keys.iter().map(|k| k.as_str().into()).collect())),
+                    ]),
+                );
+            }
         }
         v
     }
@@ -2476,7 +2546,7 @@ impl AnimusKernel {
     /// Exports a checksummed kernel snapshot (spec 17, V-015).
     pub fn export_snapshot(&self) -> Value {
         let mut body = Value::map([
-            ("schema_version", 1.into()),
+            ("schema_version", SCHEMA_VERSION.into()),
             ("state", self.canonical_state()),
             ("applied_outcomes", Value::List(self.applied_outcomes.iter().map(|s| s.as_str().into()).collect())),
             ("next_intent_seq", (self.next_intent_seq as i64).into()),
@@ -2533,6 +2603,13 @@ impl AnimusKernel {
                 "nexus_receipts",
                 Value::Map(self.nexus_receipts.iter().map(|(id, (hash, r))| (id.clone(), Value::map([("payload_hash", hash.as_str().into()), ("receipt", r.to_value())]))).collect()),
             ),
+            // Schema 2 (spec 17: "the configuration hash ... the authority map"; A12: "decision profiles ... Save
+            // content and provider hashes"; A6.1: per-agent profile overrides): what the host and the world set, kept
+            // beside the hashed state; and the content the kernel was instantiated from, when it was.
+            ("configuration_hash", self.configuration_hash().as_str().into()),
+            ("authority_map", Value::Map(self.authority_map.iter().map(|(s, o)| (s.clone(), o.as_str().into())).collect())),
+            ("profile_overrides", Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect())),
+            ("content", self.content.as_ref().map_or(Value::Null, |c| Value::map([("package_id", c.package_id.as_str().into()), ("version", c.version.as_str().into()), ("hash", c.hash.as_str().into())]))),
         ]);
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
@@ -2593,8 +2670,13 @@ impl AnimusKernel {
     }
 }
 
-/// The snapshot schema this kernel writes (spec 17: "schema versions").
-pub const SCHEMA_VERSION: i64 = 1;
+/// The snapshot schema this kernel writes (spec 17: "schema versions"). Schema 2 carries what 1 did not: the
+/// cohort ledgers, the collectives, the adaptation estimates and applied keys, the authority map, the profile
+/// overrides, an intent's expected revisions and reservations, an activity's goal, commitment, intent and
+/// reservation references and its interruption cause, the content block and the configuration hash. Every one of
+/// them is optional in the body (a snapshot from before loads with it empty), and the transition count left the
+/// hashed state.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Brings a snapshot body from the version it was written at up to `SCHEMA_VERSION`, one step per version in
 /// order (spec 17: "Support schema migration functions. Apply migrations in version order."). A step adds only
@@ -2608,6 +2690,11 @@ fn migrate_snapshot(mut body: Value, ver: i64) -> Result<Value> {
                 m.insert("schema_version".into(), 1.into());
                 m.entry("applied_outcomes".into()).or_insert_with(|| Value::List(vec![]));
                 m.entry("next_intent_seq".into()).or_insert_with(|| 1.into());
+            }
+            // Schema 1 wrote none of what 2 adds; each of them is read as empty when absent, so there is nothing
+            // to put in, and the version alone says which fields a kernel of that schema could have written.
+            1 => {
+                m.insert("schema_version".into(), 2.into());
             }
             other => unreachable!("no migration from schema {other}"),
         }
@@ -2629,6 +2716,16 @@ struct Restored {
     routines: BTreeMap<String, RoutineDef>,
     /// The leases as the snapshot writes them; `None` when it writes none (a snapshot from before they were saved).
     leases: Option<Vec<Lease>>,
+    /// The cohort ledgers; `None` when the snapshot writes none (a snapshot from before them).
+    cohorts: Option<BTreeMap<String, AggregateCohort>>,
+    /// The collectives with their delegated scopes (A5).
+    collectives: BTreeMap<String, CollectiveAgent>,
+    /// The adaptation estimates and applied keys (A8); the rules are content and stay the kernel's own.
+    adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>),
+    /// The authority map (spec 17): scope -> owner.
+    authority_map: BTreeMap<String, String>,
+    /// `None` when the snapshot writes no overrides: the content's own stand (A6.1).
+    profile_overrides: Option<BTreeMap<String, String>>,
     intents: BTreeMap<String, ActionIntent>,
     /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
     provider_cursors: Option<BTreeMap<String, u64>>,
@@ -2670,7 +2767,7 @@ impl Restored {
                 intent_basis_order.push_back(id.to_string());
             }
         }
-        let next_intent_seq = req_int(body, "next_intent_seq")? as u64;
+        let mut next_intent_seq = req_int(body, "next_intent_seq")? as u64;
         // What the update cycle had pending (spec 17; V-015): the queue, the observations perceived and not yet
         // delivered, the carried work, and the counters. A snapshot from before holds none.
         let mut scheduled_events = BTreeMap::new();
@@ -2714,6 +2811,9 @@ impl Restored {
             .and_then(Value::as_map)
             .map(|cursors| cursors.iter().filter_map(|(k, v)| v.as_int().map(|n| (k.clone(), n as u64))).collect());
         let life = AnimusKernel::parse_life(body.get("life").unwrap_or(&Value::Null));
+        // Schema 2: the authority map and the profile overrides, kept beside the hashed state.
+        let authority_map: BTreeMap<String, String> = body.get("authority_map").and_then(Value::as_map).map(|m| m.iter().filter_map(|(s, o)| o.as_str().map(|o| (s.clone(), o.to_string()))).collect()).unwrap_or_default();
+        let profile_overrides = body.get("profile_overrides").and_then(Value::as_map).map(|m| m.iter().filter_map(|(a, p)| p.as_str().map(|p| (a.clone(), p.to_string()))).collect());
         let mut agents = BTreeMap::new();
         let mut retired_ids = BTreeSet::new();
         if let Some(agents_map) = st.get("agents").and_then(Value::as_map) {
@@ -2794,6 +2894,27 @@ impl Restored {
                 })
                 .collect()
         });
+        // The cohort ledgers, as the snapshot writes them under the fidelity block (schema 2; absent before).
+        let cohorts = st
+            .get("fidelity")
+            .and_then(|f| f.get("cohorts"))
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, cv)| Some((id.clone(), AggregateCohort::from_value(cv)?))).collect());
+        let collectives: BTreeMap<String, CollectiveAgent> = st
+            .get("collectives")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, cv)| Some((id.clone(), CollectiveAgent::from_value(cv)?))).collect())
+            .unwrap_or_default();
+        let mut estimates: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let mut applied_keys: BTreeSet<String> = BTreeSet::new();
+        if let Some(ad) = st.get("adaptation") {
+            for e in ad.get("estimates").and_then(Value::as_list).unwrap_or(&[]) {
+                if let (Some(s), Some(f), Some(v)) = (e.get("subject").and_then(Value::as_str), e.get("field").and_then(Value::as_str), e.get("estimate").and_then(Value::as_int)) {
+                    estimates.insert((s.to_string(), f.to_string()), v);
+                }
+            }
+            applied_keys = ad.get("applied_keys").and_then(Value::as_list).map(|l| l.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        }
         let mut intents = BTreeMap::new();
         if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
             for (id, iv) in intents_map {
@@ -2811,17 +2932,23 @@ impl Restored {
                         parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
                         requested_tick: req_int(iv, "requested_tick")?,
                         deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
-                        expected_revisions: BTreeMap::new(),
+                        // The revisions each authority is expected at, and the reservations (spec 11.1, 17): written
+                        // when the intent holds any, so a snapshot from before holds none.
+                        expected_revisions: iv.get("expected_revisions").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default(),
                         idempotency_key: req_str(iv, "idempotency_key")?,
                         execution_epoch: req_int(iv, "execution_epoch")? as u64,
                         status,
                         executor_id: req_str(iv, "executor_id")?,
                         progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
-                        reservations: Vec::new(),
+                        reservations: iv.get("reservations").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
                     },
                 );
             }
         }
+        // Intent ids are never reused (spec 7.2): the counter is not below the number of any `intent.N` the snapshot
+        // holds, whatever a damaged snapshot says.
+        let highest = intents.keys().filter_map(|id| id.strip_prefix("intent.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
+        next_intent_seq = next_intent_seq.max(highest.saturating_add(1));
         // What the kernel answered through the contract (NEXUS §9): a replayed operation id is answered from its
         // receipt and nothing is dispatched twice. A snapshot from before kept none.
         let mut nexus_receipts = BTreeMap::new();
@@ -2839,6 +2966,11 @@ impl Restored {
             activities,
             routines,
             leases,
+            cohorts,
+            collectives,
+            adaptation: (estimates, applied_keys),
+            authority_map,
+            profile_overrides,
             intents,
             provider_cursors,
             applied_outcomes,
@@ -2871,6 +3003,11 @@ impl Restored {
             activities,
             routines,
             leases,
+            cohorts,
+            collectives,
+            adaptation,
+            authority_map,
+            profile_overrides,
             intents,
             provider_cursors,
             applied_outcomes,
@@ -2927,6 +3064,16 @@ impl Restored {
         k.routines = routines;
         if let Some(leases) = leases {
             k.fidelity.leases.restore(leases);
+        }
+        if let Some(cohorts) = cohorts {
+            k.fidelity.cohorts = cohorts;
+        }
+        k.collectives = collectives;
+        k.adaptation.estimates = adaptation.0;
+        k.adaptation.applied_keys = adaptation.1;
+        k.authority_map = authority_map;
+        if let Some(overrides) = profile_overrides {
+            k.profile_overrides = overrides;
         }
         k.intents = intents;
         k.nexus_receipts = nexus_receipts;

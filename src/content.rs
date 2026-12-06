@@ -805,6 +805,8 @@ impl AgentPackage {
         cfg.max_agents = cfg.max_agents.max(self.agents.len());
         cfg.max_queue_depth = cfg.max_queue_depth.max(self.agents.iter().map(|a| a.beliefs.len()).sum::<usize>() + 64);
         let mut kernel = AnimusKernel::new(cfg);
+        // What the kernel was instantiated from (A12: "Save content and provider hashes"): saved with the snapshot.
+        kernel.content = Some(crate::kernel::ContentIdentity { package_id: self.package_id.clone(), version: self.version.clone(), hash: self.package_hash() });
         kernel.need_rules = self.need_rules.clone();
         kernel.goals = self.goals.clone();
         kernel.actions = self.actions.clone();
