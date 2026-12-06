@@ -1,12 +1,14 @@
-//! Failure cooldowns (spec 9 goal selection, 10.3 replanning): an action that fails on some targets is left out of
-//! the agent's plans for a while, so the agent tries something else instead of repeating what the owner refused.
-//! When the cooldown ends, the agent may try it again.
+//! Failure cooldowns (spec 9 goal selection, 10.3 replanning): an action that fails on some targets, or that the
+//! world refuses at admission, is left out of the agent's plans for a while, so the agent tries something else
+//! instead of repeating what the owner refused. When the cooldown ends, the agent may try it again.
 
 use animus::beliefs::Observation;
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::{ActionOutcome, AgentRecord, IntentStatus};
-use nexus::Value;
+use animus::vocabulary::event;
+use nexus::provider::ProjectionPage;
+use nexus::{cap, DecisionCollector, ErrorCode, Frontier, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, Status, Value};
 use animus::GoapState;
 use std::collections::BTreeSet;
 
@@ -76,6 +78,70 @@ fn without_a_cooldown_the_agent_repeats_itself() {
     let mut k = kernel(0);
     let tried: Vec<Option<String>> = (1..=3).map(|t| refused_target(&mut k, t)).collect();
     assert!(tried.iter().all(|t| t.as_deref() == Some("place:a")), "{tried:?}");
+}
+
+// ------------------------------------------------------------------- a refusal at admission (spec 11.2)
+
+/// The world as a collection reads it: no facts, no events.
+struct Quiet;
+
+impl Provider for Quiet {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new("tiny:world", "tiny_world", "1");
+        d.authority_scopes = vec![nexus::ownership::family::FACTS.into()];
+        d.capabilities = std::collections::BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(Frontier { revision: Revision("r0".into()), cursor: 0, tick: 1_000_000 })
+    }
+    fn query_at(&self, _f: Option<&Frontier>, _q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+        Ok(ProjectionPage { frontier: self.get_frontier("world")?, items: vec![] })
+    }
+    fn read_events(&self, scope: &str, _after: nexus::Cursor, through: Option<nexus::Cursor>, _filter: &nexus::EventFilter, _o: &Observer, _limit: usize) -> Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD);
+        Ok(nexus::provider::EventPage { events: vec![], next_cursor: through.unwrap_or(0), frontier: self.get_frontier("world")? })
+    }
+}
+
+/// One decision cycle under the composition, where the world refuses every intent at admission (a receipt
+/// `rejected`, as for a command it does not know) and its tick commits all the same: the step's targets.
+fn refused_at_admission(k: &mut AnimusKernel, tick: i64) -> Option<String> {
+    let tx = format!("tx:{tick}");
+    let intents = DecisionCollector::collect_decisions(k, &tx, tick, &Quiet, &Observer::unrestricted("animus"), 100).unwrap();
+    DecisionCollector::commit_decisions(k, &tx).unwrap();
+    for i in &intents {
+        let mut receipt = Receipt::new(&i.operation_id, Status::Rejected);
+        receipt.code = Some(ErrorCode::InvalidSchema);
+        receipt.message = "unknown command".into();
+        DecisionCollector::apply_outcome(k, &receipt).unwrap();
+    }
+    assert!(intents.len() <= 1, "one outstanding intent per actor: {:?}", intents);
+    intents.first().and_then(|i| i.parameters.get("target")).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Spec 11.2: "Validating --> Rejected"; spec 10.3: "Replan after an invalid action ... or a failed outcome"; spec
+/// 13: action completion is a decision event. An action the world refuses at admission is a failed outcome for its
+/// step: the step cools down under its own name, the plan is made again without it, and the actor tries the other
+/// target and then waits as it does after a failure. Before: the refusal cooled nothing, the plan stood, and the
+/// same action went out on every tick while the goal stood.
+#[test]
+fn a_rejected_receipt_cools_the_step_down_like_a_failed_outcome() {
+    let mut k = kernel(3);
+    let tried: Vec<Option<String>> = (1..=6).map(|t| refused_at_admission(&mut k, t)).collect();
+    let a = Some("place:a".to_string());
+    let b = Some("place:b".to_string());
+    // a refused at 1 (cooling until 4), b at 2 (until 5), nothing at 3, a again at 4, b at 5, nothing at 6: as after
+    // failures.
+    assert_eq!(tried, vec![a.clone(), b.clone(), None, a, b, None], "{:?}", k.failure_cooldowns);
+    let cooldowns: Vec<(i64, String, String)> = k.filter_events(Some("agent:1"), Some(event::ACTION_COOLDOWN)).iter().map(|e| (e.tick, e.correlation_id.clone(), e.reason_code.clone())).collect();
+    assert_eq!(
+        cooldowns,
+        vec![(1, "action:calm?target=place:a".to_string(), "REJECTED".to_string()), (2, "action:calm?target=place:b".to_string(), "REJECTED".to_string()), (4, "action:calm?target=place:a".to_string(), "REJECTED".to_string()), (5, "action:calm?target=place:b".to_string(), "REJECTED".to_string())],
+        "each refusal cools the step it was for, and says so"
+    );
+    assert!(k.intents.values().all(|i| i.status == IntentStatus::Rejected), "every intent stands as rejected");
+    assert_eq!(k.intents.len(), 4, "and only the refused ones were ever issued: none was repeated on a tick it was cooling");
 }
 
 #[test]

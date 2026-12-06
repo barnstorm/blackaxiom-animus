@@ -34,8 +34,9 @@ pub struct KernelConfig {
     pub max_queue_depth: usize,
     pub min_fidelity_residence_ticks: Tick,
     pub goal_hysteresis: i64,
-    /// Spec 9 (failure cooldowns) and 10.3: after an action fails, the agent does not choose that same grounded
-    /// action (the same action on the same targets) again for this many ticks. 0 disables it.
+    /// Spec 9 (failure cooldowns) and 10.3: after an action fails, or the world refuses it at admission (a
+    /// `rejected` receipt), the agent does not choose that same grounded action (the same action on the same
+    /// targets) again for this many ticks. 0 disables it.
     pub failure_cooldown_ticks: Tick,
 }
 
@@ -2529,13 +2530,18 @@ impl AnimusKernel {
             }
         }
         let step = if outcome.status.is_terminal() { self.intent_steps.remove(&outcome.intent_id) } else { None };
-        if outcome.status == IntentStatus::Failed {
+        // A failed outcome, and a refusal at admission (spec 11.2: `Validating --> Rejected`, as a receipt `rejected`
+        // says it), are a failed outcome for the step (spec 10.3: replan after an invalid action; spec 13: action
+        // completion is a decision event): the step cools down, so the plan is made again without it and the actor
+        // tries something else instead of sending what the owner refused on every tick.
+        if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) {
             let action_id = crate::motivation::split_grounded(step.as_deref().unwrap_or("")).0;
             let ticks = self.action_failure_cooldowns.get(&action_id).copied().unwrap_or(self.cfg.failure_cooldown_ticks);
             if let Some(step) = step.filter(|_| ticks > 0) {
                 let until = self.tick + ticks;
                 self.failure_cooldowns.insert((agent_id.clone(), step.clone()), until);
-                self.record_event(&agent_id, event::ACTION_COOLDOWN, &step, "FAILED");
+                let reason = if outcome.status == IntentStatus::Failed { "FAILED" } else { "REJECTED" };
+                self.record_event(&agent_id, event::ACTION_COOLDOWN, &step, reason);
             }
         }
         if outcome.status == IntentStatus::Committed {
@@ -2562,7 +2568,7 @@ impl AnimusKernel {
                     a.location = Some(loc.into());
                 }
             }
-        } else if outcome.status == IntentStatus::Failed {
+        } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) {
             if let Some(plan) = self.plans.get_mut(&agent_id) {
                 plan.valid = false;
             }
