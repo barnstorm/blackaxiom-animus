@@ -373,6 +373,12 @@ struct CycleState {
     next_intent_seq: u64,
     next_sched_token: u64,
     next_activity_seq: u64,
+    goal_temporal_constraints: BTreeMap<String, crate::motivation::TemporalConstraint>,
+    agent_goal_temporal_constraints: BTreeMap<(String, String), crate::motivation::TemporalConstraint>,
+    resource_capacities: BTreeMap<String, usize>,
+    scope_capacities: BTreeMap<String, usize>,
+    active_reservations: BTreeMap<String, Vec<(String, String)>>,
+    next_reservation_seq: u64,
 }
 
 macro_rules! cycle_fields {
@@ -385,7 +391,9 @@ macro_rules! cycle_fields {
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
             contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
             belief_receipt_order, goal_receipts, goal_receipt_order, resync_count, backpressure_rejections,
-            next_intent_seq, next_sched_token, next_activity_seq,)
+            next_intent_seq, next_sched_token, next_activity_seq,
+            goal_temporal_constraints, agent_goal_temporal_constraints, resource_capacities,
+            scope_capacities, active_reservations, next_reservation_seq,)
     };
 }
 
@@ -570,6 +578,17 @@ pub struct AnimusKernel {
     next_intent_seq: u64,
     next_sched_token: u64,
     next_activity_seq: u64,
+    /// Optional temporal constraints (deadline / execution window) per goal id (AN-06).
+    pub goal_temporal_constraints: BTreeMap<String, crate::motivation::TemporalConstraint>,
+    /// Optional per-agent overrides of goal temporal constraints (AN-06).
+    pub agent_goal_temporal_constraints: BTreeMap<(String, String), crate::motivation::TemporalConstraint>,
+    /// Shared resource concurrency capacities (`resource_key -> max concurrent holders`, AN-06.T3).
+    pub resource_capacities: BTreeMap<String, usize>,
+    /// Execution conflict-scope concurrency capacities (`conflict_scope -> max concurrent active activities`, AN-06.T3).
+    pub scope_capacities: BTreeMap<String, usize>,
+    /// Active reservations held per resource key: `resource_key -> Vec<(owner_ref, reservation_id)>`.
+    pub active_reservations: BTreeMap<String, Vec<(String, String)>>,
+    next_reservation_seq: u64,
 }
 
 impl AnimusKernel {
@@ -654,7 +673,122 @@ impl AnimusKernel {
             next_intent_seq: 1,
             next_sched_token: 1,
             next_activity_seq: 1,
+            goal_temporal_constraints: BTreeMap::new(),
+            agent_goal_temporal_constraints: BTreeMap::new(),
+            resource_capacities: BTreeMap::new(),
+            scope_capacities: BTreeMap::new(),
+            active_reservations: BTreeMap::new(),
+            next_reservation_seq: 1,
         }
+    }
+
+    // ---------------------------------------------------------------- Temporal constraints & reservations (AN-06)
+
+    /// Sets an execution window / deadline constraint for a goal across all agents (AN-06.T1).
+    pub fn set_goal_temporal(&mut self, goal_id: &str, constraint: crate::motivation::TemporalConstraint) {
+        self.goal_temporal_constraints.insert(goal_id.into(), constraint);
+    }
+
+    /// Sets an execution window / deadline constraint for a specific agent's goal (AN-06.T1).
+    pub fn set_agent_goal_temporal(&mut self, agent_id: &str, goal_id: &str, constraint: crate::motivation::TemporalConstraint) {
+        self.agent_goal_temporal_constraints.insert((agent_id.into(), goal_id.into()), constraint);
+    }
+
+    /// Resolves the active temporal constraint for `(agent_id, goal_id)`, preferring per-agent overrides.
+    pub fn temporal_constraint_for(&self, agent_id: &str, goal_id: &str) -> Option<crate::motivation::TemporalConstraint> {
+        self.agent_goal_temporal_constraints
+            .get(&(agent_id.into(), goal_id.into()))
+            .copied()
+            .or_else(|| self.goal_temporal_constraints.get(goal_id).copied())
+    }
+
+    /// Reports a change in a temporal dependency (deadline moved, execution window changed), invalidating
+    /// affected plans and waking affected agents for immediate reevaluation (AN-06.T3).
+    pub fn report_temporal_change(&mut self, goal_or_agent: &str, new_constraint: crate::motivation::TemporalConstraint) {
+        let now = self.tick;
+        let is_agent = self.agents.contains_key(goal_or_agent);
+        if !is_agent {
+            self.goal_temporal_constraints.insert(goal_or_agent.into(), new_constraint);
+        } else if let Some(g) = self.agents.get(goal_or_agent).and_then(|a| a.current_goal.clone()) {
+            self.agent_goal_temporal_constraints.insert((goal_or_agent.into(), g), new_constraint);
+        }
+        let affected: Vec<String> = self
+            .plans
+            .iter()
+            .filter(|(aid, p)| aid.as_str() == goal_or_agent || p.goal_id == goal_or_agent)
+            .map(|(aid, _)| aid.clone())
+            .collect();
+        for aid in affected {
+            if let Some(p) = self.plans.get_mut(&aid) {
+                p.valid = false;
+            }
+            if let Some(a) = self.agents.get_mut(&aid) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            self.record_event(&aid, event::TEMPORAL_CHANGED, goal_or_agent, "WINDOW_CHANGED");
+        }
+    }
+
+    /// Reports an execution delay for an agent, invalidating its active plan and waking it for reevaluation (AN-06.T3).
+    pub fn report_action_delay(&mut self, agent_id: &str, _extra_ticks: Tick) {
+        let now = self.tick;
+        if let Some(p) = self.plans.get_mut(agent_id) {
+            p.valid = false;
+        }
+        if let Some(a) = self.agents.get_mut(agent_id) {
+            a.next_decision_tick = a.next_decision_tick.min(now);
+        }
+        self.record_event(agent_id, event::TEMPORAL_CHANGED, agent_id, "DELAY_REPORTED");
+    }
+
+    /// Atomically acquires required resource reservations in stable sorted order (spec 11.3, AN-06.T3).
+    /// Rolls back all reservations in the bundle if any resource exceeds its configured capacity.
+    pub(crate) fn acquire_reservations(&mut self, owner_ref: &str, resources: &[String], params: &Value) -> Result<Vec<String>> {
+        let mut resolved: Vec<String> = resources
+            .iter()
+            .map(|r| {
+                let mut key = r.clone();
+                if let Some(m) = params.as_map() {
+                    for (k, v) in m {
+                        if let Some(s) = v.as_str() {
+                            key = key.replace(&format!("{{{k}}}"), s);
+                        }
+                    }
+                }
+                key
+            })
+            .collect();
+        resolved.sort();
+        resolved.dedup();
+
+        // Check all capacities before committing any reservation (atomic bundle, spec 11.3).
+        for res in &resolved {
+            if let Some(&cap) = self.resource_capacities.get(res) {
+                let held = self.active_reservations.get(res).map_or(0, Vec::len);
+                if held >= cap {
+                    return Err(NexusError::new(
+                        ErrorCode::WorkLimitReached,
+                        format!("resource {res} is at capacity {cap}"),
+                    ));
+                }
+            }
+        }
+        let mut ids = Vec::with_capacity(resolved.len());
+        for res in resolved {
+            let rid = format!("res.{}", self.next_reservation_seq);
+            self.next_reservation_seq += 1;
+            self.active_reservations.entry(res).or_default().push((owner_ref.to_string(), rid.clone()));
+            ids.push(rid);
+        }
+        Ok(ids)
+    }
+
+    /// Releases all reservations held by `owner_ref` (intent, activity, or proposal).
+    pub fn release_reservations_for(&mut self, owner_ref: &str) {
+        for holders in self.active_reservations.values_mut() {
+            holders.retain(|(owner, _)| owner != owner_ref);
+        }
+        self.active_reservations.retain(|_, v| !v.is_empty());
     }
 
     // ---------------------------------------------------------------- Addendum 01: Activities & Routines (A4)
@@ -678,6 +812,19 @@ impl AnimusKernel {
             }
         } else if !self.activity_defs.is_empty() {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("{} is not an activity definition of this package", activity.definition_id)));
+        }
+        if let Some(&cap) = self.scope_capacities.get(&activity.conflict_scope) {
+            let active_in_scope = self
+                .activities
+                .values()
+                .filter(|a| a.conflict_scope == activity.conflict_scope && !a.status.is_terminal())
+                .count();
+            if active_in_scope >= cap {
+                return Err(NexusError::new(
+                    ErrorCode::WorkLimitReached,
+                    format!("conflict scope {} is at capacity {cap}", activity.conflict_scope),
+                ));
+            }
         }
         if activity.status == ActivityStatus::Proposed {
             activity.transition(ActivityStatus::Active)?;
@@ -2848,6 +2995,7 @@ impl AnimusKernel {
                 // The plan stage (spec 10.2): by the profile's provider when the subject resolves to one, and else the
                 // kernel's own search. A limit the search reached is reported, never dropped in silence (spec 10.2; spec
                 // 19): an action whose candidate set was cut, and a plan the search could not make, each in its own event.
+                let temporal = self.temporal_constraint_for(&aid, &goal.id);
                 let (plan_provider, plan_budget) = profile.as_ref().and_then(|p| p.plan.as_ref()).map_or((REFERENCE_PROVIDER, self.cfg.max_planning_expansions), |s| (s.provider.as_str(), s.budget));
                 let request = crate::decision::PlanRequest {
                     agent_id: aid.clone(),
@@ -2858,6 +3006,7 @@ impl AnimusKernel {
                     goal: goal.clone(),
                     actions: actions.clone(),
                     excluded: cooling,
+                    temporal,
                 };
                 let named = profile.as_ref().map(|_| plan_provider);
                 match self.plan_stage(profile.as_ref(), &request) {
@@ -2873,10 +3022,13 @@ impl AnimusKernel {
                                         let (action_id, _) = crate::motivation::split_grounded(step);
                                         actions.iter().any(|a| a.id == action_id)
                                     });
-                                if valid_plan {
+                                let temporally_feasible = temporal.map_or(true, |tc| tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions)));
+                                if valid_plan && temporally_feasible {
                                     self.plans.insert(aid.clone(), plan);
                                     let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
                                     self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                                } else if valid_plan {
+                                    self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "DEADLINE_EXCEEDED", named, work);
                                 } else {
                                     self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "INVALID_RESULT", named, work);
                                 }
@@ -2884,7 +3036,12 @@ impl AnimusKernel {
                             // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
                             Err(outcome) => {
                                 let verdict = crate::motivation::PlanVerdict::of(&Ok(Err(outcome)));
-                                self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, verdict.reason_code(), named, work);
+                                let reason = if temporal.is_some() && verdict == crate::motivation::PlanVerdict::ProvenInfeasible {
+                                    "INFEASIBLE_TEMPORAL"
+                                } else {
+                                    verdict.reason_code()
+                                };
+                                self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work);
                             }
                         }
                     }
@@ -2933,23 +3090,41 @@ impl AnimusKernel {
             if let Some(step) = offered {
                 // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
                 let (action_id, parameters) = crate::motivation::split_grounded(&step);
+                let action_def = actions.iter().find(|a| a.id == action_id).cloned();
+                let temporal = self.temporal_constraint_for(&aid, &goal.id);
                 let epoch = self.fidelity.leases.current(&aid).map_or(1, |l| l.epoch);
                 let seq = self.next_intent_seq;
+                let intent_id = format!("intent.{seq}");
+                // Spec 10.1, 11.3, AN-06.T3: acquire required reservations in stable order before dispatching.
+                let reservations = if let Some(req_res) = action_def.as_ref().map(|a| &a.required_reservations).filter(|r| !r.is_empty()) {
+                    match self.acquire_reservations(&intent_id, req_res, &parameters) {
+                        Ok(ids) => ids,
+                        Err(_) => {
+                            self.record_event(&aid, event::RESERVATION_CONFLICT, &action_id, "RESOURCE_BUSY");
+                            continue;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 self.next_intent_seq += 1;
+                let deadline_tick = temporal
+                    .and_then(|t| t.deadline_tick)
+                    .or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
                 let intent = ActionIntent {
-                    intent_id: format!("intent.{seq}"),
+                    intent_id: intent_id.clone(),
                     agent_id: aid.clone(),
                     action_type: action_id,
                     parameters,
                     requested_tick: now,
-                    deadline_tick: Some(now + 100),
+                    deadline_tick,
                     expected_revisions: BTreeMap::new(),
                     idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
                     execution_epoch: epoch,
                     status: IntentStatus::Proposed,
                     executor_id: self.fidelity.leases.current(&aid).map_or("executor:default".into(), |l| l.holder.clone()),
                     progress: 0,
-                    reservations: Vec::new(),
+                    reservations,
                 };
                 if self.cfg.deployment_mode == DeploymentMode::Observation {
                     // V-003: Observation mode emits proposals only, never dispatches mutations.
@@ -3079,6 +3254,7 @@ impl AnimusKernel {
         let agent_id = intent.agent_id.clone();
         let intent_parameters = intent.parameters.clone();
         if outcome.status.is_terminal() {
+            self.release_reservations_for(&outcome.intent_id);
             // Action completion is a decision event (spec 13).
             let now = self.tick;
             if let Some(a) = self.agents.get_mut(&agent_id) {

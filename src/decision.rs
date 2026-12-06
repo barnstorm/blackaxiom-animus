@@ -227,21 +227,26 @@ pub struct PlanRequest {
     pub actions: Vec<AgentActionDef>,
     /// The grounded actions the kernel leaves out of the plan: those cooling down after a failure (spec 9, 10.3).
     pub excluded: BTreeSet<String>,
+    /// Optional temporal constraint (execution window / deadline) that the planned sequence must satisfy (AN-06).
+    pub temporal: Option<crate::motivation::TemporalConstraint>,
 }
 
 impl PlanRequest {
     /// The request as data any host can read, with no kernel types.
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("agent_id", self.agent_id.as_str().into()),
-            ("tick", self.tick.into()),
-            ("budget", (self.budget as i64).into()),
-            ("agent", self.agent.to_value()),
-            ("beliefs", self.beliefs.to_value()),
-            ("goal", self.goal.to_value()),
-            ("actions", Value::List(self.actions.iter().map(AgentActionDef::to_value).collect())),
-            ("excluded", Value::List(self.excluded.iter().map(|s| s.as_str().into()).collect())),
-        ])
+        let mut m = BTreeMap::new();
+        m.insert("agent_id".into(), self.agent_id.as_str().into());
+        m.insert("tick".into(), self.tick.into());
+        m.insert("budget".into(), (self.budget as i64).into());
+        m.insert("agent".into(), self.agent.to_value());
+        m.insert("beliefs".into(), self.beliefs.to_value());
+        m.insert("goal".into(), self.goal.to_value());
+        m.insert("actions".into(), Value::List(self.actions.iter().map(AgentActionDef::to_value).collect()));
+        m.insert("excluded".into(), Value::List(self.excluded.iter().map(|s| s.as_str().into()).collect()));
+        if let Some(t) = self.temporal {
+            m.insert("temporal".into(), t.to_value());
+        }
+        Value::Map(m)
     }
 
     /// The input revision, as [`GoalRequest::revision`] gives it.
@@ -384,7 +389,16 @@ impl DecisionProvider for ReferenceProvider {
     /// The reference search ([`crate::motivation::plan_for_agent_counted`]) over what the request holds, reporting
     /// its expansions.
     fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome> {
-        let (result, cut, work) = crate::motivation::plan_for_agent_counted(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, request.budget)?;
+        let (result, cut, work) = crate::motivation::plan_for_agent_temporal(
+            &request.agent,
+            &request.beliefs,
+            &request.goal,
+            &request.actions,
+            &request.excluded,
+            request.budget,
+            request.tick,
+            request.temporal,
+        )?;
         Ok(PlanOutcome { result, cut, work: Some(work) })
     }
 }

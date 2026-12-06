@@ -547,3 +547,176 @@ pub fn plan_for_agent_counted(
     };
     Ok((result, cut, work))
 }
+
+/// Optional execution window and deadline constraint on a goal or activity's action sequence (spec 10.1, 11.1; A4.1, A4.4; AN-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TemporalConstraint {
+    /// Earliest tick execution may begin.
+    pub earliest_tick: Option<Tick>,
+    /// Latest tick by which the full action sequence must complete.
+    pub deadline_tick: Option<Tick>,
+}
+
+impl TemporalConstraint {
+    /// True iff a sequence of cumulative duration `duration_ticks` starting at `start_tick` can finish
+    /// within the permitted window and before `deadline_tick`.
+    pub fn feasible(self, start_tick: Tick, duration_ticks: Tick) -> bool {
+        let dur = duration_ticks.max(0);
+        if let (Some(e), Some(d)) = (self.earliest_tick, self.deadline_tick) {
+            if e > d {
+                return false;
+            }
+        }
+        let eff_start = self.earliest_tick.map_or(start_tick, |e| start_tick.max(e));
+        if let Some(deadline) = self.deadline_tick {
+            if start_tick > deadline {
+                return false;
+            }
+            eff_start.saturating_add(dur) <= deadline
+        } else {
+            true
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("earliest_tick", self.earliest_tick.map_or(Value::Null, Value::from)),
+            ("deadline_tick", self.deadline_tick.map_or(Value::Null, Value::from)),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        Some(TemporalConstraint {
+            earliest_tick: v.get("earliest_tick").and_then(Value::as_int),
+            deadline_tick: v.get("deadline_tick").and_then(Value::as_int),
+        })
+    }
+}
+
+/// Cumulative `duration_ticks` of a grounded action sequence (spec 10.1).
+pub fn plan_duration(steps: &[String], actions: &[AgentActionDef]) -> Tick {
+    steps
+        .iter()
+        .map(|s| {
+            let (id, _) = split_grounded(s);
+            actions.iter().find(|a| a.id == id).map_or(0, |a| a.duration_ticks.max(0))
+        })
+        .fold(0i64, |acc, d| acc.saturating_add(d))
+}
+
+/// Plans with optional temporal feasibility constraints (spec 10.1, 10.2; AN-06.T1): prunes any action sequence
+/// whose cumulative `duration_ticks` cannot finish within `[earliest_tick, deadline_tick]`, selecting a feasible
+/// alternative when one exists and returning `ProvenInfeasible` when none fits.
+pub fn plan_for_agent_temporal(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    goal: &GoalDef,
+    actions: &[AgentActionDef],
+    excluded: &BTreeSet<String>,
+    max_expansions: u64,
+    start_tick: Tick,
+    temporal: Option<TemporalConstraint>,
+) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>, u64)> {
+    let Some(tc) = temporal else {
+        return plan_for_agent_counted(agent, beliefs, goal, actions, excluded, max_expansions);
+    };
+    let mut initial = beliefs.to_symbolic_state();
+    if let Some(loc) = &agent.location {
+        initial.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
+    }
+    let mut cut: Vec<String> = Vec::new();
+    let mut durations: std::collections::BTreeMap<String, Tick> = std::collections::BTreeMap::new();
+    let eligible_actions: Vec<GoapAction> = actions
+        .iter()
+        .filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c)))
+        .flat_map(|a| {
+            let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
+            let dur = a.duration_ticks.max(0);
+            let (grounded, truncated) = a.ground_at(beliefs, agent.location.as_deref());
+            if truncated {
+                cut.push(a.id.clone());
+            }
+            grounded.into_iter().enumerate().map(move |(i, mut g)| {
+                g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
+                (g, dur)
+            })
+        })
+        .filter(|(g, _)| !excluded.contains(&g.id))
+        .map(|(g, dur)| {
+            durations.insert(g.id.clone(), dur);
+            g
+        })
+        .collect();
+
+    if !tc.feasible(start_tick, 0) {
+        return Ok((Err(GoapOutcome::ProvenInfeasible { expansions: 0 }), cut, 0));
+    }
+
+    // Uniform-cost search pruning any branch whose cumulative duration violates `tc`.
+    let mut sorted_actions = eligible_actions.clone();
+    sorted_actions.sort_by(|a, b| a.id.cmp(&b.id));
+    for a in &sorted_actions {
+        if a.cost < 0 {
+            return Err(nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("GOAP action {} has negative cost {}", a.id, a.cost)));
+        }
+    }
+
+    let mut open: BTreeSet<(i64, Tick, Vec<String>, crate::reference::GoapState)> = BTreeSet::new();
+    let mut best_g: std::collections::BTreeMap<(crate::reference::GoapState, Tick), i64> = std::collections::BTreeMap::new();
+    open.insert((0, 0, Vec::new(), initial.clone()));
+    best_g.insert((initial, 0), 0);
+
+    let mut expansions = 0u64;
+    let outcome = loop {
+        if expansions >= max_expansions {
+            break GoapOutcome::BudgetExhausted { expansions };
+        }
+        let Some((g, elapsed, path, state)) = open.pop_first() else {
+            break GoapOutcome::ProvenInfeasible { expansions };
+        };
+        if best_g.get(&(state.clone(), elapsed)).map_or(false, |&bg| g > bg) {
+            continue;
+        }
+        expansions += 1;
+        if goal.desired_state.iter().all(|(k, v)| state.get(k) == Some(v)) {
+            break GoapOutcome::Solved { plan: path, cost: g, expansions };
+        }
+        for act in &sorted_actions {
+            if !act.applicable(&state) {
+                continue;
+            }
+            let dur = durations.get(&act.id).copied().unwrap_or(0);
+            let next_elapsed = elapsed.saturating_add(dur);
+            if !tc.feasible(start_tick, next_elapsed) {
+                continue;
+            }
+            let next = act.apply(&state);
+            let ng = g + act.cost;
+            let key = (next.clone(), next_elapsed);
+            if best_g.get(&key).map_or(true, |&bg| ng < bg) {
+                best_g.insert(key, ng);
+                let mut np = path.clone();
+                np.push(act.id.clone());
+                open.insert((ng, next_elapsed, np, next));
+            }
+        }
+    };
+
+    let work = match &outcome {
+        GoapOutcome::Solved { expansions, .. } | GoapOutcome::ProvenInfeasible { expansions } | GoapOutcome::BudgetExhausted { expansions } => *expansions,
+    };
+    let result = match outcome {
+        GoapOutcome::Solved { plan, cost, .. } => {
+            let cost = cost / RANK_SCALE;
+            let mut deps = BTreeSet::new();
+            for step in &plan {
+                if let Some(g) = eligible_actions.iter().find(|a| &a.id == step) {
+                    deps.extend(g.preconditions.keys().cloned());
+                }
+            }
+            Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true })
+        }
+        other => Err(other),
+    };
+    Ok((result, cut, work))
+}

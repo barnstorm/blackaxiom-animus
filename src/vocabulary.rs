@@ -86,6 +86,8 @@ kernel_events! {
     PROVIDER_RESYNCHRONIZED = "provider.resynchronized", "provider stream, old cursor -> new cursor";
     ASSIGNMENT_REJECTED = "assignment.rejected", "assignment";
     COLLECTIVE_ESCALATED = "collective.escalated", "collective";
+    RESERVATION_CONFLICT = "reservation.conflict", "resource";
+    TEMPORAL_CHANGED = "temporal.changed", "goal or agent";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.
