@@ -225,16 +225,15 @@ fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>) {
 /// V-006, second sentence (spec 10.2: "Use A* or uniform-cost search. Use nonnegative transition costs. Use an
 /// admissible heuristic when optimality is required. Use a zero heuristic as the reference admissible heuristic.").
 /// The reference planner finds a minimum-cost plan on seeded bounded problems and on a hand-written case, against
-/// a brute-force reference search: the same cost, or the same disposition when no plan exists.
+/// a brute-force reference search: the same cost, or the same disposition when no plan exists, through the raw
+/// search and through the kernel's own planning call.
 ///
-/// It fails, and is kept ignored: the search's heuristic is a count of the unsatisfied goal facts
-/// (src/reference.rs, `heuristic`), which overestimates the remaining cost when one action takes two or more
-/// goal facts, so the search stops at the costlier plan that takes them all at once (7 of these 1001 problems,
-/// the hand-written case among them). The planner is a frozen reference piece: D4 (a) keeps it as it is until the
-/// owner rules, with the list of what depends on it. A zero heuristic (spec 10.2: "Use a zero heuristic as the
-/// reference admissible heuristic") is the change that would make this pass; it is not made here.
+/// The search's heuristic is zero, the reference admissible heuristic the specification names (src/reference.rs,
+/// `heuristic`), so the search is uniform-cost by action cost. It was a count of the unsatisfied goal facts,
+/// which overestimates the remaining cost when one action takes two or more goal facts, and the search stopped at
+/// the costlier plan that took them all at once: 7 of these 1001 problems, the hand-written case among them
+/// (`reference Some(2), plan_goap Solved { plan: ["direct"], cost: 3 }`).
 #[test]
-#[ignore = "D4 (a): the planner is a frozen reference piece; V-006 and OR-01.T3; the owner rules (tw 615)"]
 fn v006_the_reference_planner_returns_a_minimum_cost_plan() {
     // The hand-written case: goal {a, b, c}; setup (1) makes ready; triple (1, needs ready) gives a, b, c;
     // direct (3) gives a, b, c. The minimum is [setup, triple] at 2.
