@@ -3240,9 +3240,52 @@ impl AnimusKernel {
         Ok(id)
     }
 
-    /// Applies an authoritative terminal outcome idempotently (V-009).
+    /// Applies an authoritative terminal outcome idempotently (V-009), rejecting stale executor outcomes
+    /// when the intent's executor/epoch has been fenced by a newer lease (AN-10.T3).
     /// Returns `Ok(true)` if applied, `Ok(false)` if already applied (duplicate delivery ignored).
     pub fn apply_outcome(&mut self, outcome: ActionOutcome) -> Result<bool> {
+        if self.applied_outcomes.contains(&outcome.outcome_id) {
+            return Ok(false);
+        }
+        if let Some(intent) = self.intents.get(&outcome.intent_id) {
+            if self.fidelity.leases.current(&intent.agent_id).is_some()
+                && self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch).is_err()
+            {
+                let agent_id = intent.agent_id.clone();
+                let exec_id = intent.executor_id.clone();
+                let epoch = intent.execution_epoch;
+                self.record_event(&agent_id, event::OUTCOME_REJECTED, &outcome.intent_id, "STALE_EPOCH");
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("stale executor outcome for intent {} (executor {} epoch {})", outcome.intent_id, exec_id, epoch),
+                ));
+            }
+        }
+        self.apply_outcome_unchecked(outcome)
+    }
+
+    /// Applies an authoritative terminal outcome explicitly tagged with the reporting `executor_id` and
+    /// `execution_epoch`, rejecting stale or unauthorized executors before mutating any state (AN-10.T3).
+    pub fn apply_outcome_from(&mut self, outcome: ActionOutcome, executor_id: &str, execution_epoch: u64) -> Result<bool> {
+        if self.applied_outcomes.contains(&outcome.outcome_id) {
+            return Ok(false);
+        }
+        if let Some(intent) = self.intents.get(&outcome.intent_id) {
+            if self.fidelity.leases.current(&intent.agent_id).is_some()
+                && self.fidelity.validate_epoch(&intent.agent_id, executor_id, execution_epoch).is_err()
+            {
+                let agent_id = intent.agent_id.clone();
+                self.record_event(&agent_id, event::OUTCOME_REJECTED, &outcome.intent_id, "STALE_EPOCH");
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("stale executor outcome for intent {} (executor {} epoch {})", outcome.intent_id, executor_id, execution_epoch),
+                ));
+            }
+        }
+        self.apply_outcome_unchecked(outcome)
+    }
+
+    fn apply_outcome_unchecked(&mut self, outcome: ActionOutcome) -> Result<bool> {
         if !self.applied_outcomes.insert(outcome.outcome_id.clone()) {
             return Ok(false);
         }

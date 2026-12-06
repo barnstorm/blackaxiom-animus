@@ -88,6 +88,7 @@ kernel_events! {
     COLLECTIVE_ESCALATED = "collective.escalated", "collective";
     RESERVATION_CONFLICT = "reservation.conflict", "resource";
     TEMPORAL_CHANGED = "temporal.changed", "goal or agent";
+    OUTCOME_REJECTED = "outcome.rejected", "intent";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.

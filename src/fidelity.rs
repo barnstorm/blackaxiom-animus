@@ -4,7 +4,40 @@
 use crate::types::{AgentRecord, FidelityProfile};
 use nexus::provider::{Lease, LeaseManager};
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Policy governing whether cohort expansion restores exact per-member allocations or performs
+/// seeded statistical redistribution (addendum A10; BA-CAR-001 AN-10.T4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregationPolicy {
+    /// Safe default: retain and restore exact per-member allocations across contraction/expansion.
+    ExactPreservation,
+    /// Explicitly permits seeded Euclidean redistribution of conserved totals across unprotected members.
+    StatisticalRedistribution,
+}
+
+impl Default for AggregationPolicy {
+    fn default() -> Self {
+        AggregationPolicy::ExactPreservation
+    }
+}
+
+impl AggregationPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AggregationPolicy::ExactPreservation => "exact_preservation",
+            AggregationPolicy::StatisticalRedistribution => "statistical_redistribution",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "exact_preservation" => Some(AggregationPolicy::ExactPreservation),
+            "statistical_redistribution" => Some(AggregationPolicy::StatisticalRedistribution),
+            _ => None,
+        }
+    }
+}
 
 /// Resumable action checkpoint transferred during a fidelity transition (spec 12.2, V-011).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,24 +54,55 @@ pub struct FidelityCheckpoint {
 }
 
 /// Aggregate cohort preserving identities, obligations, and conserved quantities during
-/// contraction and seeded deterministic expansion (spec 12.2, V-013).
+/// contraction and seeded deterministic expansion (spec 12.2, V-013; A10; AN-10).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateCohort {
     pub cohort_id: String,
     pub member_ids: Vec<String>,
     pub conserved_totals: BTreeMap<String, i64>,
     pub member_obligations: BTreeMap<String, Vec<String>>,
+    /// Reconstruction policy (AN-10.T4): defaults to `ExactPreservation`.
+    pub policy: AggregationPolicy,
+    /// Protected subjects excluded from lossy redistribution (AN-10.T2).
+    pub protected_members: BTreeSet<String>,
+    /// Exact per-member allocations retained for `ExactPreservation` cohorts and for all `protected_members`.
+    pub retained_allocations: BTreeMap<String, BTreeMap<String, i64>>,
+    /// Individual attributes retained for protected subjects across contraction/expansion cycles (AN-10.T2).
+    pub protected_attributes: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl AggregateCohort {
-    /// Contracts individual agent resource ledgers into an aggregate cohort without losing any quantity.
+    /// Contracts individual agent resource ledgers into an aggregate cohort using the safe default
+    /// `AggregationPolicy::ExactPreservation` (no lossy redistribution unless explicitly configured).
     pub fn contract(
         cohort_id: &str,
         members: &[(String, BTreeMap<String, i64>, Vec<String>)],
     ) -> Self {
+        Self::contract_with_policy(cohort_id, members, AggregationPolicy::ExactPreservation)
+    }
+
+    /// Contracts individual agent resource ledgers under an explicit [`AggregationPolicy`] (AN-10.T4).
+    pub fn contract_with_policy(
+        cohort_id: &str,
+        members: &[(String, BTreeMap<String, i64>, Vec<String>)],
+        policy: AggregationPolicy,
+    ) -> Self {
+        Self::contract_with_protected(cohort_id, members, policy, BTreeSet::new(), BTreeMap::new())
+    }
+
+    /// Contracts individual agent resource ledgers with explicit [`AggregationPolicy`] and protected subjects
+    /// whose individual attributes, ownership, and obligations are retained losslessly (AN-10.T2, AN-10.T4).
+    pub fn contract_with_protected(
+        cohort_id: &str,
+        members: &[(String, BTreeMap<String, i64>, Vec<String>)],
+        policy: AggregationPolicy,
+        protected_members: BTreeSet<String>,
+        protected_attributes: BTreeMap<String, BTreeMap<String, Value>>,
+    ) -> Self {
         let mut member_ids = Vec::new();
         let mut conserved_totals: BTreeMap<String, i64> = BTreeMap::new();
         let mut member_obligations: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut retained_allocations: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
         for (id, resources, obligations) in members {
             member_ids.push(id.clone());
             for (r, q) in resources {
@@ -47,26 +111,97 @@ impl AggregateCohort {
             if !obligations.is_empty() {
                 member_obligations.insert(id.clone(), obligations.clone());
             }
+            if policy == AggregationPolicy::ExactPreservation || protected_members.contains(id) {
+                retained_allocations.insert(id.clone(), resources.clone());
+            }
         }
         member_ids.sort();
-        AggregateCohort { cohort_id: cohort_id.into(), member_ids, conserved_totals, member_obligations }
+        AggregateCohort {
+            cohort_id: cohort_id.into(),
+            member_ids,
+            conserved_totals,
+            member_obligations,
+            policy,
+            protected_members,
+            retained_allocations,
+            protected_attributes,
+        }
     }
 
-    /// The ledger as a snapshot writes it (spec 17; A12: identities and committed obligations are kept across a save).
+    /// The ledger as a snapshot writes it (spec 17; A12: identities, obligations, policy, protected state, and exact allocations).
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("cohort_id", self.cohort_id.as_str().into()),
-            ("member_ids", Value::List(self.member_ids.iter().map(|s| s.as_str().into()).collect())),
-            ("conserved_totals", Value::Map(self.conserved_totals.iter().map(|(r, q)| (r.clone(), (*q).into())).collect())),
-            (
-                "member_obligations",
-                Value::Map(self.member_obligations.iter().map(|(id, obligations)| (id.clone(), Value::List(obligations.iter().map(|s| s.as_str().into()).collect()))).collect()),
-            ),
-        ])
+        let mut m = BTreeMap::new();
+        m.insert("cohort_id".into(), self.cohort_id.as_str().into());
+        m.insert("member_ids".into(), Value::List(self.member_ids.iter().map(|s| s.as_str().into()).collect()));
+        m.insert("conserved_totals".into(), Value::Map(self.conserved_totals.iter().map(|(r, q)| (r.clone(), (*q).into())).collect()));
+        m.insert(
+            "member_obligations".into(),
+            Value::Map(self.member_obligations.iter().map(|(id, obligations)| (id.clone(), Value::List(obligations.iter().map(|s| s.as_str().into()).collect()))).collect()),
+        );
+        m.insert("policy".into(), self.policy.as_str().into());
+        if !self.protected_members.is_empty() {
+            m.insert("protected_members".into(), Value::List(self.protected_members.iter().map(|s| s.as_str().into()).collect()));
+        }
+        if !self.retained_allocations.is_empty() {
+            m.insert(
+                "retained_allocations".into(),
+                Value::Map(
+                    self.retained_allocations
+                        .iter()
+                        .map(|(id, alloc)| (id.clone(), Value::Map(alloc.iter().map(|(r, q)| (r.clone(), (*q).into())).collect())))
+                        .collect(),
+                ),
+            );
+        }
+        if !self.protected_attributes.is_empty() {
+            m.insert(
+                "protected_attributes".into(),
+                Value::Map(
+                    self.protected_attributes
+                        .iter()
+                        .map(|(id, attrs)| (id.clone(), Value::Map(attrs.clone())))
+                        .collect(),
+                ),
+            );
+        }
+        Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Option<Self> {
         let strings = |k: &str| v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let retained_allocations: BTreeMap<String, BTreeMap<String, i64>> = v
+            .get("retained_allocations")
+            .and_then(Value::as_map)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(id, av)| {
+                        let alloc = av.as_map()?.iter().filter_map(|(r, q)| q.as_int().map(|q| (r.clone(), q))).collect();
+                        Some((id.clone(), alloc))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let policy = v
+            .get("policy")
+            .and_then(Value::as_str)
+            .and_then(AggregationPolicy::parse)
+            .unwrap_or_else(|| {
+                if retained_allocations.is_empty() {
+                    AggregationPolicy::StatisticalRedistribution
+                } else {
+                    AggregationPolicy::ExactPreservation
+                }
+            });
+        let protected_members: BTreeSet<String> = v
+            .get("protected_members")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let protected_attributes: BTreeMap<String, BTreeMap<String, Value>> = v
+            .get("protected_attributes")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, av)| Some((id.clone(), av.as_map()?.clone()))).collect())
+            .unwrap_or_default();
         Some(AggregateCohort {
             cohort_id: v.get("cohort_id")?.as_str()?.to_string(),
             member_ids: strings("member_ids"),
@@ -76,13 +211,19 @@ impl AggregateCohort {
                 .and_then(Value::as_map)
                 .map(|m| m.iter().filter_map(|(id, l)| l.as_list().map(|l| (id.clone(), l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))).collect())
                 .unwrap_or_default(),
+            policy,
+            protected_members,
+            retained_allocations,
+            protected_attributes,
         })
     }
 
     /// Expands the cohort back into per-member allocations, conserving every declared quantity exactly (V-013).
+    /// Under `ExactPreservation`, restores retained per-member allocations without redistribution.
+    /// Under `StatisticalRedistribution`, preserves protected members' exact ownership and redistributes only
+    /// the remaining pool across unprotected members using seeded Euclidean division (AN-10.T2, AN-10.T4).
     pub fn expand(&self, seed: u64) -> Vec<(String, BTreeMap<String, i64>, Vec<String>)> {
-        let n = self.member_ids.len() as i64;
-        if n == 0 {
+        if self.member_ids.is_empty() {
             return Vec::new();
         }
         let mut out: Vec<(String, BTreeMap<String, i64>, Vec<String>)> = self
@@ -90,18 +231,50 @@ impl AggregateCohort {
             .iter()
             .map(|id| (id.clone(), BTreeMap::new(), self.member_obligations.get(id).cloned().unwrap_or_default()))
             .collect();
-        // Deterministic rotation offset derived from seed for remainder distribution.
-        let len = out.len();
+
+        if self.policy == AggregationPolicy::ExactPreservation && !self.retained_allocations.is_empty() {
+            for (id, alloc, _) in &mut out {
+                if let Some(exact) = self.retained_allocations.get(id) {
+                    *alloc = exact.clone();
+                } else {
+                    for res in self.conserved_totals.keys() {
+                        alloc.insert(res.clone(), 0);
+                    }
+                }
+            }
+            return out;
+        }
+
+        // StatisticalRedistribution: protected members keep their exact retained allocations;
+        // unprotected members share the remaining conserved pool via seeded Euclidean division.
+        let mut unprotected_indices: Vec<usize> = Vec::new();
+        for (idx, (id, alloc, _)) in out.iter_mut().enumerate() {
+            if self.protected_members.contains(id) {
+                if let Some(exact) = self.retained_allocations.get(id) {
+                    *alloc = exact.clone();
+                }
+            } else {
+                unprotected_indices.push(idx);
+            }
+        }
+        if unprotected_indices.is_empty() {
+            return out;
+        }
+        let ulen = unprotected_indices.len();
+        let n = ulen as i64;
         let offset = (seed % (n as u64)) as usize;
         for (res, &total) in &self.conserved_totals {
-            // Euclidean division: the remainder is never negative, so a signed total is shared out to sum to itself
-            // as a nonnegative one is (a truncating remainder went negative, and cast to usize it gave every member
-            // the extra unit).
-            let base = total.div_euclid(n);
-            let rem = total.rem_euclid(n) as usize;
-            for (idx, (_, alloc, _)) in out.iter_mut().enumerate() {
-                let extra = if (idx + len - offset) % len < rem { 1 } else { 0 };
-                alloc.insert(res.clone(), base + extra);
+            let protected_sum: i64 = self
+                .protected_members
+                .iter()
+                .filter_map(|id| self.retained_allocations.get(id).and_then(|m| m.get(res)))
+                .sum();
+            let pool = total - protected_sum;
+            let base = pool.div_euclid(n);
+            let rem = pool.rem_euclid(n) as usize;
+            for (pos, &member_idx) in unprotected_indices.iter().enumerate() {
+                let extra = if (pos + ulen - offset) % ulen < rem { 1 } else { 0 };
+                out[member_idx].1.insert(res.clone(), base + extra);
             }
         }
         out
