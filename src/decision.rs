@@ -11,6 +11,11 @@
 use nexus::{Tick, Value};
 use std::collections::BTreeMap;
 
+/// The name of the kernel's own decision provider (addendum A6: "Retain utility goal selection and finite GOAP as
+/// required reference mechanisms"): the reference goal selection and the reference planner. A decision profile
+/// names it for a stage when no host provider does, and it is never registered: it is always there.
+pub const REFERENCE_PROVIDER: &str = "reference";
+
 /// The actor's summaries of its dealings, as the world committed them: `<other>.<dimension>` -> value.
 pub type RelationshipSummaries = BTreeMap<String, i64>;
 

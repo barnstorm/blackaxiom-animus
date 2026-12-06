@@ -1,6 +1,6 @@
 //! ANIMUS: persistent autonomous agent middleware kernel.
 //!
-//! Depends only on `blackaxiom-nexus` and `blackaxiom-oracle`.
+//! Depends only on `blackaxiom-nexus` (decision D1 (a): the reference algorithms are its own copy).
 //! Never links to a game engine or internal world simulation (ARC-001, ARC-002).
 
 pub mod abi;
@@ -27,8 +27,8 @@ pub use agency::{
     RoutineDef,
 };
 pub use beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
-pub use content::{ActivityDefinition, AgentPackage, AgentSpec, ContentIssue, InitialBelief, RoutineSpec};
-pub use decision::{ActionCandidate, DecisionAnswer, DecisionPoint, DecisionRequest, GoalCandidate, RelationshipSummaries};
+pub use content::{ActivityDefinition, AgentPackage, AgentSpec, AmbiguousProfile, ContentIssue, DecisionProfile, InitialBelief, RoutineSpec, StageSetting};
+pub use decision::{ActionCandidate, DecisionAnswer, DecisionPoint, DecisionRequest, GoalCandidate, RelationshipSummaries, REFERENCE_PROVIDER};
 pub use reference::{plan_goap, GoapAction, GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator, UtilityRanking};
 pub use fidelity::{AggregateCohort, FidelityCheckpoint, FidelityManager};
 pub use life::{affordance_perception, CollectiveDef, FidelityPolicy, FidelityRule, ObservationDetail, ProfileSettings, DEFAULT_EXECUTOR};

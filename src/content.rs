@@ -7,7 +7,7 @@
 use crate::beliefs::{BeliefDecayRule, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use crate::kernel::{AnimusKernel, KernelConfig};
 use crate::motivation::{ActionParam, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityInput, UtilityTerm};
-use crate::types::AgentRecord;
+use crate::types::{AgentRecord, FidelityProfile};
 use nexus::message::{req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Value};
 use crate::reference::GoapState;
@@ -395,6 +395,9 @@ pub struct AgentPackage {
     pub activities: Vec<ActivityDefinition>,
     /// Recurring activities as content (addendum A4.4); written only when present.
     pub routines: Vec<RoutineSpec>,
+    /// Decision profiles (addendum A6.1, A9): which decision provider decides each stage for a subject, and its
+    /// work budget; written only when present.
+    pub decision_profiles: Vec<DecisionProfile>,
 }
 
 impl AgentPackage {
@@ -421,6 +424,7 @@ impl AgentPackage {
             activities: Vec::new(),
             routines: Vec::new(),
             collectives: Vec::new(),
+            decision_profiles: Vec::new(),
         }
     }
 
@@ -477,6 +481,9 @@ impl AgentPackage {
             }
             if !self.profile_overrides.is_empty() {
                 m.insert("profile_overrides".into(), Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect()));
+            }
+            if !self.decision_profiles.is_empty() {
+                m.insert("decision_profiles".into(), Value::List(self.decision_profiles.iter().map(DecisionProfile::to_value).collect()));
             }
         }
         v
@@ -541,6 +548,7 @@ impl AgentPackage {
             collectives: entries(section("collectives"), "collectives", crate::life::CollectiveDef::from_value)?,
             activities: entries(section("activities"), "activities", ActivityDefinition::from_value)?,
             routines: entries(section("routines"), "routines", RoutineSpec::from_value)?,
+            decision_profiles: entries(section("decision_profiles"), "decision_profiles", DecisionProfile::from_value)?,
             action_failure_cooldowns: v
                 .get("action_failure_cooldowns")
                 .and_then(Value::as_map)
@@ -744,6 +752,58 @@ impl AgentPackage {
                 issue(true, format!("profile_overrides/{agent}"), format!("names profile {profile}, which is not defined"));
             }
         }
+        // Decision profiles (A6.1): each names an agent and a fidelity profile the package has (an archetype or a
+        // group may come with a later agent: a warning), each stage names a provider and a budget of at least
+        // one, and no two bind one subject of the package alike.
+        let mut seen_profiles = BTreeSet::new();
+        for p in &self.decision_profiles {
+            if p.id.is_empty() {
+                issue(true, "decision_profiles".into(), "a profile has no identifier".into());
+            } else if !seen_profiles.insert(p.id.clone()) {
+                issue(true, format!("decision_profiles/{}", p.id), format!("{} is defined more than once", p.id));
+            }
+        }
+        for p in &self.decision_profiles {
+            let path = format!("decision_profiles/{}", p.id);
+            if let Some(a) = &p.agent {
+                if !self.agents.iter().any(|x| &x.id == a) {
+                    issue(true, format!("{path}/agent"), format!("names agent {a}, which is not defined"));
+                }
+            }
+            if let Some(f) = &p.fidelity {
+                if FidelityProfile::parse(f).is_none() {
+                    issue(true, format!("{path}/fidelity"), format!("names fidelity profile {f:?}, which is not one of embodied, individual, event_based or aggregate"));
+                }
+            }
+            if let Some(a) = &p.archetype {
+                if !self.agents.is_empty() && !self.agents.iter().any(|x| &x.archetype == a) {
+                    issue(false, format!("{path}/archetype"), format!("no agent has the archetype {a:?}, so nobody resolves to this profile yet"));
+                }
+            }
+            if let Some(g) = &p.group {
+                if !self.agents.is_empty() && !self.agents.iter().any(|x| x.memberships.contains(g)) {
+                    issue(false, format!("{path}/group"), format!("no agent is a member of {g:?}, so nobody resolves to this profile yet"));
+                }
+            }
+            if p.specificity() == 0 {
+                issue(false, path.clone(), "binds to nothing: name an archetype, an agent, a group or a fidelity profile".into());
+            }
+            for (stage, setting) in [("goal", &p.goal), ("plan", &p.plan)] {
+                if let Some(s) = setting {
+                    if s.provider.is_empty() {
+                        issue(true, format!("{path}/{stage}/provider"), "names no provider, so neither the kernel nor a host can answer this stage".into());
+                    }
+                    if s.budget < 1 {
+                        issue(true, format!("{path}/{stage}/budget"), "must be at least 1".into());
+                    }
+                }
+            }
+        }
+        for a in &self.agents {
+            if let Err(both) = DecisionProfile::resolve(&self.decision_profiles, &a.id, &a.archetype, &a.memberships, FidelityProfile::default().as_str()) {
+                issue(true, format!("decision_profiles/{}", both.first), format!("and {} both match {} alike: one binding must be the more specific", both.second, both.agent_id));
+            }
+        }
         for a in &self.agents {
             for (need, value) in &a.needs {
                 if !(0..=1000).contains(value) {
@@ -816,6 +876,7 @@ impl AgentPackage {
         kernel.collective_defs = self.collectives.clone();
         kernel.profiles = self.profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
         kernel.profile_overrides = self.profile_overrides.clone();
+        kernel.decision_profiles = self.decision_profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
         kernel.perception_rules.extend(self.perception_rules.iter().cloned());
         kernel.action_failure_cooldowns = self.action_failure_cooldowns.clone();
         // Activities as content (A4.1): the definitions gate which activities an actor may start.
@@ -861,6 +922,147 @@ impl AgentPackage {
         }
         kernel.start()?;
         Ok(kernel)
+    }
+}
+
+
+/// A decision profile (addendum A6.1; A9: "Define per-profile budgets for decision work"): for a subject's two
+/// decision stages, which decision provider answers and how much work the stage may spend. A stage is a goal
+/// selection or a plan, as the kernel has always decided them. `"reference"` ([`crate::decision::REFERENCE_PROVIDER`])
+/// names the kernel's own goal selection and planner; any other name is a host's, registered with the kernel
+/// under that name (AGENTS.md rule 1: the slot is the host's to fill, and ANIMUS links no decision library).
+///
+/// A profile binds by any of an archetype, an agent, a group (a membership of the agent's) and a fidelity profile,
+/// and every binding it sets must match. The binding with the greatest specificity wins ([`DecisionProfile::specificity]);
+/// two that match one subject alike are refused (A6.1: "Resolve each archetype to a profile; permit per-agent,
+/// per-group, and per-fidelity overrides. Reject ambiguous overrides."). A stage the profile leaves out is the
+/// reference's, with the kernel's own budget.
+///
+/// The profile is content: its identity and version are the package's (A12: "Save content and provider hashes"),
+/// and the profile a subject resolved to is read again after a restore from the agent's own record, not saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionProfile {
+    pub id: String,
+    pub version: u32,
+    pub archetype: Option<String>,
+    pub agent: Option<String>,
+    pub group: Option<String>,
+    pub fidelity: Option<String>,
+    pub goal: Option<StageSetting>,
+    pub plan: Option<StageSetting>,
+}
+
+impl Default for DecisionProfile {
+    fn default() -> Self {
+        DecisionProfile { id: String::new(), version: 1, archetype: None, agent: None, group: None, fidelity: None, goal: None, plan: None }
+    }
+}
+
+/// Two profiles match one subject with equal specificity (A6.1: "Reject ambiguous overrides"): the subject, and
+/// the two by id, in the order the profiles are listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmbiguousProfile {
+    pub agent_id: String,
+    pub first: String,
+    pub second: String,
+}
+
+impl DecisionProfile {
+    pub fn to_value(&self) -> Value {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("id".to_string(), self.id.as_str().into());
+        m.insert("version".to_string(), (self.version as i64).into());
+        for (key, binding) in [("archetype", &self.archetype), ("agent", &self.agent), ("group", &self.group), ("fidelity", &self.fidelity)] {
+            if let Some(b) = binding {
+                m.insert(key.to_string(), b.as_str().into());
+            }
+        }
+        for (key, stage) in [("goal", &self.goal), ("plan", &self.plan)] {
+            if let Some(s) = stage {
+                m.insert(key.to_string(), s.to_value());
+            }
+        }
+        Value::Map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let name = |key: &str| v.get(key).filter(|x| **x != Value::Null).and_then(Value::as_str).map(str::to_string);
+        let stage = |key: &str| match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(s) => Ok(Some(StageSetting { provider: req_str(s, "provider")?, budget: u64::try_from(req_int(s, "budget")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("{key}/budget must not be negative")))? })),
+        };
+        let version = u32::try_from(int(v, "version", 1)).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "version out of range"))?;
+        Ok(DecisionProfile {
+            id: req_str(v, "id")?,
+            version,
+            archetype: name("archetype"),
+            agent: name("agent"),
+            group: name("group"),
+            fidelity: name("fidelity"),
+            goal: stage("goal")?,
+            plan: stage("plan")?,
+        })
+    }
+
+    /// How specific the binding is: 4 for an agent, 2 for a group or a fidelity profile and 1 for an archetype,
+    /// summed over the bindings the profile sets. An agent's rule always outranks a group's or a fidelity's, and
+    /// either an archetype's; a profile that sets several bindings is as specific as their sum. Zero binds nobody.
+    pub fn specificity(&self) -> u32 {
+        self.agent.as_ref().map_or(0, |_| 4) + self.group.as_ref().map_or(0, |_| 2) + self.fidelity.as_ref().map_or(0, |_| 2) + self.archetype.as_ref().map_or(0, |_| 1)
+    }
+
+    /// Whether the profile binds a subject: every binding it sets matches.
+    pub fn binds(&self, agent_id: &str, archetype: &str, memberships: &BTreeSet<String>, fidelity: &str) -> bool {
+        self.agent.as_ref().map_or(true, |a| a == agent_id)
+            && self.archetype.as_ref().map_or(true, |a| a == archetype)
+            && self.group.as_ref().map_or(true, |g| memberships.contains(g))
+            && self.fidelity.as_ref().map_or(true, |f| f == fidelity)
+    }
+
+    /// The profile a subject resolves to among `profiles` (A6.1): the most specific that binds it, `None` when
+    /// none does, and an error naming both when two bind it alike.
+    pub fn resolve<'a>(profiles: impl IntoIterator<Item = &'a DecisionProfile>, agent_id: &str, archetype: &str, memberships: &BTreeSet<String>, fidelity: &str) -> std::result::Result<Option<&'a DecisionProfile>, AmbiguousProfile> {
+        let mut best: Option<(&DecisionProfile, u32)> = None;
+        let mut ambiguous: Option<AmbiguousProfile> = None;
+        for p in profiles {
+            if !p.binds(agent_id, archetype, memberships, fidelity) || p.specificity() == 0 {
+                continue;
+            }
+            match best {
+                Some((_, s)) if s > p.specificity() => {}
+                // A more specific rule outranks what matched before, alike or not.
+                Some((_, s)) if s < p.specificity() => {
+                    best = Some((p, p.specificity()));
+                    ambiguous = None;
+                }
+                Some((current, _)) => {
+                    if ambiguous.is_none() {
+                        ambiguous = Some(AmbiguousProfile { agent_id: agent_id.to_string(), first: current.id.clone(), second: p.id.clone() });
+                    }
+                }
+                None => best = Some((p, p.specificity())),
+            }
+        }
+        match (best, ambiguous) {
+            (_, Some(both)) => Err(both),
+            (Some((p, _)), None) => Ok(Some(p)),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+/// One stage of a [`DecisionProfile`]: the provider by name, and the work the stage may spend. For the goal stage
+/// it is the most candidates the stage considers (A6.2 "Goal selection": the candidates in reference utility
+/// order); for the plan stage, the search's node expansions (spec 10.2: "limits for node expansions").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageSetting {
+    pub provider: String,
+    pub budget: u64,
+}
+
+impl StageSetting {
+    pub fn to_value(&self) -> Value {
+        Value::map([("provider", self.provider.as_str().into()), ("budget", (self.budget as i64).into())])
     }
 }
 

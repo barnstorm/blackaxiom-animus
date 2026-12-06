@@ -7,6 +7,7 @@ use crate::agency::{
     CollectiveAgent, RoutineDef,
 };
 use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
+use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::fidelity::{AggregateCohort, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
@@ -437,6 +438,10 @@ pub struct AnimusKernel {
     pub profiles: BTreeMap<String, ArchetypeProfile>,
     /// Per-agent profile overrides: agent id -> profile id (spec A6.1).
     pub profile_overrides: BTreeMap<String, String>,
+    /// Decision profiles (addendum A6.1, A9): which decision provider decides each stage for a subject, and its
+    /// work budget, by id. Content: loaded by the package, never saved (the snapshot carries the content it
+    /// loaded, and a subject's profile is read again from its record).
+    pub decision_profiles: BTreeMap<String, DecisionProfile>,
     /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Diagnostic only:
     /// not part of the canonical state.
     pub goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
@@ -571,6 +576,7 @@ impl AnimusKernel {
             perception_rules: std::iter::once(PerceptionRule::reference_open()).chain(crate::world_provider::location_perception()).collect(),
             profiles: BTreeMap::new(),
             profile_overrides: BTreeMap::new(),
+            decision_profiles: BTreeMap::new(),
             goal_choices: BTreeMap::new(),
             intent_basis: BTreeMap::new(),
             intent_basis_order: VecDeque::new(),
@@ -2245,6 +2251,15 @@ impl AnimusKernel {
             if goals.is_empty() {
                 continue;
             }
+            // The decision profile the subject resolves to (addendum A6.1): with none it decides as it always did;
+            // two that match it alike, and it does not decide, one event saying why (A6.1: "Reject ambiguous overrides").
+            match self.decision_profile_for(&aid) {
+                Ok(_) => {}
+                Err(_) => {
+                    self.record_event(&aid, event::GOAL_REJECTED, "", "AMBIGUOUS_PROFILE");
+                    continue;
+                }
+            }
             // The goal choice: the reference utility order, put to the decision point when one holds it.
             let mut goal_reason = "UTILITY";
             let chosen_goal = {
@@ -2455,6 +2470,14 @@ impl AnimusKernel {
             ("goal_beliefs", choice.map_or(Value::List(vec![]), |c| Value::List(c.beliefs.clone()))),
             ("action_beliefs", Value::List(keys.iter().map(|k| bs.cite(k)).collect())),
         ])
+    }
+
+    /// The decision profile a subject resolves to (addendum A6.1): the most specific whose binding matches it,
+    /// `None` when none does (the subject decides as the kernel always did), and an error naming both when two
+    /// match it alike. Read again from the agent's record after a restore: nothing of it is saved.
+    pub fn decision_profile_for(&self, agent_id: &str) -> std::result::Result<Option<DecisionProfile>, AmbiguousProfile> {
+        let Some(a) = self.agents.get(agent_id) else { return Ok(None) };
+        DecisionProfile::resolve(self.decision_profiles.values(), agent_id, &a.archetype, &a.memberships, a.fidelity.as_str()).map(|p| p.cloned())
     }
 
     /// The goals and actions an agent uses: its override profile, else its archetype's, else everything registered.

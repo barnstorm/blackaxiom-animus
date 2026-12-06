@@ -210,6 +210,10 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
         "assignment.expired",
         "intent.timeout",
         "goal.selected",
+        // ... and when the subject's goal selection was refused before it began: a decision profile that two rules
+        // match alike, or a provider nobody registered, or one that failed (addendum A6.1, A6.4). The correlation id
+        // is the decision profile (empty when none resolved).
+        "goal.rejected",
         "plan.generated",
         // ... and when an action's candidate set was cut at the limit the plan was made from (spec 10.2: the
         // correlation id is the action, the reason code names the limit).
@@ -241,7 +245,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     ] {
         assert!(v.contains(Event, event), "event {event} is missing");
     }
-    assert_eq!(v.of_kind(Event).count(), 31);
+    assert_eq!(v.of_kind(Event).count(), 32);
     let selected = v.get(Event, "goal.selected").unwrap();
     assert_eq!(selected.definition.get("correlation").and_then(Value::as_str), Some("goal"));
     let fields: Vec<&str> = selected.definition.get("fields").and_then(Value::as_list).unwrap().iter().filter_map(|f| f.get("name").and_then(Value::as_str)).collect();
@@ -265,7 +269,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 31 + 1 + 10);
+    assert_eq!(v.len(), 32 + 1 + 10);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);
