@@ -714,3 +714,182 @@ impl CalibrationFixture {
         }
     }
 }
+
+// ============================================================================
+// AN-07: Generic Counterparty Negotiation & Proposal Lifecycle
+// ============================================================================
+
+/// Lifecycle state of a domain-neutral counterparty proposal (BA-CAR-001 AN-07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalStatus {
+    Proposed,
+    Countered,
+    Accepted,
+    Rejected,
+    Expired,
+    Committed,
+}
+
+impl ProposalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProposalStatus::Proposed => "proposed",
+            ProposalStatus::Countered => "countered",
+            ProposalStatus::Accepted => "accepted",
+            ProposalStatus::Rejected => "rejected",
+            ProposalStatus::Expired => "expired",
+            ProposalStatus::Committed => "committed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "proposed" => Some(ProposalStatus::Proposed),
+            "countered" => Some(ProposalStatus::Countered),
+            "accepted" => Some(ProposalStatus::Accepted),
+            "rejected" => Some(ProposalStatus::Rejected),
+            "expired" => Some(ProposalStatus::Expired),
+            "committed" => Some(ProposalStatus::Committed),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, ProposalStatus::Rejected | ProposalStatus::Expired | ProposalStatus::Committed)
+    }
+}
+
+/// Domain-neutral counterparty proposal with reservation, authorization, and idempotency tracking (AN-07).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalRecord {
+    pub proposal_id: String,
+    pub proposer_id: String,
+    pub counterparty_id: String,
+    pub terms: Value,
+    pub required_reservations: Vec<String>,
+    pub reservation_refs: Vec<String>,
+    pub required_capabilities: BTreeSet<String>,
+    pub proposer_authorized: bool,
+    pub counterparty_authorized: bool,
+    pub status: ProposalStatus,
+    pub revision: u64,
+    pub created_tick: Tick,
+    pub expires_tick: Option<Tick>,
+    pub idempotency_key: String,
+    pub commitment_id: Option<String>,
+}
+
+impl ProposalRecord {
+    pub fn new(
+        proposal_id: &str,
+        proposer_id: &str,
+        counterparty_id: &str,
+        terms: Value,
+        created_tick: Tick,
+        idempotency_key: &str,
+    ) -> Self {
+        ProposalRecord {
+            proposal_id: proposal_id.into(),
+            proposer_id: proposer_id.into(),
+            counterparty_id: counterparty_id.into(),
+            terms,
+            required_reservations: Vec::new(),
+            reservation_refs: Vec::new(),
+            required_capabilities: BTreeSet::new(),
+            proposer_authorized: true,
+            counterparty_authorized: false,
+            status: ProposalStatus::Proposed,
+            revision: 1,
+            created_tick,
+            expires_tick: None,
+            idempotency_key: idempotency_key.into(),
+            commitment_id: None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("proposal_id", self.proposal_id.as_str().into()),
+            ("proposer_id", self.proposer_id.as_str().into()),
+            ("counterparty_id", self.counterparty_id.as_str().into()),
+            ("terms", self.terms.clone()),
+            ("required_reservations", Value::List(self.required_reservations.iter().map(|s| s.as_str().into()).collect())),
+            ("reservation_refs", Value::List(self.reservation_refs.iter().map(|s| s.as_str().into()).collect())),
+            ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
+            ("proposer_authorized", self.proposer_authorized.into()),
+            ("counterparty_authorized", self.counterparty_authorized.into()),
+            ("status", self.status.as_str().into()),
+            ("revision", (self.revision as i64).into()),
+            ("created_tick", self.created_tick.into()),
+            ("expires_tick", self.expires_tick.map_or(Value::Null, Value::from)),
+            ("idempotency_key", self.idempotency_key.as_str().into()),
+            ("commitment_id", self.commitment_id.as_deref().map_or(Value::Null, Value::from)),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let strings = |k: &str| v.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Some(ProposalRecord {
+            proposal_id: v.get("proposal_id")?.as_str()?.to_string(),
+            proposer_id: v.get("proposer_id")?.as_str()?.to_string(),
+            counterparty_id: v.get("counterparty_id")?.as_str()?.to_string(),
+            terms: v.get("terms").cloned().unwrap_or(Value::Null),
+            required_reservations: strings("required_reservations"),
+            reservation_refs: strings("reservation_refs"),
+            required_capabilities: v
+                .get("required_capabilities")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+            proposer_authorized: v.get("proposer_authorized").and_then(Value::as_bool).unwrap_or(true),
+            counterparty_authorized: v.get("counterparty_authorized").and_then(Value::as_bool).unwrap_or(false),
+            status: v.get("status").and_then(Value::as_str).and_then(ProposalStatus::parse).unwrap_or(ProposalStatus::Proposed),
+            revision: v.get("revision").and_then(Value::as_int).unwrap_or(1) as u64,
+            created_tick: v.get("created_tick").and_then(Value::as_int).unwrap_or(0),
+            expires_tick: v.get("expires_tick").and_then(Value::as_int),
+            idempotency_key: v.get("idempotency_key").and_then(Value::as_str).unwrap_or("").to_string(),
+            commitment_id: v.get("commitment_id").and_then(Value::as_str).map(str::to_string),
+        })
+    }
+}
+
+/// Persistent ledger of active/historical counterparty proposals, idempotency keys, and commitments (AN-07).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NegotiationLedger {
+    pub proposals: BTreeMap<String, ProposalRecord>,
+    pub applied_message_keys: BTreeSet<String>,
+    pub commitments: BTreeMap<String, Value>,
+    pub next_commitment_seq: u64,
+}
+
+impl NegotiationLedger {
+    pub fn is_empty(&self) -> bool {
+        self.proposals.is_empty() && self.applied_message_keys.is_empty() && self.commitments.is_empty()
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("proposals", Value::Map(self.proposals.iter().map(|(k, p)| (k.clone(), p.to_value())).collect())),
+            ("applied_message_keys", Value::List(self.applied_message_keys.iter().map(|s| s.as_str().into()).collect())),
+            ("commitments", Value::Map(self.commitments.clone())),
+            ("next_commitment_seq", (self.next_commitment_seq as i64).into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Self {
+        NegotiationLedger {
+            proposals: v
+                .get("proposals")
+                .and_then(Value::as_map)
+                .map(|m| m.iter().filter_map(|(k, pv)| Some((k.clone(), ProposalRecord::from_value(pv)?))).collect())
+                .unwrap_or_default(),
+            applied_message_keys: v
+                .get("applied_message_keys")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+            commitments: v.get("commitments").and_then(Value::as_map).cloned().unwrap_or_default(),
+            next_commitment_seq: v.get("next_commitment_seq").and_then(Value::as_int).unwrap_or(0) as u64,
+        }
+    }
+}

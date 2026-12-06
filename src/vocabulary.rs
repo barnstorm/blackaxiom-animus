@@ -89,6 +89,12 @@ kernel_events! {
     RESERVATION_CONFLICT = "reservation.conflict", "resource";
     TEMPORAL_CHANGED = "temporal.changed", "goal or agent";
     OUTCOME_REJECTED = "outcome.rejected", "intent";
+    PROPOSAL_PROPOSED = "proposal.proposed", "proposal";
+    PROPOSAL_COUNTERED = "proposal.countered", "proposal";
+    PROPOSAL_ACCEPTED = "proposal.accepted", "proposal";
+    PROPOSAL_REJECTED = "proposal.rejected", "proposal";
+    PROPOSAL_EXPIRED = "proposal.expired", "proposal";
+    PROPOSAL_COMMITTED = "proposal.committed", "proposal";
 }
 
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.

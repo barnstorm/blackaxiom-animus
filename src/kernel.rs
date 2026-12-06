@@ -379,6 +379,7 @@ struct CycleState {
     scope_capacities: BTreeMap<String, usize>,
     active_reservations: BTreeMap<String, Vec<(String, String)>>,
     next_reservation_seq: u64,
+    negotiations: crate::agency::NegotiationLedger,
 }
 
 macro_rules! cycle_fields {
@@ -393,7 +394,7 @@ macro_rules! cycle_fields {
             belief_receipt_order, goal_receipts, goal_receipt_order, resync_count, backpressure_rejections,
             next_intent_seq, next_sched_token, next_activity_seq,
             goal_temporal_constraints, agent_goal_temporal_constraints, resource_capacities,
-            scope_capacities, active_reservations, next_reservation_seq,)
+            scope_capacities, active_reservations, next_reservation_seq, negotiations,)
     };
 }
 
@@ -589,6 +590,8 @@ pub struct AnimusKernel {
     /// Active reservations held per resource key: `resource_key -> Vec<(owner_ref, reservation_id)>`.
     pub active_reservations: BTreeMap<String, Vec<(String, String)>>,
     next_reservation_seq: u64,
+    /// Persistent counterparty negotiation ledger (AN-07).
+    pub negotiations: crate::agency::NegotiationLedger,
 }
 
 impl AnimusKernel {
@@ -679,6 +682,267 @@ impl AnimusKernel {
             scope_capacities: BTreeMap::new(),
             active_reservations: BTreeMap::new(),
             next_reservation_seq: 1,
+            negotiations: crate::agency::NegotiationLedger::default(),
+        }
+    }
+
+    // ---------------------------------------------------------------- Negotiation & Counterparty Proposals (AN-07)
+
+    /// Proposes a domain-neutral offer from `proposer_id` to `counterparty_id` (AN-07.T1, T2, T3).
+    /// Idempotent on `proposal.idempotency_key`; acquires required reservations atomically.
+    pub fn propose_offer(&mut self, mut proposal: crate::agency::ProposalRecord) -> Result<String> {
+        if self.negotiations.applied_message_keys.contains(&proposal.idempotency_key) {
+            return Ok(proposal.proposal_id);
+        }
+        let _ = self.agent(&proposal.proposer_id)?;
+        let _ = self.agent(&proposal.counterparty_id)?;
+        if !proposal.required_reservations.is_empty() {
+            let refs = self.acquire_reservations(&proposal.proposal_id, &proposal.required_reservations, &Value::Null)?;
+            proposal.reservation_refs = refs;
+        }
+        let id = proposal.proposal_id.clone();
+        let counterparty = proposal.counterparty_id.clone();
+        let proposer = proposal.proposer_id.clone();
+        let terms = proposal.terms.clone();
+        let now = self.tick;
+        self.negotiations.applied_message_keys.insert(proposal.idempotency_key.clone());
+        self.negotiations.proposals.insert(id.clone(), proposal);
+        self.record_event(&counterparty, event::PROPOSAL_PROPOSED, &id, &proposer);
+        self.carry_observation(Observation {
+            recipient: counterparty,
+            subject: id.clone(),
+            predicate: "proposal_received".into(),
+            value: terms,
+            tick: now,
+            source: format!("proposal:{proposer}"),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::map([("proposal_id", id.as_str().into()), ("proposer", proposer.as_str().into())]),
+        });
+        Ok(id)
+    }
+
+    /// Revises / counters an active proposal with new terms (AN-07.T1). Idempotent on `message_key`.
+    pub fn counter_offer(
+        &mut self,
+        proposal_id: &str,
+        actor_id: &str,
+        new_terms: Value,
+        message_key: &str,
+        new_expires_tick: Option<Tick>,
+    ) -> Result<bool> {
+        use crate::agency::ProposalStatus;
+        if self.negotiations.applied_message_keys.contains(message_key) {
+            return Ok(false);
+        }
+        let now = self.tick;
+        let (other_party, expired) = {
+            let p = self
+                .negotiations
+                .proposals
+                .get(proposal_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?;
+            if p.status.is_terminal() {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already {}", p.status.as_str())));
+            }
+            if actor_id != p.proposer_id && actor_id != p.counterparty_id {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
+            }
+            let other = if actor_id == p.proposer_id { p.counterparty_id.clone() } else { p.proposer_id.clone() };
+            let exp = p.expires_tick.map_or(false, |e| now >= e);
+            (other, exp)
+        };
+        if expired {
+            self.expire_proposal(proposal_id);
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} has expired")));
+        }
+        self.negotiations.applied_message_keys.insert(message_key.into());
+        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
+            p.terms = new_terms.clone();
+            p.status = ProposalStatus::Countered;
+            p.revision += 1;
+            p.proposer_authorized = actor_id == p.proposer_id;
+            p.counterparty_authorized = actor_id == p.counterparty_id;
+            if let Some(exp) = new_expires_tick {
+                p.expires_tick = Some(exp);
+            }
+        }
+        self.record_event(&other_party, event::PROPOSAL_COUNTERED, proposal_id, actor_id);
+        self.carry_observation(Observation {
+            recipient: other_party,
+            subject: proposal_id.into(),
+            predicate: "proposal_countered".into(),
+            value: new_terms,
+            tick: now,
+            source: format!("proposal:{actor_id}"),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::map([("proposal_id", proposal_id.into()), ("by", actor_id.into())]),
+        });
+        Ok(true)
+    }
+
+    /// Accepts an active proposal as `actor_id`, enforcing required capabilities and expiry (AN-07.T1, T2, T3).
+    pub fn accept_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str) -> Result<bool> {
+        use crate::agency::ProposalStatus;
+        if self.negotiations.applied_message_keys.contains(message_key) {
+            return Ok(false);
+        }
+        let now = self.tick;
+        let (req_caps, expired) = {
+            let p = self
+                .negotiations
+                .proposals
+                .get(proposal_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?;
+            if p.status.is_terminal() {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already {}", p.status.as_str())));
+            }
+            if actor_id != p.proposer_id && actor_id != p.counterparty_id {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
+            }
+            (p.required_capabilities.clone(), p.expires_tick.map_or(false, |e| now >= e))
+        };
+        if expired {
+            self.expire_proposal(proposal_id);
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} has expired")));
+        }
+        let agent = self.agent(actor_id)?;
+        if let Some(missing) = req_caps.iter().find(|c| !agent.capabilities.contains(*c)) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("{actor_id} lacks required capability {missing} to authorize {proposal_id}"),
+            ));
+        }
+        self.negotiations.applied_message_keys.insert(message_key.into());
+        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
+            if actor_id == p.proposer_id {
+                p.proposer_authorized = true;
+            }
+            if actor_id == p.counterparty_id {
+                p.counterparty_authorized = true;
+            }
+            if p.proposer_authorized && p.counterparty_authorized {
+                p.status = ProposalStatus::Accepted;
+            }
+        }
+        self.record_event(actor_id, event::PROPOSAL_ACCEPTED, proposal_id, "ACCEPTED");
+        Ok(true)
+    }
+
+    /// Rejects an active proposal and immediately releases any associated reservations (AN-07.T1, T2).
+    pub fn reject_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str, reason: &str) -> Result<bool> {
+        use crate::agency::ProposalStatus;
+        if self.negotiations.applied_message_keys.contains(message_key) {
+            return Ok(false);
+        }
+        {
+            let p = self
+                .negotiations
+                .proposals
+                .get(proposal_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?;
+            if p.status == ProposalStatus::Committed {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already committed")));
+            }
+            if actor_id != p.proposer_id && actor_id != p.counterparty_id {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
+            }
+        }
+        self.negotiations.applied_message_keys.insert(message_key.into());
+        self.release_reservations_for(proposal_id);
+        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
+            p.status = ProposalStatus::Rejected;
+            p.reservation_refs.clear();
+        }
+        self.record_event(actor_id, event::PROPOSAL_REJECTED, proposal_id, reason);
+        Ok(true)
+    }
+
+    /// Commits an accepted, mutually authorized proposal into a single idempotent commitment (AN-07.T2, T3).
+    pub fn commit_offer(&mut self, proposal_id: &str, message_key: &str) -> Result<Option<String>> {
+        use crate::agency::ProposalStatus;
+        let now = self.tick;
+        let p = self
+            .negotiations
+            .proposals
+            .get(proposal_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?
+            .clone();
+        if p.status == ProposalStatus::Committed || self.negotiations.applied_message_keys.contains(message_key) {
+            return Ok(p.commitment_id);
+        }
+        if p.status.is_terminal() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is {}", p.status.as_str())));
+        }
+        if p.expires_tick.map_or(false, |e| now >= e) {
+            self.expire_proposal(proposal_id);
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} has expired")));
+        }
+        if p.status != ProposalStatus::Accepted || !p.proposer_authorized || !p.counterparty_authorized {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("proposal {proposal_id} lacks required mutual authorization"),
+            ));
+        }
+        // Re-verify both parties hold required capabilities before commitment becomes effective.
+        for party in [&p.proposer_id, &p.counterparty_id] {
+            let a = self.agent(party)?;
+            if let Some(missing) = p.required_capabilities.iter().find(|c| !a.capabilities.contains(*c)) {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("{party} lacks required capability {missing} to commit {proposal_id}"),
+                ));
+            }
+        }
+        self.negotiations.applied_message_keys.insert(message_key.into());
+        self.negotiations.next_commitment_seq += 1;
+        let cid = format!("commitment.{}", self.negotiations.next_commitment_seq);
+        self.negotiations.commitments.insert(
+            cid.clone(),
+            Value::map([
+                ("commitment_id", cid.as_str().into()),
+                ("proposal_id", proposal_id.into()),
+                ("proposer_id", p.proposer_id.as_str().into()),
+                ("counterparty_id", p.counterparty_id.as_str().into()),
+                ("terms", p.terms.clone()),
+                ("committed_tick", now.into()),
+            ]),
+        );
+        self.release_reservations_for(proposal_id);
+        if let Some(prop) = self.negotiations.proposals.get_mut(proposal_id) {
+            prop.status = ProposalStatus::Committed;
+            prop.commitment_id = Some(cid.clone());
+            prop.reservation_refs.clear();
+        }
+        self.record_event(&p.proposer_id, event::PROPOSAL_COMMITTED, &cid, proposal_id);
+        Ok(Some(cid))
+    }
+
+    fn expire_proposal(&mut self, proposal_id: &str) {
+        use crate::agency::ProposalStatus;
+        self.release_reservations_for(proposal_id);
+        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
+            if !p.status.is_terminal() {
+                p.status = ProposalStatus::Expired;
+                p.reservation_refs.clear();
+                let proposer = p.proposer_id.clone();
+                self.record_event(&proposer, event::PROPOSAL_EXPIRED, proposal_id, "EXPIRED");
+            }
+        }
+    }
+
+    pub(crate) fn expire_due_proposals(&mut self) {
+        let now = self.tick;
+        let due: Vec<String> = self
+            .negotiations
+            .proposals
+            .values()
+            .filter(|p| !p.status.is_terminal() && p.expires_tick.map_or(false, |e| now >= e))
+            .map(|p| p.proposal_id.clone())
+            .collect();
+        for id in due {
+            self.expire_proposal(&id);
         }
     }
 
@@ -2839,7 +3103,8 @@ impl AnimusKernel {
             self.record_event(&agent, event::INTENT_TIMEOUT, &id, "DEADLINE");
         }
 
-        // Groups hand out work, and each agent's level of detail is chosen, before anyone decides.
+        // Groups hand out work, expire overdue proposals, and choose each agent's level of detail before anyone decides.
+        self.expire_due_proposals();
         self.run_collectives();
         self.run_autonomous_collectives();
         self.apply_fidelity();
@@ -3402,6 +3667,9 @@ impl AnimusKernel {
             if !self.collectives.is_empty() {
                 m.insert("collectives".into(), Value::Map(self.collectives.iter().map(|(id, c)| (id.clone(), c.to_value())).collect()));
             }
+            if !self.negotiations.is_empty() {
+                m.insert("negotiations".into(), self.negotiations.to_value());
+            }
             if !self.adaptation.estimates.is_empty() || !self.adaptation.applied_keys.is_empty() {
                 m.insert(
                     "adaptation".into(),
@@ -3620,6 +3888,8 @@ struct Restored {
     cohorts: Option<BTreeMap<String, AggregateCohort>>,
     /// The collectives with their delegated scopes (A5).
     collectives: BTreeMap<String, CollectiveAgent>,
+    /// The negotiation ledger (AN-07).
+    negotiations: crate::agency::NegotiationLedger,
     /// The adaptation estimates and applied keys (A8); the rules are content and stay the kernel's own.
     adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>),
     /// The authority map (spec 17): scope -> owner.
@@ -3805,6 +4075,10 @@ impl Restored {
             .and_then(Value::as_map)
             .map(|m| m.iter().filter_map(|(id, cv)| Some((id.clone(), CollectiveAgent::from_value(cv)?))).collect())
             .unwrap_or_default();
+        let negotiations = st
+            .get("negotiations")
+            .map(crate::agency::NegotiationLedger::from_value)
+            .unwrap_or_default();
         let mut estimates: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut applied_keys: BTreeSet<String> = BTreeSet::new();
         if let Some(ad) = st.get("adaptation") {
@@ -3868,6 +4142,7 @@ impl Restored {
             leases,
             cohorts,
             collectives,
+            negotiations,
             adaptation: (estimates, applied_keys),
             authority_map,
             profile_overrides,
@@ -3905,6 +4180,7 @@ impl Restored {
             leases,
             cohorts,
             collectives,
+            negotiations,
             adaptation,
             authority_map,
             profile_overrides,
@@ -3969,6 +4245,7 @@ impl Restored {
             k.fidelity.cohorts = cohorts;
         }
         k.collectives = collectives;
+        k.negotiations = negotiations;
         k.adaptation.estimates = adaptation.0;
         k.adaptation.applied_keys = adaptation.1;
         k.authority_map = authority_map;
