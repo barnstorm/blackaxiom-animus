@@ -313,6 +313,18 @@ fn status_from(s: &str) -> AssignmentStatus {
     AssignmentStatus::ALL.into_iter().find(|x| x.as_str() == s).unwrap_or(AssignmentStatus::Proposed)
 }
 
+/// The part of a snapshot this module owns (fidelity requests and demand, the assignment ledger with its targets
+/// and counter, the collective cooldowns), as `AnimusKernel::parse_life` reads it and `apply_life` takes it in.
+pub(crate) struct ParsedLife {
+    observation_demand: BTreeMap<String, i64>,
+    fidelity_requests: BTreeMap<String, (FidelityProfile, String)>,
+    fidelity_released: BTreeSet<String>,
+    assignments: BTreeMap<String, AssignmentRecord>,
+    assignment_targets: BTreeMap<String, String>,
+    next_assignment_seq: u64,
+    collective_cooldowns: BTreeMap<(String, String), Tick>,
+}
+
 // ----------------------------------------------------------------------------------------------- affordances
 
 /// What an agent believes of an opportunity (spec 14.3): whether it is available, the action it offers, and the
@@ -747,9 +759,11 @@ impl AnimusKernel {
         ])
     }
 
-    pub(crate) fn restore_life(&mut self, v: &Value) {
-        self.observation_demand = v.get("demand").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
-        self.fidelity_requests = v
+    /// The part of a snapshot this module owns, read and not yet applied (the kernel's `Restored` reads all of a
+    /// snapshot before any of it replaces its state).
+    pub(crate) fn parse_life(v: &Value) -> ParsedLife {
+        let observation_demand = v.get("demand").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
+        let fidelity_requests = v
             .get("requests")
             .and_then(Value::as_map)
             .map(|m| {
@@ -758,16 +772,16 @@ impl AnimusKernel {
                     .collect()
             })
             .unwrap_or_default();
-        self.fidelity_released = names(v, "released");
-        self.assignments.clear();
-        self.assignment_targets.clear();
+        let fidelity_released = names(v, "released");
+        let mut assignments = BTreeMap::new();
+        let mut assignment_targets = BTreeMap::new();
         for a in v.get("assignments").and_then(Value::as_list).unwrap_or(&[]) {
             let text = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             let id = text("id");
             if let Some(t) = a.get("target").and_then(Value::as_str) {
-                self.assignment_targets.insert(id.clone(), t.to_string());
+                assignment_targets.insert(id.clone(), t.to_string());
             }
-            self.assignments.insert(
+            assignments.insert(
                 id.clone(),
                 AssignmentRecord {
                     assignment_id: id,
@@ -783,13 +797,26 @@ impl AnimusKernel {
                 },
             );
         }
-        self.next_assignment_seq = int(v, "next_assignment_seq", 0).max(0) as u64;
-        self.collective_cooldowns = v
+        let next_assignment_seq = int(v, "next_assignment_seq", 0).max(0) as u64;
+        let collective_cooldowns = v
             .get("cooldowns")
             .and_then(Value::as_list)
             .unwrap_or(&[])
             .iter()
             .filter_map(|c| Some(((c.get("collective")?.as_str()?.to_string(), c.get("target")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
             .collect();
+        ParsedLife { observation_demand, fidelity_requests, fidelity_released, assignments, assignment_targets, next_assignment_seq, collective_cooldowns }
+    }
+
+    /// Takes the part of a snapshot this module owns into the kernel: it replaces what the kernel held.
+    pub(crate) fn apply_life(&mut self, life: ParsedLife) {
+        let ParsedLife { observation_demand, fidelity_requests, fidelity_released, assignments, assignment_targets, next_assignment_seq, collective_cooldowns } = life;
+        self.observation_demand = observation_demand;
+        self.fidelity_requests = fidelity_requests;
+        self.fidelity_released = fidelity_released;
+        self.assignments = assignments;
+        self.assignment_targets = assignment_targets;
+        self.next_assignment_seq = next_assignment_seq;
+        self.collective_cooldowns = collective_cooldowns;
     }
 }

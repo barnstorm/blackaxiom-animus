@@ -8,7 +8,7 @@ use animus::motivation::{ActionParam, AgentActionDef, GoalDef};
 use animus::types::{ActionIntent, AgentRecord, IntentStatus};
 use animus::world_provider::{ProviderInfo, WorldProvider, WorldSnapshot};
 use animus::GoapState;
-use nexus::{ErrorCode, Event, Lease, NexusError, Receipt, Result, Status, Tick, Value};
+use nexus::{DecisionCollector, ErrorCode, Event, Intent, Lease, NexusError, Provider, Receipt, Result, Status, Tick, Value};
 use std::collections::BTreeSet;
 
 fn tell(k: &mut AnimusKernel, agent: &str, subject: &str, predicate: &str, value: Value) {
@@ -249,4 +249,184 @@ fn a_snapshot_from_before_leases_were_nexus_leases_restores_each_lease_and_its_f
     let next = restored.fidelity.grant_lease("agent:a", "executor:game");
     assert_eq!((next.holder.as_str(), next.epoch), ("executor:game", 6));
     assert!(restored.fidelity.validate_epoch("agent:a", "executor:host", 5).is_err(), "the restored holder is fenced off in its turn");
+}
+
+/// A host's action for the soldier, as a NEXUS intent through the contract (NEXUS §9): the same operation id
+/// replayed is the same operation, and is answered from its receipt.
+fn host_intent(id: &str, parameters: Value) -> Intent {
+    Intent {
+        operation_id: id.into(),
+        issuer_id: "host".into(),
+        actor_ref: Some("agent:a".into()),
+        action_type: "action:march".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: Some(1),
+        parameters,
+    }
+}
+
+/// A submission replayed after a restore is answered from its receipt, and nothing is dispatched twice (spec 17:
+/// "Record the command identifier and idempotency key before dispatch"; NEXUS §9: a replay is answered from its
+/// receipt). The kernel's receipts of what it answered through `Provider::submit` are saved with the snapshot.
+#[test]
+fn a_replayed_submission_after_a_restore_is_answered_from_its_receipt_and_nothing_is_dispatched_twice() {
+    use animus::vocabulary::message;
+    let mut k = kernel();
+    let march = host_intent("op:y", Value::map([("target", "site:north".into())]));
+    let create = Intent {
+        operation_id: "op:create".into(),
+        issuer_id: "host".into(),
+        actor_ref: None,
+        action_type: message::AGENT_CREATE.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([("agent_id", "agent:b".into()), ("archetype", "soldier".into())]),
+    };
+    let first = Provider::submit(&mut k, &march).unwrap();
+    assert_eq!(first.status, Status::Accepted);
+    assert_eq!(k.take_dispatched().len(), 1, "the intent was handed to its executor once");
+    // The world answers, and the march is committed.
+    DecisionCollector::apply_outcome(&mut k, &Receipt::new("op:y", Status::Completed)).unwrap();
+    assert_eq!(k.intents["op:y"].status, IntentStatus::Committed);
+    let created = Provider::submit(&mut k, &create).unwrap();
+    assert_eq!(created.status, Status::Completed);
+    // Live, a replay is answered from the receipt and changes nothing.
+    assert_eq!(Provider::submit(&mut k, &march).unwrap(), first);
+    assert_eq!(Provider::submit(&mut k, &create).unwrap(), created);
+    assert!(k.take_dispatched().is_empty());
+
+    let snapshot = k.export_snapshot();
+    let mut restored = kernel();
+    restored.restore_snapshot(&snapshot).unwrap();
+
+    // After the restore the same holds: the replay gets the receipt the first submission got, the committed intent
+    // is not set dispatching again, and no agent is created twice.
+    assert_eq!(Provider::submit(&mut restored, &march).unwrap(), first, "a replayed submission is answered from its receipt");
+    assert_eq!(restored.intents["op:y"].status, IntentStatus::Committed, "and the committed intent stays committed");
+    assert!(restored.take_dispatched().is_empty(), "nothing is handed to an executor twice");
+    assert_eq!(Provider::submit(&mut restored, &create).unwrap(), created, "a replayed agent.create gets its receipt, not a refusal");
+    assert_eq!(restored.agents.len(), k.agents.len());
+    assert_eq!(Provider::status(&restored, "op:y").unwrap(), Provider::status(&k, "op:y").unwrap());
+    // The same id with another payload is a conflict on both, as it is live.
+    let other = host_intent("op:y", Value::map([("target", "site:south".into())]));
+    assert_eq!(Provider::submit(&mut restored, &other).unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(Provider::submit(&mut k, &other).unwrap_err().code, ErrorCode::DuplicateConflict);
+    // What the restored kernel saves again carries the receipts it was given.
+    assert_eq!(kept(&restored.export_snapshot(), "nexus_receipts"), kept(&snapshot, "nexus_receipts"));
+    assert!(!kept(&snapshot, "nexus_receipts").as_map().unwrap_or(&Default::default()).is_empty(), "the snapshot keeps the receipts");
+}
+
+/// `snapshot` with `damage` done to its body and the checksum made to match, so the damage is in a record.
+fn damaged(snapshot: &Value, damage: impl FnOnce(&mut Value)) -> Value {
+    let Value::Map(mut top) = snapshot.clone() else { unreachable!() };
+    {
+        let Some(body) = top.get_mut("body") else { unreachable!() };
+        damage(body);
+    }
+    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    Value::Map(top)
+}
+
+/// A path into a snapshot body: `at(body, &["state", "intents", "intent.1"])`.
+fn at<'a>(v: &'a mut Value, path: &[&str]) -> &'a mut Value {
+    let mut cur = v;
+    for key in path {
+        let Value::Map(m) = cur else { unreachable!("no map at {key}") };
+        cur = m.get_mut(*key).unwrap_or_else(|| panic!("no {key}"));
+    }
+    cur
+}
+
+/// A damaged snapshot is refused and the kernel is exactly as it was (spec 17: "Reject incompatible state without
+/// changing the source snapshot"). The restore builds the new state beside the old one and swaps only when every
+/// record parsed: a checksum mismatch, and a damaged record wherever it sits in the snapshot, leave the tick, the
+/// agents, the belief stores, the plans, the activities, the leases, the intents, the queue and the receipts as they
+/// were, state hash equal.
+#[test]
+fn a_damaged_snapshot_is_refused_without_partial_restoration() {
+    // The kernel that is restored into: seven ticks in, two agents, an intent out, an observation waiting, and a
+    // belief receipt it keeps beside its state.
+    let mut c = kernel();
+    c.create_agent(AgentRecord::new("agent:c", "trader")).unwrap();
+    c.step(7, 100).unwrap();
+    c.take_dispatched();
+    tell(&mut c, "agent:c", "market:1", "stock", 120.into());
+    c.belief_receipts.insert("cmd:x".into(), Receipt::new("cmd:x", Status::Completed));
+    let before = c.export_snapshot();
+    let hash = c.state_hash();
+    let visible = |k: &AnimusKernel| (k.tick(), k.agents.keys().cloned().collect::<Vec<_>>(), k.intents.keys().cloned().collect::<Vec<_>>(), k.beliefs.keys().cloned().collect::<Vec<_>>(), k.fidelity.leases.current("agent:c").map(|l| l.epoch));
+    let was = visible(&c);
+    assert_eq!(was.0, 7, "C is seven ticks in");
+
+    // Another kernel's snapshot, sound, to restore from: it would replace all of that.
+    let mut b = kernel();
+    let _ = Provider::submit(&mut b, &host_intent("op:y", Value::map([("target", "site:north".into())]))).unwrap();
+    b.step(2, 100).unwrap();
+    b.take_dispatched();
+    let good = b.export_snapshot();
+    let mut probe = kernel();
+    probe.restore_snapshot(&good).unwrap();
+    assert_eq!(probe.tick(), 2, "the sound snapshot does restore");
+
+    // A checksum mismatch is refused before anything changes.
+    let Value::Map(mut top) = good.clone() else { unreachable!() };
+    top.insert("checksum".into(), "not the checksum".into());
+    assert_eq!(c.restore_snapshot(&Value::Map(top)).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(c.export_snapshot(), before);
+    assert_eq!(c.state_hash(), hash);
+
+    // A damaged record is refused with the kernel as it was, wherever the record sits: an intent in a state the
+    // kernel does not know, an agent whose world entity is not a record reference, a counter that is not there,
+    // and a receipt in a status the contract does not know.
+    let set = |body: &mut Value, path: &[&str], key: &str, value: Value| {
+        let Value::Map(m) = at(body, path) else { unreachable!() };
+        m.insert(key.into(), value);
+    };
+    /// Rewrites the first status it finds under `v` to one nothing knows.
+    fn forget_a_status(v: &mut Value) -> bool {
+        match v {
+            Value::Map(m) => {
+                if m.contains_key("status") {
+                    m.insert("status".into(), "forgotten".into());
+                    return true;
+                }
+                m.values_mut().any(forget_a_status)
+            }
+            Value::List(l) => l.iter_mut().any(forget_a_status),
+            _ => false,
+        }
+    }
+    let damages: Vec<(&str, Box<dyn FnOnce(&mut Value)>)> = vec![
+        ("an intent status the kernel does not know", Box::new(|body| {
+            let Value::Map(m) = at(body, &["state", "intents"]) else { unreachable!() };
+            let id = m.keys().next().expect("an intent").clone();
+            set(body, &["state", "intents", &id], "status", "forgotten".into());
+        })), 
+        ("an agent whose world entity is not a record reference", Box::new(|body| set(body, &["state", "agents", "agent:a"], "world_entity", Value::Map(Default::default())))),
+        ("a counter the snapshot does not carry", Box::new(|body| {
+            let Value::Map(m) = body else { unreachable!() };
+            m.remove("next_intent_seq");
+        })),
+        ("a receipt in a status the contract does not know", Box::new(|body| {
+            assert!(forget_a_status(at(body, &["nexus_receipts"])), "the snapshot carries the receipts");
+        })),
+    ];
+    for (what, damage) in damages {
+        let bad = damaged(&good, damage);
+        assert_eq!(c.restore_snapshot(&bad).unwrap_err().code, ErrorCode::InvalidSchema, "{what} is refused");
+        assert_eq!(c.export_snapshot(), before, "{what}: everything the kernel would save is as it was");
+        assert_eq!(c.state_hash(), hash, "{what}");
+        assert_eq!(visible(&c), was, "{what}: tick, agents, intents, belief stores and leases are C's own");
+        assert_eq!(c.belief_receipts.len(), 1, "{what}: what a restore clears was not touched");
+    }
+
+    // And a sound snapshot still replaces all of it.
+    c.restore_snapshot(&good).unwrap();
+    assert_eq!(c.tick(), 2);
+    assert_eq!(c.export_snapshot(), good);
+    assert!(c.belief_receipts.is_empty(), "a restore clears what belonged to the replaced state");
 }

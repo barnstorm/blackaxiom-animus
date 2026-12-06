@@ -2527,6 +2527,12 @@ impl AnimusKernel {
             ("deferred_events", Value::List(self.deferred_events.iter().map(|d| nexus::Event::to_value(&d.event)).collect())),
             ("deferred_sources", Value::List(self.deferred_events.iter().map(|d| d.source.as_deref().map_or(Value::Null, Value::from)).collect())),
             ("deferred_observations", Value::List(self.deferred_observations.iter().map(Observation::to_value).collect())),
+            // What the kernel answered through the contract (NEXUS §9; spec 17: the durable operation journal): a replayed
+            // operation id is answered from its receipt, and nothing is dispatched twice.
+            (
+                "nexus_receipts",
+                Value::Map(self.nexus_receipts.iter().map(|(id, (hash, r))| (id.clone(), Value::map([("payload_hash", hash.as_str().into()), ("receipt", r.to_value())]))).collect()),
+            ),
         ]);
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
@@ -2536,233 +2542,20 @@ impl AnimusKernel {
     }
 
     /// Restores kernel state from a checksummed snapshot, applying schema migrations when needed (spec 17, V-015).
+    /// The snapshot is read in full before any of it replaces the kernel's state: a damaged record, wherever it
+    /// sits, is refused with the kernel exactly as it was (spec 17: "Reject incompatible state without changing the
+    /// source snapshot").
     pub fn restore_snapshot(&mut self, snap: &Value) -> Result<()> {
-        let mut body = req(snap, "body")?.clone();
+        let body = req(snap, "body")?.clone();
         let checksum = req_str(snap, "checksum")?;
         if json::hash(&body) != checksum {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "animus snapshot checksum mismatch"));
         }
         let ver = req_int(&body, "schema_version")?;
-        if ver > 1 || ver < 0 {
+        if ver > SCHEMA_VERSION || ver < 0 {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("unsupported snapshot schema_version {ver}")));
         }
-        // Schema migration v0 -> v1
-        if ver == 0 {
-            if let Value::Map(m) = &mut body {
-                m.insert("schema_version".into(), 1.into());
-                m.entry("applied_outcomes".into()).or_insert_with(|| Value::List(vec![]));
-                m.entry("next_intent_seq".into()).or_insert_with(|| 1.into());
-            }
-        }
-        let st = req(&body, "state")?;
-        self.tick = req_int(st, "tick")?;
-        // The snapshot replaces the kernel's state. Observations queued before the restore belonged to the state
-        // being replaced; kept, they would be delivered a second time on top of the restored memory.
-        self.observation_queue.clear();
-        // What the kernel put to the world for an actor's beliefs belongs to the state being replaced; the replay
-        // resubmits each id, and the world answers from its receipts (NEXUS §9).
-        self.belief_receipts.clear();
-        self.belief_receipt_order.clear();
-        self.goal_receipts.clear();
-        self.goal_receipt_order.clear();
-        // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
-        self.provisional_backup = None;
-        // Additions to schema 1; a snapshot without them restores them empty.
-        self.provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
-        self.failure_cooldowns = list_of(&body, "failure_cooldowns")
-            .iter()
-            .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
-            .collect();
-        self.intent_steps = body.get("intent_steps").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default();
-        self.intent_basis.clear();
-        self.intent_basis_order.clear();
-        for b in list_of(&body, "intent_basis") {
-            if let (Some(id), Some(basis)) = (b.get("intent").and_then(Value::as_str), b.get("basis")) {
-                self.intent_basis.insert(id.to_string(), basis.clone());
-                self.intent_basis_order.push_back(id.to_string());
-            }
-        }
-        self.next_intent_seq = req_int(&body, "next_intent_seq")? as u64;
-        // What the update cycle had pending (spec 17; V-015): the queue the live kernel held is cleared above; the
-        // saved one's is taken from the snapshot. A snapshot from before holds none.
-        self.scheduled_events.clear();
-        for ev in list_of(&body, "scheduled_events") {
-            let token = ev.get("token").and_then(Value::as_int).unwrap_or(0) as u64;
-            let due_tick = ev.get("due_tick").and_then(Value::as_int).unwrap_or(0) as Tick;
-            let priority = ev.get("priority").and_then(Value::as_int).unwrap_or(0);
-            let event = ScheduledEvent {
-                token,
-                due_tick,
-                priority,
-                kind: ev.get("kind").and_then(Value::as_str).unwrap_or_default().to_string(),
-                target: ev.get("target").and_then(Value::as_str).unwrap_or_default().to_string(),
-                cancelled: ev.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
-            };
-            self.scheduled_events.insert((due_tick, priority, token), event);
-        }
-        self.cancelled_tokens.clear();
-        self.cancelled_tokens.extend(list_of(&body, "cancelled_tokens").iter().filter_map(|t| t.as_int().map(|t| t as u64)));
-        // The counter is never below a token the queue still holds, whatever a damaged snapshot says (a token is never reused).
-        self.next_sched_token = body
-            .get("next_sched_token")
-            .and_then(Value::as_int)
-            .map(|t| t as u64)
-            .unwrap_or(1)
-            .max(self.scheduled_events.keys().map(|(_, _, t)| t.saturating_add(1)).max().unwrap_or(1));
-        // Activity ids are never reused (spec 7.2): the counter is not below the number of activities the snapshot holds.
-        let saved_activities = st.get("activities").and_then(Value::as_map).map_or(0, |m| m.len() as u64);
-        self.next_activity_seq = body.get("next_activity_seq").and_then(Value::as_int).map(|t| t as u64).unwrap_or(1).max(saved_activities + 1);
-        for o in list_of(&body, "observation_queue") {
-            if let Some(obs) = Observation::from_value(o) {
-                self.observation_queue.push_back(obs);
-            }
-        }
-        self.deferred_events.clear();
-        let sources = list_of(&body, "deferred_sources");
-        for (i, e) in list_of(&body, "deferred_events").iter().enumerate() {
-            if let Ok(ev) = nexus::Event::from_value(e) {
-                self.deferred_events.push_back(DeferredEvent { source: sources.get(i).and_then(Value::as_str).map(str::to_string), event: ev });
-            }
-        }
-        self.deferred_observations.clear();
-        for o in list_of(&body, "deferred_observations") {
-            if let Some(obs) = Observation::from_value(o) {
-                self.deferred_observations.push_back(obs);
-            }
-        }
-        self.applied_outcomes = body
-            .get("applied_outcomes")
-            .and_then(Value::as_list)
-            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        if let Some(cursors) = st.get("provider_cursors").and_then(Value::as_map) {
-            self.provider_cursors.clear();
-            for (k, v) in cursors {
-                if let Some(n) = v.as_int() {
-                    self.provider_cursors.insert(k.clone(), n as u64);
-                }
-            }
-        }
-        self.restore_life(body.get("life").unwrap_or(&Value::Null));
-        if let Some(agents_map) = st.get("agents").and_then(Value::as_map) {
-            self.agents.clear();
-            for (id, av) in agents_map {
-                let arch = av.get("archetype").and_then(Value::as_str).unwrap_or("default");
-                let mut a = AgentRecord::new(id, arch);
-                a.world_entity = av.get("world_entity").map(nexus::RecordRef::from_value).transpose()?;
-                a.location = av.get("location").and_then(Value::as_str).map(str::to_string);
-                a.current_goal = av.get("current_goal").and_then(Value::as_str).map(str::to_string);
-                a.next_decision_tick = av.get("next_decision_tick").and_then(Value::as_int).unwrap_or(0);
-                if let Some(f) = av.get("fidelity").and_then(Value::as_str).and_then(FidelityProfile::parse) {
-                    a.fidelity = f;
-                }
-                if let Some(nm) = av.get("needs").and_then(Value::as_map) {
-                    for (nk, nv) in nm {
-                        if let Some(i) = nv.as_int() {
-                            a.needs.insert(nk.clone(), i);
-                        }
-                    }
-                }
-                let names = |k: &str| -> BTreeSet<String> { av.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
-                a.capabilities = names("capabilities");
-                a.memberships = names("memberships");
-                // A snapshot from before the host could grant policies grants none.
-                a.observer_policies = names("observer_policies");
-                // A snapshot from before ended goals were kept holds none.
-                a.ended_goals = names("ended_goals");
-                a.preferences = av.get("preferences").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
-                a.lifecycle = match av.get("lifecycle").and_then(Value::as_str) {
-                    Some("suspended") => AgentLifecycle::Suspended,
-                    Some("migrating") => AgentLifecycle::Migrating,
-                    Some("retired") => AgentLifecycle::Retired,
-                    _ => AgentLifecycle::Active,
-                };
-                if a.lifecycle == AgentLifecycle::Retired {
-                    self.retired_ids.insert(id.clone());
-                }
-                a.goal_since_tick = av.get("goal_since_tick").and_then(Value::as_int).unwrap_or(0);
-                a.fidelity_since_tick = av.get("fidelity_since_tick").and_then(Value::as_int).unwrap_or(0);
-                a.fidelity_pinned = av.get("fidelity_pinned").and_then(Value::as_bool).unwrap_or(false);
-                self.agents.insert(id.clone(), a);
-            }
-        }
-        if let Some(beliefs_map) = st.get("beliefs").and_then(Value::as_map) {
-            self.beliefs.clear();
-            for (id, bv) in beliefs_map {
-                self.beliefs.insert(id.clone(), BeliefStore::from_value(bv));
-            }
-        }
-        if let Some(plans_map) = st.get("plans").and_then(Value::as_map) {
-            self.plans.clear();
-            for (id, pv) in plans_map {
-                if let Some(plan) = ActivePlan::from_value(pv) {
-                    self.plans.insert(id.clone(), plan);
-                }
-            }
-        }
-        if let Some(acts_map) = st.get("activities").and_then(Value::as_map) {
-            self.activities.clear();
-            for (id, av) in acts_map {
-                if let Some(act) = ActivityInstance::from_value(av) {
-                    self.activities.insert(id.clone(), act);
-                }
-            }
-        }
-        if let Some(routs_map) = st.get("routines").and_then(Value::as_map) {
-            self.routines.clear();
-            for (id, rv) in routs_map {
-                if let Some(r) = RoutineDef::from_value(rv) {
-                    self.routines.insert(id.clone(), r);
-                }
-            }
-        }
-        if let Some(leases) = st.get("fidelity").and_then(|f| f.get("leases")).and_then(Value::as_list) {
-            // Each lease as the snapshot writes it: {agent_id, executor_id, epoch, active} (spec 17), the agent the
-            // lease's scope and the executor its holder. Nothing is checked against the live state: a restore
-            // reconciles at the owner (NEXUS §18).
-            self.fidelity.leases.restore(
-                leases
-                    .iter()
-                    .filter_map(|lv| {
-                        let epoch = lv.get("epoch").and_then(Value::as_int)?;
-                        Some(Lease {
-                            scope: lv.get("agent_id").and_then(Value::as_str)?.to_string(),
-                            holder: lv.get("executor_id").and_then(Value::as_str)?.to_string(),
-                            epoch: epoch as u64,
-                            active: lv.get("active").and_then(Value::as_bool).unwrap_or(true),
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
-            self.intents.clear();
-            for (id, iv) in intents_map {
-                // Each intent comes back in the state it was saved in. A name the kernel does not know is refused, not read
-                // as dispatched: a running or refused intent used to come back queued, and the restored kernel's state
-                // hash was not the saved one's.
-                let status = IntentStatus::parse(iv.get("status").and_then(Value::as_str).unwrap_or("dispatched"))
-                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("intent {id} has an unknown status")))?;
-                self.intents.insert(
-                    id.clone(),
-                    ActionIntent {
-                        intent_id: id.clone(),
-                        agent_id: req_str(iv, "agent_id")?,
-                        action_type: req_str(iv, "action_type")?,
-                        parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
-                        requested_tick: req_int(iv, "requested_tick")?,
-                        deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
-                        expected_revisions: BTreeMap::new(),
-                        idempotency_key: req_str(iv, "idempotency_key")?,
-                        execution_epoch: req_int(iv, "execution_epoch")? as u64,
-                        status,
-                        executor_id: req_str(iv, "executor_id")?,
-                        progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
-                        reservations: Vec::new(),
-                    },
-                );
-            }
-        }
+        Restored::read(&migrate_snapshot(body, ver)?)?.apply(self);
         // A world that owns beliefs or goals, present at the restore, holds what the actors believe or pursue beyond
         // the snapshot: it is taken up beside the stream (spec 6.3; addendum A11).
         if let Some(pid) = self.beliefs_provider().map(str::to_string) {
@@ -2797,6 +2590,346 @@ impl AnimusKernel {
             failed_providers: self.failed_providers.iter().cloned().collect(),
             state_hash: self.state_hash(),
         }
+    }
+}
+
+/// The snapshot schema this kernel writes (spec 17: "schema versions").
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Brings a snapshot body from the version it was written at up to `SCHEMA_VERSION`, one step per version in
+/// order (spec 17: "Support schema migration functions. Apply migrations in version order."). A step adds only
+/// what its version writes, so a snapshot from before loads with that part empty.
+fn migrate_snapshot(mut body: Value, ver: i64) -> Result<Value> {
+    for v in ver..SCHEMA_VERSION {
+        let Value::Map(m) = &mut body else { return Err(NexusError::new(ErrorCode::InvalidSchema, "a snapshot body is a map")) };
+        match v {
+            // Schema 0 wrote neither the applied outcomes nor the intent counter.
+            0 => {
+                m.insert("schema_version".into(), 1.into());
+                m.entry("applied_outcomes".into()).or_insert_with(|| Value::List(vec![]));
+                m.entry("next_intent_seq".into()).or_insert_with(|| 1.into());
+            }
+            other => unreachable!("no migration from schema {other}"),
+        }
+    }
+    Ok(body)
+}
+
+/// A snapshot read in full and not yet applied: every part of the kernel's state that a restore replaces. All of
+/// it is read before any of it is written (`read` touches nothing), so a damaged record, wherever it sits, is
+/// refused with the kernel as it was.
+struct Restored {
+    tick: Tick,
+    agents: BTreeMap<String, AgentRecord>,
+    /// The retired agents of the snapshot, and only they: the tombstones of the state being replaced go with it.
+    retired_ids: BTreeSet<String>,
+    beliefs: BTreeMap<String, BeliefStore>,
+    plans: BTreeMap<String, ActivePlan>,
+    activities: BTreeMap<String, ActivityInstance>,
+    routines: BTreeMap<String, RoutineDef>,
+    /// The leases as the snapshot writes them; `None` when it writes none (a snapshot from before they were saved).
+    leases: Option<Vec<Lease>>,
+    intents: BTreeMap<String, ActionIntent>,
+    /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
+    provider_cursors: Option<BTreeMap<String, u64>>,
+    applied_outcomes: BTreeSet<String>,
+    provisional_tx: BTreeMap<String, Tick>,
+    failure_cooldowns: BTreeMap<(String, String), Tick>,
+    intent_steps: BTreeMap<String, String>,
+    intent_basis: BTreeMap<String, Value>,
+    intent_basis_order: VecDeque<String>,
+    next_intent_seq: u64,
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
+    cancelled_tokens: BTreeSet<u64>,
+    next_sched_token: u64,
+    next_activity_seq: u64,
+    observation_queue: VecDeque<Observation>,
+    deferred_events: VecDeque<DeferredEvent>,
+    deferred_observations: VecDeque<Observation>,
+    life: crate::life::ParsedLife,
+    nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
+}
+
+impl Restored {
+    /// Reads a snapshot body at `SCHEMA_VERSION`. Touches nothing until it has read all of it.
+    fn read(body: &Value) -> Result<Self> {
+        let st = req(body, "state")?;
+        let tick = req_int(st, "tick")?;
+        // Additions to schema 1; a snapshot without them restores them empty.
+        let provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
+        let failure_cooldowns = list_of(body, "failure_cooldowns")
+            .iter()
+            .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
+            .collect();
+        let intent_steps = body.get("intent_steps").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default();
+        let mut intent_basis = BTreeMap::new();
+        let mut intent_basis_order = VecDeque::new();
+        for b in list_of(body, "intent_basis") {
+            if let (Some(id), Some(basis)) = (b.get("intent").and_then(Value::as_str), b.get("basis")) {
+                intent_basis.insert(id.to_string(), basis.clone());
+                intent_basis_order.push_back(id.to_string());
+            }
+        }
+        let next_intent_seq = req_int(body, "next_intent_seq")? as u64;
+        // What the update cycle had pending (spec 17; V-015): the queue, the observations perceived and not yet
+        // delivered, the carried work, and the counters. A snapshot from before holds none.
+        let mut scheduled_events = BTreeMap::new();
+        for ev in list_of(body, "scheduled_events") {
+            let token = ev.get("token").and_then(Value::as_int).unwrap_or(0) as u64;
+            let due_tick = ev.get("due_tick").and_then(Value::as_int).unwrap_or(0) as Tick;
+            let priority = ev.get("priority").and_then(Value::as_int).unwrap_or(0);
+            let event = ScheduledEvent {
+                token,
+                due_tick,
+                priority,
+                kind: ev.get("kind").and_then(Value::as_str).unwrap_or_default().to_string(),
+                target: ev.get("target").and_then(Value::as_str).unwrap_or_default().to_string(),
+                cancelled: ev.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+            };
+            scheduled_events.insert((due_tick, priority, token), event);
+        }
+        let cancelled_tokens: BTreeSet<u64> = list_of(body, "cancelled_tokens").iter().filter_map(|t| t.as_int().map(|t| t as u64)).collect();
+        // The counter is never below a token the queue still holds, whatever a damaged snapshot says (a token is never reused).
+        let next_sched_token = body
+            .get("next_sched_token")
+            .and_then(Value::as_int)
+            .map(|t| t as u64)
+            .unwrap_or(1)
+            .max(scheduled_events.keys().map(|(_, _, t)| t.saturating_add(1)).max().unwrap_or(1));
+        // Activity ids are never reused (spec 7.2): the counter is not below the number of activities the snapshot holds.
+        let saved_activities = st.get("activities").and_then(Value::as_map).map_or(0, |m| m.len() as u64);
+        let next_activity_seq = body.get("next_activity_seq").and_then(Value::as_int).map(|t| t as u64).unwrap_or(1).max(saved_activities + 1);
+        let observation_queue: VecDeque<Observation> = list_of(body, "observation_queue").iter().filter_map(Observation::from_value).collect();
+        let sources = list_of(body, "deferred_sources");
+        let mut deferred_events = VecDeque::new();
+        for (i, e) in list_of(body, "deferred_events").iter().enumerate() {
+            if let Ok(ev) = nexus::Event::from_value(e) {
+                deferred_events.push_back(DeferredEvent { source: sources.get(i).and_then(Value::as_str).map(str::to_string), event: ev });
+            }
+        }
+        let deferred_observations: VecDeque<Observation> = list_of(body, "deferred_observations").iter().filter_map(Observation::from_value).collect();
+        let applied_outcomes: BTreeSet<String> = list_of(body, "applied_outcomes").iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        let provider_cursors = st
+            .get("provider_cursors")
+            .and_then(Value::as_map)
+            .map(|cursors| cursors.iter().filter_map(|(k, v)| v.as_int().map(|n| (k.clone(), n as u64))).collect());
+        let life = AnimusKernel::parse_life(body.get("life").unwrap_or(&Value::Null));
+        let mut agents = BTreeMap::new();
+        let mut retired_ids = BTreeSet::new();
+        if let Some(agents_map) = st.get("agents").and_then(Value::as_map) {
+            for (id, av) in agents_map {
+                let arch = av.get("archetype").and_then(Value::as_str).unwrap_or("default");
+                let mut a = AgentRecord::new(id, arch);
+                a.world_entity = av.get("world_entity").map(nexus::RecordRef::from_value).transpose()?;
+                a.location = av.get("location").and_then(Value::as_str).map(str::to_string);
+                a.current_goal = av.get("current_goal").and_then(Value::as_str).map(str::to_string);
+                a.next_decision_tick = av.get("next_decision_tick").and_then(Value::as_int).unwrap_or(0);
+                if let Some(f) = av.get("fidelity").and_then(Value::as_str).and_then(FidelityProfile::parse) {
+                    a.fidelity = f;
+                }
+                if let Some(nm) = av.get("needs").and_then(Value::as_map) {
+                    for (nk, nv) in nm {
+                        if let Some(i) = nv.as_int() {
+                            a.needs.insert(nk.clone(), i);
+                        }
+                    }
+                }
+                let names = |k: &str| -> BTreeSet<String> { av.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+                a.capabilities = names("capabilities");
+                a.memberships = names("memberships");
+                // A snapshot from before the host could grant policies grants none.
+                a.observer_policies = names("observer_policies");
+                // A snapshot from before ended goals were kept holds none.
+                a.ended_goals = names("ended_goals");
+                a.preferences = av.get("preferences").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
+                a.lifecycle = match av.get("lifecycle").and_then(Value::as_str) {
+                    Some("suspended") => AgentLifecycle::Suspended,
+                    Some("migrating") => AgentLifecycle::Migrating,
+                    Some("retired") => AgentLifecycle::Retired,
+                    _ => AgentLifecycle::Active,
+                };
+                if a.lifecycle == AgentLifecycle::Retired {
+                    retired_ids.insert(id.clone());
+                }
+                a.goal_since_tick = av.get("goal_since_tick").and_then(Value::as_int).unwrap_or(0);
+                a.fidelity_since_tick = av.get("fidelity_since_tick").and_then(Value::as_int).unwrap_or(0);
+                a.fidelity_pinned = av.get("fidelity_pinned").and_then(Value::as_bool).unwrap_or(false);
+                agents.insert(id.clone(), a);
+            }
+        }
+        let beliefs: BTreeMap<String, BeliefStore> = st
+            .get("beliefs")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().map(|(id, bv)| (id.clone(), BeliefStore::from_value(bv))).collect())
+            .unwrap_or_default();
+        let plans: BTreeMap<String, ActivePlan> = st
+            .get("plans")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, pv)| Some((id.clone(), ActivePlan::from_value(pv)?))).collect())
+            .unwrap_or_default();
+        let activities: BTreeMap<String, ActivityInstance> = st
+            .get("activities")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, av)| Some((id.clone(), ActivityInstance::from_value(av)?))).collect())
+            .unwrap_or_default();
+        let routines: BTreeMap<String, RoutineDef> = st
+            .get("routines")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, rv)| Some((id.clone(), RoutineDef::from_value(rv)?))).collect())
+            .unwrap_or_default();
+        // Each lease as the snapshot writes it: {agent_id, executor_id, epoch, active} (spec 17), the agent the
+        // lease's scope and the executor its holder. Nothing is checked against the live state: a restore
+        // reconciles at the owner (NEXUS §18).
+        let leases = st.get("fidelity").and_then(|f| f.get("leases")).and_then(Value::as_list).map(|leases| {
+            leases
+                .iter()
+                .filter_map(|lv| {
+                    let epoch = lv.get("epoch").and_then(Value::as_int)?;
+                    Some(Lease {
+                        scope: lv.get("agent_id").and_then(Value::as_str)?.to_string(),
+                        holder: lv.get("executor_id").and_then(Value::as_str)?.to_string(),
+                        epoch: epoch as u64,
+                        active: lv.get("active").and_then(Value::as_bool).unwrap_or(true),
+                    })
+                })
+                .collect()
+        });
+        let mut intents = BTreeMap::new();
+        if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
+            for (id, iv) in intents_map {
+                // Each intent comes back in the state it was saved in. A name the kernel does not know is refused, not read
+                // as dispatched: a running or refused intent used to come back queued, and the restored kernel's state
+                // hash was not the saved one's.
+                let status = IntentStatus::parse(iv.get("status").and_then(Value::as_str).unwrap_or("dispatched"))
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("intent {id} has an unknown status")))?;
+                intents.insert(
+                    id.clone(),
+                    ActionIntent {
+                        intent_id: id.clone(),
+                        agent_id: req_str(iv, "agent_id")?,
+                        action_type: req_str(iv, "action_type")?,
+                        parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
+                        requested_tick: req_int(iv, "requested_tick")?,
+                        deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
+                        expected_revisions: BTreeMap::new(),
+                        idempotency_key: req_str(iv, "idempotency_key")?,
+                        execution_epoch: req_int(iv, "execution_epoch")? as u64,
+                        status,
+                        executor_id: req_str(iv, "executor_id")?,
+                        progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
+                        reservations: Vec::new(),
+                    },
+                );
+            }
+        }
+        // What the kernel answered through the contract (NEXUS §9): a replayed operation id is answered from its
+        // receipt and nothing is dispatched twice. A snapshot from before kept none.
+        let mut nexus_receipts = BTreeMap::new();
+        for (id, rv) in body.get("nexus_receipts").and_then(Value::as_map).into_iter().flatten() {
+            let hash = req_str(rv, "payload_hash")?.to_string();
+            let receipt = rv.get("receipt").map(nexus::Receipt::from_value).transpose()?.ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("receipt {id} has none")))?;
+            nexus_receipts.insert(id.clone(), (hash, receipt));
+        }
+        Ok(Restored {
+            tick,
+            agents,
+            retired_ids,
+            beliefs,
+            plans,
+            activities,
+            routines,
+            leases,
+            intents,
+            provider_cursors,
+            applied_outcomes,
+            provisional_tx,
+            failure_cooldowns,
+            intent_steps,
+            intent_basis,
+            intent_basis_order,
+            next_intent_seq,
+            scheduled_events,
+            cancelled_tokens,
+            next_sched_token,
+            next_activity_seq,
+            observation_queue,
+            deferred_events,
+            deferred_observations,
+            life,
+            nexus_receipts,
+        })
+    }
+
+    /// Replaces the kernel's state with what was read. What belonged to the state being replaced goes with it.
+    fn apply(self, k: &mut AnimusKernel) {
+        let Restored {
+            tick,
+            agents,
+            retired_ids,
+            beliefs,
+            plans,
+            activities,
+            routines,
+            leases,
+            intents,
+            provider_cursors,
+            applied_outcomes,
+            provisional_tx,
+            failure_cooldowns,
+            intent_steps,
+            intent_basis,
+            intent_basis_order,
+            next_intent_seq,
+            scheduled_events,
+            cancelled_tokens,
+            next_sched_token,
+            next_activity_seq,
+            observation_queue,
+            deferred_events,
+            deferred_observations,
+            life,
+            nexus_receipts,
+        } = self;
+        k.tick = tick;
+        // Observations queued before the restore belonged to the state being replaced; kept, they would be
+        // delivered a second time on top of the restored memory.
+        k.observation_queue = observation_queue;
+        k.deferred_events = deferred_events;
+        k.deferred_observations = deferred_observations;
+        // What the kernel put to the world for an actor's beliefs and goals belongs to the state being replaced; the
+        // replay resubmits each id, and the world answers from its receipts (NEXUS §9).
+        k.belief_receipts.clear();
+        k.belief_receipt_order.clear();
+        k.goal_receipts.clear();
+        k.goal_receipt_order.clear();
+        // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
+        k.provisional_backup = None;
+        k.provisional_tx = provisional_tx;
+        k.failure_cooldowns = failure_cooldowns;
+        k.intent_steps = intent_steps;
+        k.intent_basis = intent_basis;
+        k.intent_basis_order = intent_basis_order;
+        k.next_intent_seq = next_intent_seq;
+        k.scheduled_events = scheduled_events;
+        k.cancelled_tokens = cancelled_tokens;
+        k.next_sched_token = next_sched_token;
+        k.next_activity_seq = next_activity_seq;
+        k.applied_outcomes = applied_outcomes;
+        if let Some(cursors) = provider_cursors {
+            k.provider_cursors = cursors;
+        }
+        k.apply_life(life);
+        k.agents = agents;
+        k.retired_ids = retired_ids;
+        k.beliefs = beliefs;
+        k.plans = plans;
+        k.activities = activities;
+        k.routines = routines;
+        if let Some(leases) = leases {
+            k.fidelity.leases.restore(leases);
+        }
+        k.intents = intents;
+        k.nexus_receipts = nexus_receipts;
     }
 }
 
