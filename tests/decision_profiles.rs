@@ -610,3 +610,140 @@ fn a_failing_provider_gives_a_defined_result_and_other_subjects_advance() {
         assert!(k.agents["agent:b"].current_goal.is_some() && k.plans.contains_key("agent:b"));
     }
 }
+
+// ------------------------------------------------------------------------- recorded replay (A12, AN-V043, AN-05.T3)
+
+/// A deterministic external provider that alternates goals by tick parity and plans the matching action,
+/// counting every live call so replay can prove no live dispatch occurred.
+struct DeterministicExternal {
+    name: String,
+    calls: Rc<RefCell<usize>>,
+}
+
+impl animus::decision::DecisionProvider for DeterministicExternal {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        *self.calls.borrow_mut() += 1;
+        let pick = if request.tick % 2 == 1 { "goal:hunt" } else { "goal:guard" };
+        Ok(animus::decision::GoalResult::Selected(pick.into()))
+    }
+    fn plan(&mut self, request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        *self.calls.borrow_mut() += 1;
+        let step = if request.goal.id == "goal:hunt" { "action:hunt" } else { "action:guard" };
+        Ok(animus::decision::PlanOutcome {
+            work: Some(3),
+            ..animus::decision::PlanOutcome::planned(animus::ActivePlan {
+                goal_id: request.goal.id.clone(),
+                steps: vec![step.into()],
+                next_step: 0,
+                cost: 1,
+                dependencies: Default::default(),
+                valid: true,
+            })
+        })
+    }
+}
+
+fn commit_all(k: &mut AnimusKernel, tick: nexus::Tick) {
+    for intent in k.take_dispatched() {
+        k.apply_outcome(animus::ActionOutcome {
+            intent_id: intent.intent_id.clone(),
+            outcome_id: format!("ok:{tick}:{}", intent.intent_id),
+            status: animus::IntentStatus::Committed,
+            completion_tick: tick,
+            effects: Value::Null,
+            event_refs: vec![],
+            reason_code: "OK".into(),
+        })
+        .unwrap();
+    }
+}
+
+/// AN-05.T3 / A12 / AN-V043: "Recorded inputs and results permit replay as specified."
+/// External provider calls across ticks 1..=5 are recorded; restoring a snapshot at tick 1 and stepping through
+/// tick 5 with `RecordedProvider` and no live provider reaches the exact same state hash; a tampered record
+/// produces `ReplayMismatch` and changes nothing.
+#[test]
+fn recorded_results_replay_to_the_same_state_hash_with_no_live_dispatch() {
+    let mut pkg = package();
+    let mut ext = profile("profile:ext");
+    ext.agent = Some("agent:a".into());
+    ext.goal = Some(stage("host:det", 10));
+    ext.plan = Some(stage("host:det", 50));
+    let mut ref_p = profile("profile:ref");
+    ref_p.agent = Some("agent:b".into());
+    ref_p.goal = Some(stage(REFERENCE_PROVIDER, 10));
+    ref_p.plan = Some(stage(REFERENCE_PROVIDER, 50));
+    pkg.decision_profiles = vec![ext, ref_p];
+
+    // Live run: ticks 1 to 5, taking a snapshot after tick 1.
+    let live_calls = Rc::new(RefCell::new(0usize));
+    let mut live = pkg.instantiate().unwrap();
+    live.register_decision_provider("host:det", Box::new(DeterministicExternal { name: "host:det".into(), calls: live_calls.clone() })).unwrap();
+    live.step(1, 100).unwrap();
+    commit_all(&mut live, 1);
+    let snap_t1 = live.export_snapshot();
+    // The record is a run's trace and is not in the snapshot.
+    assert!(snap_t1.get("body").and_then(|b| b.get("decision_records")).is_none(), "decision records are not in the snapshot");
+    for tick in 2..=5 {
+        live.step(tick, 100).unwrap();
+        commit_all(&mut live, tick);
+    }
+    let live_hash_t5 = live.state_hash();
+    let records = live.decision_records().to_vec();
+    assert!(*live_calls.borrow() > 0, "live provider was called");
+    assert_eq!(records.len(), *live_calls.borrow(), "every non-reference call is recorded, and no reference call is");
+    assert!(records.iter().all(|r| r.provider == "host:det"), "reference provider calls are never recorded");
+    // Records round-trip through to_value / from_value for a host.
+    let serialized: Vec<Value> = records.iter().map(animus::decision::DecisionRecord::to_value).collect();
+    let reloaded: Vec<animus::decision::DecisionRecord> = serialized.iter().map(|v| animus::decision::DecisionRecord::from_value(v).unwrap()).collect();
+    assert_eq!(reloaded, records);
+
+    // Replay run: restore snapshot at tick 1, register RecordedProvider (no live provider!), step ticks 2..=5.
+    let mut replay = pkg.instantiate().unwrap();
+    replay.restore_snapshot(&snap_t1).unwrap();
+    replay.register_decision_provider("host:det", Box::new(animus::decision::RecordedProvider::new("host:det", reloaded.clone()))).unwrap();
+    let live_calls_before_replay = *live_calls.borrow();
+    for tick in 2..=5 {
+        replay.step(tick, 100).unwrap();
+        commit_all(&mut replay, tick);
+    }
+    assert_eq!(*live_calls.borrow(), live_calls_before_replay, "zero live dispatches during replay");
+    assert_eq!(replay.state_hash(), live_hash_t5, "replayed state hash at tick 5 matches the live run");
+
+    // Tampered record: modifying a recorded result without matching its hash yields ReplayMismatch and applies
+    // nothing to the subject.
+    let mut tampered = reloaded.clone();
+    let t2_goal = tampered.iter_mut().find(|r| r.tick == 2 && r.stage == animus::decision::DecisionStage::Goal).unwrap();
+    t2_goal.result = animus::decision::GoalResult::Selected("goal:hunt".into()).to_value();
+
+    // Direct lookup returns ReplayMismatch.
+    let direct = animus::decision::RecordedProvider::new("host:det", tampered.clone());
+    let orig_t2_goal = reloaded.iter().find(|r| r.tick == 2 && r.stage == animus::decision::DecisionStage::Goal).unwrap();
+    let mismatch = direct.lookup(animus::decision::DecisionStage::Goal, "agent:a", 2, &orig_t2_goal.request_hash).unwrap_err();
+    assert!(mismatch.reason.contains("hash"), "mismatch explains why: {mismatch}");
+
+    // Also tampering the request_hash yields ReplayMismatch.
+    let mut bad_req = reloaded.clone();
+    bad_req.iter_mut().find(|r| r.tick == 2 && r.stage == animus::decision::DecisionStage::Goal).unwrap().request_hash = "tampered".into();
+    let direct_req = animus::decision::RecordedProvider::new("host:det", bad_req);
+    assert!(direct_req.lookup(animus::decision::DecisionStage::Goal, "agent:a", 2, &orig_t2_goal.request_hash).is_err());
+
+    // Inside the kernel, the tampered record is refused with REPLAY_MISMATCH and changes nothing for agent:a.
+    let mut bad = pkg.instantiate().unwrap();
+    bad.restore_snapshot(&snap_t1).unwrap();
+    let goal_before = bad.agents["agent:a"].current_goal.clone();
+    let plan_before = bad.plans["agent:a"].clone();
+    bad.register_decision_provider("host:det", Box::new(animus::decision::RecordedProvider::new("host:det", tampered))).unwrap();
+    bad.step(2, 100).unwrap();
+    let t2_events: Vec<_> = bad.filter_events(Some("agent:a"), None).into_iter().filter(|e| e.tick == 2).collect();
+    assert_eq!(
+        t2_events.iter().map(|e| (e.event_type.as_str(), e.reason_code.as_str(), e.provider.as_deref())).collect::<Vec<_>>(),
+        vec![("goal.rejected", "REPLAY_MISMATCH", Some("host:det"))]
+    );
+    assert_eq!(bad.agents["agent:a"].current_goal, goal_before, "tampered record changes nothing");
+    assert_eq!(bad.plans["agent:a"], plan_before, "tampered record leaves plan untouched");
+    assert!(bad.take_dispatched().iter().all(|i| i.agent_id != "agent:a"), "no intent dispatched on mismatch");
+}

@@ -13,7 +13,7 @@ use crate::motivation::{ActivePlan, AgentActionDef, GoalDef};
 use crate::reference::GoapOutcome;
 use crate::types::AgentRecord;
 use nexus::json;
-use nexus::message::{req, req_str};
+use nexus::message::{req, req_int, req_str};
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -386,5 +386,210 @@ impl DecisionProvider for ReferenceProvider {
     fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome> {
         let (result, cut, work) = crate::motivation::plan_for_agent_counted(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, request.budget)?;
         Ok(PlanOutcome { result, cut, work: Some(work) })
+    }
+}
+
+// ------------------------------------------------------------------------------------ recorded replay (A12, AN-V043)
+
+/// Which decision stage a [`DecisionRecord`] or [`ReplayMismatch`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionStage {
+    Goal,
+    Plan,
+}
+
+impl DecisionStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DecisionStage::Goal => "goal",
+            DecisionStage::Plan => "plan",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "goal" => Ok(DecisionStage::Goal),
+            "plan" => Ok(DecisionStage::Plan),
+            other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown decision stage {other}"))),
+        }
+    }
+}
+
+/// One recorded call to a non-reference decision provider (addendum A12, AN-V043): the tick, subject, provider,
+/// stage, request hash, result hash, and serialized result (or error).
+///
+/// The record is a run's trace and is **not** in the kernel snapshot: a host reads it via
+/// [`crate::kernel::AnimusKernel::decision_records`], writes it with [`DecisionRecord::to_value`], and feeds it
+/// back through [`RecordedProvider`] when replaying without a live provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionRecord {
+    pub tick: Tick,
+    pub agent_id: String,
+    pub provider: String,
+    pub stage: DecisionStage,
+    pub request_hash: String,
+    pub result_hash: String,
+    pub result: Value,
+}
+
+impl DecisionRecord {
+    pub fn new(tick: Tick, agent_id: String, provider: String, stage: DecisionStage, request_hash: String, result: Value) -> Self {
+        let result_hash = json::hash(&result);
+        DecisionRecord { tick, agent_id, provider, stage, request_hash, result_hash, result }
+    }
+
+    /// Writes the record as data a host can persist beside a snapshot.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("tick", self.tick.into()),
+            ("agent_id", self.agent_id.as_str().into()),
+            ("provider", self.provider.as_str().into()),
+            ("stage", self.stage.as_str().into()),
+            ("request_hash", self.request_hash.as_str().into()),
+            ("result_hash", self.result_hash.as_str().into()),
+            ("result", self.result.clone()),
+        ])
+    }
+
+    /// Reads a record written by [`DecisionRecord::to_value`].
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(DecisionRecord {
+            tick: req_int(v, "tick")?,
+            agent_id: req_str(v, "agent_id")?,
+            provider: req_str(v, "provider")?,
+            stage: DecisionStage::parse(&req_str(v, "stage")?)?,
+            request_hash: req_str(v, "request_hash")?,
+            result_hash: req_str(v, "result_hash")?,
+            result: req(v, "result")?.clone(),
+        })
+    }
+}
+
+/// Refusal when a recorded decision cannot answer a replayed request (addendum A12: "Recorded results must match
+/// job identity, input context, and provider version. Do not reuse results for different inputs"): either no record
+/// matches the request hash, or the record's metadata or result hash was tampered with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayMismatch {
+    pub provider: String,
+    pub stage: DecisionStage,
+    pub agent_id: String,
+    pub tick: Tick,
+    pub request_hash: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for ReplayMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReplayMismatch ({} {} for {} at tick {}): {}", self.provider, self.stage.as_str(), self.agent_id, self.tick, self.reason)
+    }
+}
+
+impl std::error::Error for ReplayMismatch {}
+
+/// Marker in [`NexusError::details`] identifying a [`ReplayMismatch`].
+pub const REPLAY_MISMATCH_KIND: &str = "replay_mismatch";
+
+impl ReplayMismatch {
+    pub fn to_nexus_error(&self) -> NexusError {
+        NexusError::new(ErrorCode::RevisionConflict, self.to_string()).with_details(Value::map([
+            ("kind", REPLAY_MISMATCH_KIND.into()),
+            ("provider", self.provider.as_str().into()),
+            ("stage", self.stage.as_str().into()),
+            ("agent_id", self.agent_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("request_hash", self.request_hash.as_str().into()),
+            ("reason", self.reason.as_str().into()),
+        ]))
+    }
+}
+
+/// True when `err` came from a [`ReplayMismatch`].
+pub fn is_replay_mismatch(err: &NexusError) -> bool {
+    err.details.get("kind").and_then(Value::as_str) == Some(REPLAY_MISMATCH_KIND)
+}
+
+/// A decision provider that answers from recorded [`DecisionRecord`] entries by request hash, with no live
+/// dispatch (addendum A12, AN-V043). Any missing, mismatched or tampered record is refused with
+/// [`ReplayMismatch`], applying nothing.
+#[derive(Clone, Debug)]
+pub struct RecordedProvider {
+    name: String,
+    records: Vec<DecisionRecord>,
+}
+
+impl RecordedProvider {
+    pub fn new(name: impl Into<String>, records: Vec<DecisionRecord>) -> Self {
+        RecordedProvider { name: name.into(), records }
+    }
+
+    /// Finds and verifies the recorded decision for `(stage, agent_id, tick, request_hash)`, refusing any missing,
+    /// mismatched or tampered entry with [`ReplayMismatch`].
+    pub fn lookup(&self, stage: DecisionStage, agent_id: &str, tick: Tick, request_hash: &str) -> std::result::Result<&DecisionRecord, ReplayMismatch> {
+        let mismatch = |reason: String| ReplayMismatch {
+            provider: self.name.clone(),
+            stage,
+            agent_id: agent_id.to_string(),
+            tick,
+            request_hash: request_hash.to_string(),
+            reason,
+        };
+        let rec = self
+            .records
+            .iter()
+            .find(|r| r.provider == self.name && r.stage == stage && r.request_hash == request_hash)
+            .ok_or_else(|| mismatch("no recorded decision matches request hash".into()))?;
+        if rec.agent_id != agent_id || rec.tick != tick {
+            return Err(mismatch("recorded decision metadata does not match request".into()));
+        }
+        if json::hash(&rec.result) != rec.result_hash {
+            return Err(mismatch("recorded decision result hash mismatch".into()));
+        }
+        Ok(rec)
+    }
+
+    pub fn replay_goal(&self, request: &GoalRequest) -> std::result::Result<Result<GoalResult>, ReplayMismatch> {
+        let hash = request.revision();
+        let rec = self.lookup(DecisionStage::Goal, &request.agent_id, request.tick, &hash)?;
+        if let Some(err) = error_from_value(&rec.result) {
+            return Ok(Err(err));
+        }
+        GoalResult::from_value(&rec.result).map(Ok).map_err(|e| ReplayMismatch {
+            provider: self.name.clone(),
+            stage: DecisionStage::Goal,
+            agent_id: request.agent_id.clone(),
+            tick: request.tick,
+            request_hash: hash,
+            reason: format!("invalid recorded goal result: {e}"),
+        })
+    }
+
+    pub fn replay_plan(&self, request: &PlanRequest) -> std::result::Result<Result<PlanOutcome>, ReplayMismatch> {
+        let hash = request.revision();
+        let rec = self.lookup(DecisionStage::Plan, &request.agent_id, request.tick, &hash)?;
+        if let Some(err) = error_from_value(&rec.result) {
+            return Ok(Err(err));
+        }
+        PlanOutcome::from_value(&rec.result).map(Ok).map_err(|e| ReplayMismatch {
+            provider: self.name.clone(),
+            stage: DecisionStage::Plan,
+            agent_id: request.agent_id.clone(),
+            tick: request.tick,
+            request_hash: hash,
+            reason: format!("invalid recorded plan result: {e}"),
+        })
+    }
+}
+
+impl DecisionProvider for RecordedProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult> {
+        self.replay_goal(request).map_err(|m| m.to_nexus_error())?
+    }
+
+    fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome> {
+        self.replay_plan(request).map_err(|m| m.to_nexus_error())?
     }
 }

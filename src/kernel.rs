@@ -8,7 +8,7 @@ use crate::agency::{
 };
 use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::content::{AmbiguousProfile, DecisionProfile};
-use crate::decision::{DecisionProvider, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
+use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::fidelity::{AggregateCohort, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
@@ -349,6 +349,7 @@ struct CycleState {
     cancelled_tokens: BTreeSet<u64>,
     executed_scheduled: Vec<ScheduledEvent>,
     event_log: VecDeque<KernelEvent>,
+    decision_records: Vec<DecisionRecord>,
     journal_seq: u64,
     activities: BTreeMap<String, ActivityInstance>,
     routines: BTreeMap<String, RoutineDef>,
@@ -380,7 +381,7 @@ macro_rules! cycle_fields {
             tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
             intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
             observation_proposals, applied_outcomes, observation_queue, deferred_events, deferred_observations,
-            scheduled_events, cancelled_tokens, executed_scheduled, event_log, journal_seq, activities, routines,
+            scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
             contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
             belief_receipt_order, goal_receipts, goal_receipt_order, resync_count, backpressure_rejections,
@@ -466,6 +467,10 @@ pub struct AnimusKernel {
     decision_providers: BTreeMap<String, Box<dyn DecisionProvider>>,
     /// The kernel's own provider, under [`REFERENCE_PROVIDER`]: always there.
     reference: ReferenceProvider,
+    /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): tick, subject, provider, stage,
+    /// request hash, result hash, and result. This record is a run's trace and is not in the snapshot; a host reads
+    /// it from [`AnimusKernel::decision_records`] and writes it via [`DecisionRecord::to_value`].
+    decision_records: Vec<DecisionRecord>,
     /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Diagnostic only:
     /// not part of the canonical state.
     pub goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
@@ -603,6 +608,7 @@ impl AnimusKernel {
             decision_profiles: BTreeMap::new(),
             decision_providers: BTreeMap::new(),
             reference: ReferenceProvider,
+            decision_records: Vec::new(),
             goal_choices: BTreeMap::new(),
             intent_basis: BTreeMap::new(),
             intent_basis_order: VecDeque::new(),
@@ -912,18 +918,36 @@ impl AnimusKernel {
         self.decision_providers.keys().map(String::as_str).collect()
     }
 
+    /// Recorded calls to non-reference decision providers (addendum A12, AN-V043).
+    ///
+    /// This record is a run's trace and is **not** stored in the kernel snapshot: a host persists it separately via
+    /// [`DecisionRecord::to_value`] and supplies it to [`crate::decision::RecordedProvider`] for replay.
+    pub fn decision_records(&self) -> &[DecisionRecord] {
+        &self.decision_records
+    }
+
     /// Puts the goal stage to the provider the subject's profile names (addendum A6.2 "Goal selection"): the
     /// kernel's own under `"reference"`, else the host's registered by that name. An unregistered name is an error
-    /// the loop reports before it asks (one event, `PROVIDER_UNKNOWN`).
+    /// the loop reports before it asks (one event, `PROVIDER_UNKNOWN`). Every call to a non-reference provider is
+    /// recorded in [`AnimusKernel::decision_records`] for replay (addendum A12, AN-V043).
     fn goal_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::GoalRequest) -> Result<GoalResult> {
         let name = profile.and_then(|p| p.goal.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
         if name == REFERENCE_PROVIDER {
             return self.reference.select_goal(request);
         }
-        match self.decision_providers.get_mut(name) {
+        let request_hash = request.revision();
+        let res = match self.decision_providers.get_mut(name) {
             Some(provider) => provider.select_goal(request),
-            None => Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+            None => return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+        };
+        if !res.as_ref().err().map_or(false, crate::decision::is_replay_mismatch) {
+            let value = match &res {
+                Ok(r) => r.to_value(),
+                Err(e) => crate::decision::error_to_value(e),
+            };
+            self.decision_records.push(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), DecisionStage::Goal, request_hash, value));
         }
+        res
     }
 
     /// Puts the plan stage to the provider the subject's profile names, as [`AnimusKernel::goal_stage`] does.
@@ -932,10 +956,19 @@ impl AnimusKernel {
         if name == REFERENCE_PROVIDER {
             return self.reference.plan(request);
         }
-        match self.decision_providers.get_mut(name) {
+        let request_hash = request.revision();
+        let res = match self.decision_providers.get_mut(name) {
             Some(provider) => provider.plan(request),
-            None => Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+            None => return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+        };
+        if !res.as_ref().err().map_or(false, crate::decision::is_replay_mismatch) {
+            let value = match &res {
+                Ok(r) => r.to_value(),
+                Err(e) => crate::decision::error_to_value(e),
+            };
+            self.decision_records.push(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), DecisionStage::Plan, request_hash, value));
         }
+        res
     }
 
     /// A goal stage that gave no goal (addendum A6.4: "A rejected result may cause a new job, fallback, or wait"):
@@ -2400,8 +2433,9 @@ impl AnimusKernel {
                         goal_reason = "REJECTED";
                         None
                     }
-                    Err(_) => {
-                        self.reject_goal(&aid, profile.as_ref(), "PROVIDER_FAILED");
+                    Err(e) => {
+                        let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                        self.reject_goal(&aid, profile.as_ref(), reason);
                         goal_reason = "REJECTED";
                         None
                     }
@@ -2514,7 +2548,10 @@ impl AnimusKernel {
                             }
                         }
                     }
-                    Err(_) => self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "PROVIDER_FAILED", named, None),
+                    Err(e) => {
+                        let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                        self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, None);
+                    }
                 }
             }
             if awaiting_outcome {
