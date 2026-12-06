@@ -176,6 +176,14 @@ pub trait WorldProvider {
     fn watermark(&self) -> Tick;
     /// The events committed after `after_cursor`, in sequence order: the provider's `nexus::Event`s as they are.
     fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<Event>>;
+    /// The same page with the cursor to resume from, for a provider that keeps the cursor contract itself (NEXUS
+    /// §10): its next cursor advances past events an observer may not read, and it says itself when its history
+    /// is gone (`HISTORY_GAP`). The kernel then resumes after that cursor and reads no gap into a sequence the
+    /// observer may not read (I-16). `None`: the provider gives no page cursor, and the kernel reads the stream
+    /// by its sequence numbers (spec 6.3), resuming after the last event.
+    fn poll_page(&self, after_cursor: u64, limit: usize) -> Result<(Vec<Event>, Option<u64>)> {
+        Ok((self.poll_events(after_cursor, limit)?, None))
+    }
     fn query(&self, query: &Value) -> Result<Value>;
     fn validate(&self, command_type: &str, params: &Value) -> Result<bool>;
     fn submit(&mut self, command_id: &str, command_type: &str, params: &Value) -> Result<Receipt>;

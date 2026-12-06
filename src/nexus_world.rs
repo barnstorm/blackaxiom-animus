@@ -90,8 +90,15 @@ impl WorldProvider for NexusWorld {
     /// The provider's events as they are: NEXUS's `Event` is the kernel's event too, and the kernel reads
     /// each one's parties and visibility off it (`subject_ids`, `actor_id`, `visibility`, `witnesses`).
     fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<nexus::Event>> {
+        Ok(self.poll_page(after_cursor, limit)?.0)
+    }
+
+    /// The page as the contract gives it: its events and its own next cursor, which advances past events the
+    /// observer may not read (NEXUS §10, I-16). A world that answers `HISTORY_GAP` is resynchronized, not held
+    /// as failed.
+    fn poll_page(&self, after_cursor: u64, limit: usize) -> Result<(Vec<nexus::Event>, Option<u64>)> {
         let page = self.borrowed().read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, limit)?;
-        Ok(page.events)
+        Ok((page.events, Some(page.next_cursor)))
     }
 
     fn query(&self, query: &Value) -> Result<Value> {

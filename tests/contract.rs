@@ -24,11 +24,13 @@ struct TinyWorld {
     /// A world that keeps only its recent history (NEXUS §20): a read after a cursor before this is `HISTORY_GAP`.
     /// Settable after the world is handed to a kernel, which owns it from then on: a test keeps its own handle.
     compact_before: std::rc::Rc<std::cell::Cell<Option<Cursor>>>,
+    /// While set, what the world commits is restricted: only an observer holding that policy may read it (I-06).
+    restricted: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl TinyWorld {
     fn new() -> Self {
-        TinyWorld { tick: 0, rev: 0, events: Vec::new(), facts: Vec::new(), submitted: Vec::new(), intents: Vec::new(), commits_on_advance: None, compact_before: std::rc::Rc::new(std::cell::Cell::new(None)) }
+        TinyWorld { tick: 0, rev: 0, events: Vec::new(), facts: Vec::new(), submitted: Vec::new(), intents: Vec::new(), commits_on_advance: None, compact_before: std::rc::Rc::new(std::cell::Cell::new(None)), restricted: std::rc::Rc::new(std::cell::Cell::new(false)) }
     }
     fn frontier(&self) -> Frontier {
         Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
@@ -78,7 +80,7 @@ impl Provider for TinyWorld {
             payload: intent.parameters.clone(),
             cause_event_ids: vec![],
             correlation_id: Some(intent.operation_id.clone()),
-            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            visibility: if self.restricted.get() { "restricted".to_string() } else { nexus::provider::PUBLIC_POLICY.to_string() },
             schema_version: 1,
         });
         self.submitted.push(intent.action_type.clone());
@@ -259,6 +261,71 @@ fn a_history_gap_answered_to_a_kernel_with_its_own_world_resynchronizes_too() {
     k.step(2, 100).unwrap();
     assert_eq!(k.resync_count, 1);
     assert!(k.inspect().failed_providers.is_empty());
+}
+
+
+/// NEXUS §10: "a filtered stream shall expose a next cursor even when intervening events are not visible"; I-16:
+/// "Invisible events do not cause false gaps." A kernel with a world of its own, wrapped in `NexusWorld`, reads
+/// the world's journal through its observer: the kernel's cursor follows the page's next cursor, past what the
+/// observer may not read, and a sequence the observer may not read is not taken for a gap. A world that keeps
+/// the cursor contract says itself when its history is gone (`HISTORY_GAP`); the kernel reads missing sequences
+/// only on a feed that gives no page cursor of its own.
+#[test]
+fn a_filtered_streams_cursor_follows_its_page_and_invisible_events_are_not_gaps() {
+    use animus::{PerceptionRecipients, PerceptionRule, PerceptionSource};
+    use animus::types::AgentRecord;
+    let mut world = TinyWorld::new();
+    world.tick = 10;
+    let restricted = std::rc::Rc::clone(&world.restricted);
+    let mut k = running_kernel("filtered");
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    // Every event says of its `place` whether it is `open`.
+    k.perception_rules.push(PerceptionRule {
+        id: "perception:place_open".into(),
+        event_type: "*".into(),
+        subject: PerceptionSource::Payload("place".into()),
+        predicate: PerceptionSource::Literal("open".into()),
+        value: PerceptionSource::Payload("open".into()),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: vec![],
+    });
+    // The kernel's observer may read public events only.
+    k.register_nexus_provider(Box::new(world), Observer::scoped("animus", &[])).unwrap();
+    let cursor = |k: &AnimusKernel| k.canonical_state().get("provider_cursors").and_then(|c| c.get("tiny:world")).and_then(Value::as_int);
+    let commit = |k: &mut AnimusKernel, op: &str, place: &str| k.provider_mut("tiny:world").unwrap().submit(op, "example:state", &Value::map([("place", place.into()), ("open", true.into())])).unwrap();
+
+    // 1 is public, 2 and 3 are not, 4 is again, and 5 and 6 are not: invisible events between visible ones and at the tail.
+    commit(&mut k, "op:1", "bridge");
+    restricted.set(true);
+    commit(&mut k, "op:2", "quay");
+    commit(&mut k, "op:3", "gate");
+    restricted.set(false);
+    commit(&mut k, "op:4", "tower");
+    restricted.set(true);
+    commit(&mut k, "op:5", "wall");
+    commit(&mut k, "op:6", "door");
+    restricted.set(false);
+    k.step(1, 100).unwrap();
+
+    assert_eq!(k.beliefs["agent:a"].get("bridge", "open"), &Value::Bool(true));
+    assert_eq!(k.beliefs["agent:a"].get("tower", "open"), &Value::Bool(true), "the visible event after invisible ones was perceived");
+    for hidden in ["quay", "gate", "wall", "door"] {
+        assert_eq!(k.beliefs["agent:a"].get(hidden, "open"), &Value::Unknown, "{hidden} is not the observer's to read");
+    }
+    assert_eq!(cursor(&k), Some(6), "the cursor is the page's next cursor, past what the observer may not read");
+    assert_eq!(k.resync_count, 0, "invisible events are not taken for a gap");
+    assert!(k.filter_events(None, Some(animus::vocabulary::event::PROVIDER_RESYNCHRONIZED)).is_empty());
+
+    // The next poll asks after it: a new public event is perceived once, and nothing older is read again.
+    commit(&mut k, "op:7", "bell");
+    k.step(2, 100).unwrap();
+    assert_eq!(k.beliefs["agent:a"].get("bell", "open"), &Value::Bool(true));
+    assert_eq!(cursor(&k), Some(7));
+    assert_eq!(k.resync_count, 0);
+    assert_eq!(k.beliefs["agent:a"].episodes.iter().filter(|e| e.subject == "bridge").count(), 1, "perceived once");
 }
 
 

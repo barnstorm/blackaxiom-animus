@@ -1894,9 +1894,18 @@ impl AnimusKernel {
         let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
         for pid in provider_ids {
             let cursor = self.provider_cursors.get(&pid).copied().unwrap_or(0);
-            let polled = self.providers.get(&pid).unwrap().poll_events(cursor, 256);
+            let polled = self.providers.get(&pid).unwrap().poll_page(cursor, 256);
             match polled {
-                Ok(events) => {
+                // A provider that keeps the cursor contract (NEXUS §10): the kernel resumes after the page's own next
+                // cursor and reads no gap into a sequence the observer may not read (I-16); the provider says itself
+                // when its history is gone.
+                Ok((events, Some(next_cursor))) => {
+                    self.failed_providers.remove(&pid);
+                    self.provider_cursors.insert(pid.clone(), next_cursor);
+                    self.perceive_bounded(events, now, Some(&pid));
+                }
+                // A feed under its own sequence numbers, with no page cursor: a missing sequence is the gap (spec 6.3).
+                Ok((events, None)) => {
                     self.failed_providers.remove(&pid);
                     let mut expected_next = cursor + 1;
                     let mut contiguous = 0usize;
