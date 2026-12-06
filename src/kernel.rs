@@ -777,6 +777,9 @@ impl AnimusKernel {
         if self.collectives.contains_key(&collective.subject_id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("collective {} already registered", collective.subject_id)));
         }
+        if collective.autonomous {
+            self.beliefs.entry(collective.subject_id.clone()).or_default();
+        }
         self.collectives.insert(collective.subject_id.clone(), collective);
         Ok(())
     }
@@ -828,6 +831,339 @@ impl AnimusKernel {
         let subj = a.recipient_id.clone();
         self.record_event(&subj, &assignment_event(next), assignment_id, "TRANSITION");
         Ok(())
+    }
+
+    /// Recipient accepts or declines a proposed assignment (A5.2). On decline, triggers the issuing collective's
+    /// configured failure policy (`Replan`, `Reassign`, `Escalate`, `Abort`).
+    pub fn respond_assignment(&mut self, assignment_id: &str, accept: bool, reason: &str) -> Result<()> {
+        let (issuer_id, recipient_id) = {
+            let a = self
+                .assignments
+                .get(assignment_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
+            (a.issuer_id.clone(), a.recipient_id.clone())
+        };
+        if accept {
+            self.update_assignment_status(assignment_id, AssignmentStatus::Accepted)?;
+            self.update_assignment_status(assignment_id, AssignmentStatus::Active)?;
+            if let Some(col) = self.collectives.get_mut(&issuer_id) {
+                if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                    task.status = AssignmentStatus::Active;
+                }
+            }
+        } else {
+            self.update_assignment_status(assignment_id, AssignmentStatus::Declined)?;
+            self.on_collective_task_failed(&issuer_id, assignment_id, &recipient_id, AssignmentStatus::Declined, reason);
+        }
+        Ok(())
+    }
+
+    /// Reports a terminal outcome (`Fulfilled` or `Failed`) for an active assignment (A5.2, A5.3).
+    /// On failure, triggers the issuing collective's configured failure policy.
+    pub fn report_assignment_outcome(&mut self, assignment_id: &str, fulfilled: bool, reason: &str) -> Result<()> {
+        let (issuer_id, recipient_id) = {
+            let a = self
+                .assignments
+                .get(assignment_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
+            (a.issuer_id.clone(), a.recipient_id.clone())
+        };
+        let next = if fulfilled { AssignmentStatus::Fulfilled } else { AssignmentStatus::Failed };
+        self.update_assignment_status(assignment_id, next)?;
+        if fulfilled {
+            if let Some(col) = self.collectives.get_mut(&issuer_id) {
+                if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                    task.status = AssignmentStatus::Fulfilled;
+                }
+            }
+        } else {
+            self.on_collective_task_failed(&issuer_id, assignment_id, &recipient_id, AssignmentStatus::Failed, reason);
+        }
+        Ok(())
+    }
+
+    fn on_collective_task_failed(
+        &mut self,
+        issuer_id: &str,
+        assignment_id: &str,
+        recipient_id: &str,
+        status: AssignmentStatus,
+        reason: &str,
+    ) {
+        use crate::agency::CollectiveFailurePolicy;
+        let now = self.tick;
+        let Some((policy, lease_ticks, action_step, leader_id, has_other_candidate)) = self.collectives.get_mut(issuer_id).and_then(|col| {
+            let task = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id))?;
+            task.declined_by.insert(recipient_id.to_string());
+            let action_step = task.action_step.clone();
+            let declined = task.declined_by.clone();
+            let has_other = col.members.iter().any(|m| !declined.contains(m));
+            Some((col.failure_policy, col.lease_ticks.max(1), action_step, col.leader_id.clone(), has_other))
+        }) else {
+            return;
+        };
+
+        let effective = match policy {
+            CollectiveFailurePolicy::Reassign if has_other_candidate => CollectiveFailurePolicy::Reassign,
+            CollectiveFailurePolicy::Reassign => CollectiveFailurePolicy::Replan,
+            other => other,
+        };
+
+        match effective {
+            CollectiveFailurePolicy::Reassign => {
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                        task.assignee = None;
+                        task.assignment_id = None;
+                        task.status = AssignmentStatus::Proposed;
+                    }
+                }
+            }
+            CollectiveFailurePolicy::Replan => {
+                self.failure_cooldowns.insert((issuer_id.to_string(), action_step.clone()), now + lease_ticks);
+                self.record_event(issuer_id, event::ACTION_COOLDOWN, &action_step, reason);
+                if let Some(plan) = self.plans.get_mut(issuer_id) {
+                    plan.valid = false;
+                }
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    col.shared_plan.clear();
+                    col.shared_plan_steps.clear();
+                }
+            }
+            CollectiveFailurePolicy::Escalate => {
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                        task.status = AssignmentStatus::Suspended;
+                    }
+                }
+                self.record_event(issuer_id, event::COLLECTIVE_ESCALATED, assignment_id, reason);
+                if let Some(leader) = leader_id.filter(|l| self.agents.contains_key(l)) {
+                    self.carry_observation(Observation {
+                        recipient: leader,
+                        subject: issuer_id.to_string(),
+                        predicate: "assignment_escalated".into(),
+                        value: status.as_str().into(),
+                        tick: now,
+                        source: format!("assignment:{assignment_id}"),
+                        confidence: 1000,
+                        expiry_tick: None,
+                        evidence: Value::map([("assignment", assignment_id.into()), ("reason", reason.into())]),
+                    });
+                }
+            }
+            CollectiveFailurePolicy::Abort => {
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    for t in &mut col.shared_plan {
+                        if !t.status.is_terminal() {
+                            t.status = AssignmentStatus::Revoked;
+                        }
+                    }
+                    col.active_goal = None;
+                    col.shared_plan.clear();
+                    col.shared_plan_steps.clear();
+                }
+                self.plans.remove(issuer_id);
+            }
+        }
+    }
+
+    /// Autonomous decision lifecycle for registered collectives with `autonomous == true` (addendum A5.1-A5.3).
+    /// Selects a collective goal from permitted observations, produces a shared plan without a domain-specific
+    /// controller, and issues authorized assignments to eligible members.
+    pub(crate) fn run_autonomous_collectives(&mut self) {
+        let now = self.tick;
+        let ids: Vec<String> = self
+            .collectives
+            .iter()
+            .filter(|(_, c)| c.autonomous)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let empty = BeliefStore::default();
+        for cid in ids {
+            // Expire overdue assignments issued by this collective.
+            let overdue: Vec<(String, String)> = self
+                .assignments
+                .values()
+                .filter(|a| a.issuer_id == cid && !a.status.is_terminal() && a.deadline_tick.map_or(false, |d| now >= d))
+                .map(|a| (a.assignment_id.clone(), a.recipient_id.clone()))
+                .collect();
+            for (aid, recipient) in overdue {
+                if self.update_assignment_status(&aid, AssignmentStatus::Expired).is_ok() {
+                    self.on_collective_task_failed(&cid, &aid, &recipient, AssignmentStatus::Expired, "DEADLINE");
+                }
+            }
+
+            let Some(col) = self.collectives.get(&cid).cloned() else { continue };
+
+            // Assemble permitted beliefs: direct collective observations plus designated leader's permitted beliefs.
+            // Never reads private beliefs of arbitrary members (A5.1).
+            let mut bs = self.beliefs.get(&cid).cloned().unwrap_or_default();
+            if let Some(ref leader) = col.leader_id {
+                if let Some(lbs) = self.beliefs.get(leader) {
+                    for (k, b) in &lbs.beliefs {
+                        bs.beliefs.entry(k.clone()).or_insert_with(|| b.clone());
+                    }
+                }
+            }
+
+            // Build synthetic subject record with union of active members' capabilities for planning.
+            let mut synth = AgentRecord::new(&cid, "collective");
+            synth.current_goal = col.active_goal.clone();
+            for m in &col.members {
+                if let Some(a) = self.agents.get(m).filter(|a| a.lifecycle == AgentLifecycle::Active) {
+                    for cap in &a.capabilities {
+                        synth.capabilities.insert(cap.clone());
+                    }
+                }
+            }
+
+            // Filter eligible goals: collective_goals if declared, else all loaded goals.
+            let goals: Vec<GoalDef> = if col.collective_goals.is_empty() {
+                self.goals.clone()
+            } else {
+                self.goals.iter().filter(|g| col.collective_goals.contains(&g.id)).cloned().collect()
+            };
+            if goals.is_empty() {
+                continue;
+            }
+
+            let chosen = select_goal(&synth, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+            let Some(goal) = chosen else { continue };
+
+            if col.active_goal.as_deref() != Some(goal.id.as_str()) {
+                if let Some(c) = self.collectives.get_mut(&cid) {
+                    c.active_goal = Some(goal.id.clone());
+                    c.revision += 1;
+                }
+                self.record_event(&cid, event::GOAL_SELECTED, &goal.id, "UTILITY");
+            }
+
+            let needs_plan = self.plans.get(&cid).map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete())
+                || self.collectives[&cid].shared_plan.is_empty();
+            if needs_plan && !self.actions.is_empty() {
+                let cooling: BTreeSet<String> = self
+                    .failure_cooldowns
+                    .iter()
+                    .filter(|((ag, _), until)| ag == &cid && **until > now)
+                    .map(|((_, s), _)| s.clone())
+                    .collect();
+                let outcome = crate::motivation::plan_for_agent_excluding(&synth, &bs, &goal, &self.actions, &cooling, self.cfg.max_planning_expansions);
+                if let Ok((Ok(plan), _)) = outcome {
+                    let scope = if col.assignment_scope.is_empty() { cid.clone() } else { col.assignment_scope.clone() };
+                    let tasks: Vec<crate::agency::SharedPlanTask> = plan
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, step)| crate::agency::SharedPlanTask {
+                            step_index: idx,
+                            action_step: step.clone(),
+                            scope: scope.clone(),
+                            assignee: None,
+                            assignment_id: None,
+                            status: AssignmentStatus::Proposed,
+                            declined_by: BTreeSet::new(),
+                        })
+                        .collect();
+                    if let Some(c) = self.collectives.get_mut(&cid) {
+                        c.shared_plan_steps = plan.steps.clone();
+                        c.shared_plan = tasks;
+                        c.revision += 1;
+                    }
+                    self.plans.insert(cid.clone(), plan);
+                    self.record_event(&cid, event::PLAN_GENERATED, &goal.id, "GOAP");
+                }
+            }
+
+            // Issue an authorized assignment for the next ready unassigned step in the shared plan.
+            let next_task = self.collectives.get(&cid).and_then(|c| {
+                for (i, t) in c.shared_plan.iter().enumerate() {
+                    if t.status == AssignmentStatus::Fulfilled {
+                        continue;
+                    }
+                    if t.assignment_id.is_none() && t.status == AssignmentStatus::Proposed {
+                        return Some((i, t.clone()));
+                    }
+                    // Earlier step is still in progress or suspended: respect step dependency order.
+                    return None;
+                }
+                None
+            });
+
+            if let Some((task_idx, task)) = next_task {
+                let (base_action_id, _) = crate::motivation::split_grounded(&task.action_step);
+                let req_caps: BTreeSet<String> = self
+                    .actions
+                    .iter()
+                    .find(|a| a.id == base_action_id)
+                    .map(|a| a.required_capabilities.clone())
+                    .unwrap_or_default();
+                let busy: BTreeSet<String> = self
+                    .assignments
+                    .values()
+                    .filter(|a| a.issuer_id == cid && !a.status.is_terminal())
+                    .map(|a| a.recipient_id.clone())
+                    .collect();
+                let mut eligible: Vec<(usize, String)> = col
+                    .members
+                    .iter()
+                    .filter(|m| !busy.contains(*m) && !task.declined_by.contains(*m))
+                    .filter(|m| {
+                        self.agents.get(*m).map_or(false, |a| {
+                            a.lifecycle == AgentLifecycle::Active && req_caps.iter().all(|cap| a.capabilities.contains(cap))
+                        })
+                    })
+                    .map(|m| (self.agents[m].active_intents.len(), m.clone()))
+                    .collect();
+                eligible.sort();
+                if let Some((_, member)) = eligible.into_iter().next() {
+                    let id = format!("assignment.{}", self.next_assignment_seq);
+                    self.next_assignment_seq += 1;
+                    let record = AssignmentRecord {
+                        assignment_id: id.clone(),
+                        issuer_id: cid.clone(),
+                        recipient_id: member.clone(),
+                        activity_def_id: task.action_step.clone(),
+                        scope: task.scope.clone(),
+                        priority_class: col.priority_class,
+                        deadline_tick: Some(now + col.lease_ticks.max(1)),
+                        compulsory: col.compulsory,
+                        status: AssignmentStatus::Proposed,
+                        cause: format!("collective goal {} step {}", goal.id, task.step_index),
+                    };
+                    match self.propose_assignment(record) {
+                        Ok(asgn_id) => {
+                            if let Some(c) = self.collectives.get_mut(&cid) {
+                                if let Some(t) = c.shared_plan.get_mut(task_idx) {
+                                    t.assignee = Some(member.clone());
+                                    t.assignment_id = Some(asgn_id.clone());
+                                }
+                            }
+                            if col.auto_accept {
+                                let own = {
+                                    let (mgoals, _) = self.profile_for(&member);
+                                    let mbs = self.beliefs.get(&member).unwrap_or(&empty);
+                                    self.agents
+                                        .get(&member)
+                                        .and_then(|a| select_goal(a, mbs, &mgoals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class))
+                                        .unwrap_or(i64::MIN)
+                                };
+                                if !col.compulsory && own > col.priority_class {
+                                    let _ = self.respond_assignment(&asgn_id, false, "HIGHER_PRIORITY");
+                                } else {
+                                    let _ = self.respond_assignment(&asgn_id, true, "ACCEPTED");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.record_event(&cid, event::ASSIGNMENT_REJECTED, &task.action_step, e.code.as_str());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- Addendum 01: Same-Tick Provisional Transactions (A11, AN-V039)
@@ -2248,6 +2584,9 @@ impl AnimusKernel {
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
             let key = (obs.subject.clone(), obs.predicate.clone());
             let mut formed_or_confirmed = false;
+            if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
+                self.beliefs.insert(obs.recipient.clone(), BeliefStore::default());
+            }
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
                 let before = bs.beliefs.get(&key).cloned();
                 bs.observe(obs.clone());
@@ -2355,6 +2694,7 @@ impl AnimusKernel {
 
         // Groups hand out work, and each agent's level of detail is chosen, before anyone decides.
         self.run_collectives();
+        self.run_autonomous_collectives();
         self.apply_fidelity();
 
         // 7-9. Evaluate due agents, select goals, plan from beliefs, and dispatch (or propose in Observation mode).

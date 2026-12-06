@@ -321,6 +321,21 @@ impl AssignmentStatus {
         }
     }
 
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "proposed" => Some(AssignmentStatus::Proposed),
+            "accepted" => Some(AssignmentStatus::Accepted),
+            "declined" => Some(AssignmentStatus::Declined),
+            "active" => Some(AssignmentStatus::Active),
+            "suspended" => Some(AssignmentStatus::Suspended),
+            "fulfilled" => Some(AssignmentStatus::Fulfilled),
+            "failed" => Some(AssignmentStatus::Failed),
+            "revoked" => Some(AssignmentStatus::Revoked),
+            "expired" => Some(AssignmentStatus::Expired),
+            _ => None,
+        }
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -340,6 +355,84 @@ impl AssignmentStatus {
     }
 }
 
+/// Configured response when a collective assignment is declined, failed, or expired (A5.2, A5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectiveFailurePolicy {
+    Replan,
+    Reassign,
+    Escalate,
+    Abort,
+}
+
+impl Default for CollectiveFailurePolicy {
+    fn default() -> Self {
+        CollectiveFailurePolicy::Replan
+    }
+}
+
+impl CollectiveFailurePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CollectiveFailurePolicy::Replan => "replan",
+            CollectiveFailurePolicy::Reassign => "reassign",
+            CollectiveFailurePolicy::Escalate => "escalate",
+            CollectiveFailurePolicy::Abort => "abort",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "replan" => Some(CollectiveFailurePolicy::Replan),
+            "reassign" => Some(CollectiveFailurePolicy::Reassign),
+            "escalate" => Some(CollectiveFailurePolicy::Escalate),
+            "abort" => Some(CollectiveFailurePolicy::Abort),
+            _ => None,
+        }
+    }
+}
+
+/// One step of a collective's shared plan with separate assignment and progress tracking (A5.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedPlanTask {
+    pub step_index: usize,
+    pub action_step: String,
+    pub scope: String,
+    pub assignee: Option<String>,
+    pub assignment_id: Option<String>,
+    pub status: AssignmentStatus,
+    pub declined_by: BTreeSet<String>,
+}
+
+impl SharedPlanTask {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("step_index", (self.step_index as i64).into()),
+            ("action_step", self.action_step.as_str().into()),
+            ("scope", self.scope.as_str().into()),
+            ("assignee", self.assignee.as_deref().map_or(Value::Null, Value::from)),
+            ("assignment_id", self.assignment_id.as_deref().map_or(Value::Null, Value::from)),
+            ("status", self.status.as_str().into()),
+            ("declined_by", Value::List(self.declined_by.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        Some(SharedPlanTask {
+            step_index: v.get("step_index").and_then(Value::as_int).unwrap_or(0) as usize,
+            action_step: v.get("action_step")?.as_str()?.to_string(),
+            scope: v.get("scope").and_then(Value::as_str).unwrap_or("").to_string(),
+            assignee: v.get("assignee").and_then(Value::as_str).map(str::to_string),
+            assignment_id: v.get("assignment_id").and_then(Value::as_str).map(str::to_string),
+            status: v.get("status").and_then(Value::as_str).and_then(AssignmentStatus::parse).unwrap_or(AssignmentStatus::Proposed),
+            declined_by: v
+                .get("declined_by")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+        })
+    }
+}
+
 /// Collective agent coordinating members through authorized assignments (A5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectiveAgent {
@@ -350,6 +443,26 @@ pub struct CollectiveAgent {
     pub collective_goals: Vec<String>,
     pub shared_plan_steps: Vec<String>,
     pub revision: u64,
+    /// Optional designated leader whose permitted beliefs the collective may read (A5.1).
+    pub leader_id: Option<String>,
+    /// Scope used when proposing assignments for shared plan tasks; validated against `delegated_scopes`.
+    pub assignment_scope: String,
+    /// Configured response on declined, failed, or expired assignments (A5.2, A5.3).
+    pub failure_policy: CollectiveFailurePolicy,
+    /// Currently selected collective goal (A5.1).
+    pub active_goal: Option<String>,
+    /// Shared plan tasks with per-step assignment progress (A5.3).
+    pub shared_plan: Vec<SharedPlanTask>,
+    /// Whether assignments are compulsory (requires explicit domain authority, A5.2).
+    pub compulsory: bool,
+    /// Priority class of assignments issued by this collective.
+    pub priority_class: i64,
+    /// Lease duration in ticks for assignments issued by this collective.
+    pub lease_ticks: Tick,
+    /// When true, the kernel runs the autonomous goal-selection, planning, and assignment lifecycle for this collective.
+    pub autonomous: bool,
+    /// When true, recipients automatically accept/decline by priority; when false, recipients respond explicitly.
+    pub auto_accept: bool,
 }
 
 impl CollectiveAgent {
@@ -361,20 +474,61 @@ impl CollectiveAgent {
             collective_goals: Vec::new(),
             shared_plan_steps: Vec::new(),
             revision: 1,
+            leader_id: None,
+            assignment_scope: String::new(),
+            failure_policy: CollectiveFailurePolicy::Replan,
+            active_goal: None,
+            shared_plan: Vec::new(),
+            compulsory: false,
+            priority_class: 0,
+            lease_ticks: 10,
+            autonomous: false,
+            auto_accept: true,
         }
     }
 
     /// The collective as a snapshot writes it (A12: "collective records"): a registered collective and the scopes
     /// delegated to it survive a restore, so an assignment it issues afterwards is authorised.
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("subject_id", self.subject_id.as_str().into()),
-            ("members", Value::List(self.members.iter().map(|s| s.as_str().into()).collect())),
-            ("delegated_scopes", Value::List(self.delegated_scopes.iter().map(|s| s.as_str().into()).collect())),
-            ("collective_goals", Value::List(self.collective_goals.iter().map(|s| s.as_str().into()).collect())),
-            ("shared_plan_steps", Value::List(self.shared_plan_steps.iter().map(|s| s.as_str().into()).collect())),
-            ("revision", (self.revision as i64).into()),
-        ])
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("subject_id".into(), self.subject_id.as_str().into());
+        m.insert("members".into(), Value::List(self.members.iter().map(|s| s.as_str().into()).collect()));
+        m.insert("delegated_scopes".into(), Value::List(self.delegated_scopes.iter().map(|s| s.as_str().into()).collect()));
+        m.insert("collective_goals".into(), Value::List(self.collective_goals.iter().map(|s| s.as_str().into()).collect()));
+        m.insert("shared_plan_steps".into(), Value::List(self.shared_plan_steps.iter().map(|s| s.as_str().into()).collect()));
+        m.insert("revision".into(), (self.revision as i64).into());
+        // Autonomous lifecycle fields written only when non-default so passive collectives keep their exact hash.
+        if let Some(ref leader) = self.leader_id {
+            m.insert("leader_id".into(), leader.as_str().into());
+        }
+        if !self.assignment_scope.is_empty() {
+            m.insert("assignment_scope".into(), self.assignment_scope.as_str().into());
+        }
+        if self.failure_policy != CollectiveFailurePolicy::Replan {
+            m.insert("failure_policy".into(), self.failure_policy.as_str().into());
+        }
+        if let Some(ref g) = self.active_goal {
+            m.insert("active_goal".into(), g.as_str().into());
+        }
+        if !self.shared_plan.is_empty() {
+            m.insert("shared_plan".into(), Value::List(self.shared_plan.iter().map(SharedPlanTask::to_value).collect()));
+        }
+        if self.compulsory {
+            m.insert("compulsory".into(), true.into());
+        }
+        if self.priority_class != 0 {
+            m.insert("priority_class".into(), self.priority_class.into());
+        }
+        if self.lease_ticks != 10 {
+            m.insert("lease_ticks".into(), self.lease_ticks.into());
+        }
+        if self.autonomous {
+            m.insert("autonomous".into(), true.into());
+        }
+        if !self.auto_accept {
+            m.insert("auto_accept".into(), false.into());
+        }
+        Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Option<Self> {
@@ -386,6 +540,24 @@ impl CollectiveAgent {
             collective_goals: v.get("collective_goals").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             shared_plan_steps: v.get("shared_plan_steps").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             revision: v.get("revision").and_then(Value::as_int).unwrap_or(1) as u64,
+            leader_id: v.get("leader_id").and_then(Value::as_str).map(str::to_string),
+            assignment_scope: v.get("assignment_scope").and_then(Value::as_str).unwrap_or("").to_string(),
+            failure_policy: v
+                .get("failure_policy")
+                .and_then(Value::as_str)
+                .and_then(CollectiveFailurePolicy::parse)
+                .unwrap_or(CollectiveFailurePolicy::Replan),
+            active_goal: v.get("active_goal").and_then(Value::as_str).map(str::to_string),
+            shared_plan: v
+                .get("shared_plan")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(SharedPlanTask::from_value).collect())
+                .unwrap_or_default(),
+            compulsory: v.get("compulsory").and_then(Value::as_bool).unwrap_or(false),
+            priority_class: v.get("priority_class").and_then(Value::as_int).unwrap_or(0),
+            lease_ticks: v.get("lease_ticks").and_then(Value::as_int).unwrap_or(10),
+            autonomous: v.get("autonomous").and_then(Value::as_bool).unwrap_or(false),
+            auto_accept: v.get("auto_accept").and_then(Value::as_bool).unwrap_or(true),
         })
     }
 }
