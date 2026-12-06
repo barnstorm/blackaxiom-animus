@@ -427,6 +427,33 @@ fn an_unanswered_order_expires_and_assignments_survive_a_snapshot() {
     assert_eq!(believed(&k, "agent:captain", "site:b", "ordered_to_outcome"), "expired".into());
 }
 
+/// Spec 13: "Carry deferred work forward." An order a collective gives, and the word that it is over, are
+/// observations the kernel makes itself: when they do not fit the observation queue they are carried, not
+/// dropped, so every member hears its order and the leader hears how each went (V-021).
+#[test]
+fn orders_and_their_end_that_do_not_fit_the_queue_are_carried_not_dropped() {
+    let mut k = company_kernel();
+    k.actions.clear(); // nobody can march, so every order runs out its lease
+    k.cfg.max_queue_depth = 1;
+    k.step(1, 100).unwrap();
+    assert_eq!(open(&k).len(), 2);
+    assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
+    assert_eq!(k.deferred_observations(), 1, "the second order waits for the queue");
+    k.step(2, 100).unwrap();
+    assert_eq!(believed(&k, "agent:s1", "site:b", "ordered_to"), true.into(), "the first soldier heard its order");
+    assert_eq!(believed(&k, "agent:s2", "site:a", "ordered_to"), true.into(), "and so did the second: its order was carried, not dropped");
+    assert_eq!(k.deferred_observations(), 0);
+    k.step(8, 100).unwrap();
+    let expired = k.assignments_value().as_list().unwrap().iter().filter(|a| a.get("status") == Some(&"expired".into())).count();
+    assert_eq!(expired, 2, "both orders ran out their lease");
+    assert_eq!(believed(&k, "agent:s1", "site:b", "ordered_to"), false.into(), "each soldier is told its orders are over");
+    assert_eq!(believed(&k, "agent:s2", "site:a", "ordered_to"), false.into());
+    assert_eq!(believed(&k, "agent:captain", "site:a", "ordered_to_outcome"), "expired".into(), "and the captain hears how each went");
+    assert_eq!(believed(&k, "agent:captain", "site:b", "ordered_to_outcome"), "expired".into());
+    assert_eq!(k.backpressure_rejections, 0, "nothing was refused on the way");
+    assert_eq!(k.deferred_observations(), 0);
+}
+
 #[test]
 fn a_package_carries_fidelity_and_collectives_and_checks_them() {
     let doc = format!(

@@ -1,15 +1,16 @@
 //! A gap in a provider's event stream resynchronizes the affected scope (spec 6.3, 18; V-016), and an observation
-//! that does not fit the queue is carried forward, never dropped (spec 13; V-021).
+//! that does not fit the queue is carried forward, never dropped, on either path and wherever the kernel makes it
+//! (spec 13; V-021).
 
-use animus::beliefs::Observation;
+use animus::beliefs::{Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::ActivePlan;
 use animus::types::AgentRecord;
 use animus::vocabulary::event;
 use animus::world_provider::{ProviderInfo, WorldSnapshot, WorldProvider};
-use nexus::provider::{PUBLIC_POLICY, WITNESSED};
-use nexus::{ErrorCode, Event, Fact, NexusError, Receipt, RecordRef, Result, Tick, Value};
-use std::collections::BTreeSet;
+use nexus::provider::{EventPage, ProjectionPage, PUBLIC_POLICY, WITNESSED};
+use nexus::{DecisionCollector, ErrorCode, Event, Fact, Frontier, NexusError, Observer, Provider, Receipt, RecordRef, Result, Revision, ServiceDescriptor, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// A host's feed under its own sequence numbers: it commits what it is told to, can lose an event (a sequence
@@ -22,6 +23,8 @@ struct Inner {
     events: Vec<Event>,
     facts: Vec<Fact>,
     snapshot_cursor: u64,
+    /// What the feed answers to a query, by the query's `kind`.
+    answers: BTreeMap<String, Value>,
 }
 
 impl Feed {
@@ -51,6 +54,11 @@ impl Feed {
         });
     }
 
+    /// What the feed answers to a query of this kind.
+    fn answers(&self, kind: &str, value: Value) {
+        self.0.lock().unwrap().answers.insert(kind.into(), value);
+    }
+
     /// What the feed answers to `snapshot`: these facts, as of `cursor`.
     fn snapshot_is(&self, cursor: u64, facts: Vec<Fact>) {
         let mut f = self.0.lock().unwrap();
@@ -74,8 +82,8 @@ impl WorldProvider for Feed {
         let f = self.0.lock().unwrap();
         Ok(f.events.iter().filter(|e| e.sequence > after_cursor).take(limit).cloned().collect())
     }
-    fn query(&self, _query: &Value) -> Result<Value> {
-        Ok(Value::Null)
+    fn query(&self, query: &Value) -> Result<Value> {
+        Ok(query.get("kind").and_then(Value::as_str).and_then(|kind| self.0.lock().unwrap().answers.get(kind).cloned()).unwrap_or(Value::Null))
     }
     fn validate(&self, _command_type: &str, _params: &Value) -> Result<bool> {
         Ok(true)
@@ -123,6 +131,155 @@ fn believe(k: &mut AnimusKernel, agent: &str, key: &str, value: Value) {
         evidence: Value::Null,
     });
 }
+
+/// A sensor that notes every event: `counter.news` is the event's `note`.
+fn news_rule() -> PerceptionRule {
+    PerceptionRule {
+        id: "perception:news".into(),
+        event_type: "*".into(),
+        subject: PerceptionSource::Literal("counter".into()),
+        predicate: PerceptionSource::Literal("news".into()),
+        value: PerceptionSource::Payload("note".into()),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: vec![],
+    }
+}
+
+/// A public event number `n` that the news sensor notes.
+fn news_event(n: u64) -> Event {
+    Event {
+        event_id: format!("edict:ev:{n}"),
+        source: "edict:world".into(),
+        sequence: n,
+        tick: 1,
+        event_type: "probe:seen".into(),
+        actor_id: None,
+        subject_ids: vec![format!("s{n}")],
+        payload: Value::map([("note", (n as i64).into())]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: PUBLIC_POLICY.into(),
+        schema_version: 1,
+    }
+}
+
+/// A world with nothing in it, for the composition path.
+struct NoWorld;
+
+impl Provider for NoWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        ServiceDescriptor::new("nowhere:world", "nothing", "1")
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(Frontier { revision: Revision("r0".into()), cursor: 0, tick: 1_000_000 })
+    }
+    fn query_at(&self, _f: Option<&Frontier>, _q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+        Ok(ProjectionPage { frontier: self.get_frontier("w")?, items: vec![] })
+    }
+    fn read_events(&self, _scope: &str, _after: nexus::Cursor, through: Option<nexus::Cursor>, _f: &nexus::EventFilter, _o: &Observer, _l: usize) -> Result<EventPage> {
+        Ok(EventPage { events: vec![], next_cursor: through.unwrap_or(0), frontier: self.get_frontier("w")? })
+    }
+}
+
+/// Spec 13: "Carry deferred work forward. Record backlog and oldest-event age." A page of committed events larger
+/// than the observation queue is carried forward on the own-provider path too, in order, and nothing is dropped
+/// (V-021: the queue keeps its bound; what does not fit is work waiting, refused by nobody). The backlog and the
+/// age of the oldest carried event are reported with the tick's diagnostics.
+#[test]
+fn a_refused_observation_is_carried_forward_on_the_own_provider_path() {
+    let mut cfg = KernelConfig::new("overflow", 1);
+    cfg.max_queue_depth = 100;
+    let mut k = AnimusKernel::new(cfg);
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    k.perception_rules = vec![news_rule()];
+    let feed = Feed::default();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    for i in 1..=256u64 {
+        feed.commit(i, "x", Value::map([("note", (i as i64).into())]), None);
+    }
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(100), "as many as the queue holds were perceived this tick");
+    assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
+    assert_eq!(k.deferred_events(), 156, "the rest is carried");
+    let backlog = k.inspect();
+    assert_eq!((backlog.deferred_events, backlog.deferred_observations), (156, 0));
+    assert_eq!(backlog.oldest_deferred_age, Some(0));
+    assert_eq!(cursor_of(&k), 256, "the cursor is past the page: the provider is not asked for it again");
+    k.step(2, 10).unwrap();
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(200));
+    assert_eq!(k.inspect().deferred_events, 56);
+    assert_eq!(k.inspect().oldest_deferred_age, Some(1), "the oldest carried event is one tick old");
+    k.step(3, 10).unwrap();
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(256), "the last event of the page was perceived, not dropped");
+    assert_eq!((k.deferred_events(), k.deferred_observations()), (0, 0));
+    assert_eq!(k.backpressure_rejections, 0, "still nothing refused");
+    // In order and complete: memory keeps the newest 64, and they are the last 64.
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    assert_eq!(notes, (193..=256).collect::<Vec<i64>>());
+}
+
+/// One committed event that teaches more actors than the queue holds: every one of them learns it, and nothing
+/// is refused or lost (spec 13; V-021).
+#[test]
+fn one_event_to_more_agents_than_the_queue_holds_loses_nothing() {
+    let mut cfg = KernelConfig::new("crowd", 1);
+    cfg.max_queue_depth = 4;
+    let mut k = AnimusKernel::new(cfg);
+    for i in 0..6 {
+        k.create_agent(AgentRecord::new(&format!("agent:{i}"), "watcher")).unwrap();
+    }
+    k.perception_rules = vec![news_rule()];
+    k.start().unwrap();
+    DecisionCollector::observe_events(&mut k, &[news_event(7)]).unwrap();
+    assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
+    assert_eq!(k.deferred_observations(), 2, "what did not fit waits as carried work");
+    assert_eq!(k.inspect().deferred_observations, 2);
+    DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &NoWorld, &Observer::unrestricted("animus"), 10_000).unwrap();
+    let told: Vec<String> = k.agents.keys().filter(|id| held(&k, id, "counter.news") != Value::Unknown).cloned().collect();
+    assert_eq!(told.len(), 6, "every actor learned it: {told:?}");
+    assert_eq!(held(&k, "agent:5", "counter.news"), Value::Int(7));
+    assert_eq!((k.backpressure_rejections, k.deferred_observations()), (0, 0));
+}
+
+/// An observation the kernel itself makes for an actor (what a world answered to a query on the actor's behalf)
+/// that does not fit the queue is carried, not dropped; carried observations are saved with the snapshot, as
+/// carried events are (spec 13, 17).
+#[test]
+fn an_observation_the_kernel_itself_makes_that_does_not_fit_is_carried_and_saved() {
+    let cfg = |id: &str| {
+        let mut cfg = KernelConfig::new(id, 1);
+        cfg.max_queue_depth = 1;
+        cfg
+    };
+    let mut k = AnimusKernel::new(cfg("tell"));
+    k.create_agent(AgentRecord::new("agent:a", "smith")).unwrap();
+    let feed = Feed::default();
+    feed.answers("location", Value::map([("id", "place:forge".into()), ("affordances", Value::List(vec!["example:smith".into()])), ("capacity", 3.into())]));
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    k.push_observation(Observation { recipient: "agent:a".into(), subject: "well".into(), predicate: "dry".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+    let answer = k.ask_location("provider:world", "agent:a", "place:forge").unwrap();
+    assert!(answer.get("affordances").is_some());
+    assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
+    assert_eq!(k.deferred_observations(), 2, "the place's offers and capacity wait for the queue");
+    assert_eq!(k.inspect().oldest_deferred_age, Some(0));
+
+    // Saved with the snapshot, and delivered after a restore.
+    let mut r = AnimusKernel::new(cfg("tell"));
+    r.restore_snapshot(&k.export_snapshot()).unwrap();
+    assert_eq!(r.deferred_observations(), 2, "carried observations are saved with the snapshot");
+    r.start().unwrap();
+    r.step(1, 100).unwrap();
+    assert_eq!(held(&r, "agent:a", "well.dry"), Value::Bool(true));
+    assert_eq!(held(&r, "agent:a", "place:forge.offers"), Value::List(vec!["example:smith".into()]));
+    assert_eq!(held(&r, "agent:a", "place:forge.capacity"), Value::Int(3));
+    assert_eq!(r.deferred_observations(), 0);
+    assert_eq!(r.backpressure_rejections, 0);
+}
+
 
 /// Spec 6.3: "Detect missing sequences within each ordered stream. On a gap, suspend operations that depend on
 /// affected facts and request a replacement snapshot." Spec 18: "Provider event gap | Resynchronize the affected
@@ -212,4 +369,5 @@ fn a_gap_resynchronizes_the_affected_scope() {
     k.step(3, 100).unwrap();
     assert_eq!(held(&k, "agent:c", "bell.open"), Value::Bool(true));
     assert_eq!(cursor_of(&k), 4);
+    assert_eq!(k.resync_count, 1, "and nothing was taken for a second gap");
 }

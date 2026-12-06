@@ -70,6 +70,11 @@ pub struct KernelInspector {
     pub committed_outcomes: usize,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
+    /// Work carried forward (spec 13: "Record backlog and oldest-event age"): committed events not yet perceived,
+    /// observations not yet delivered, and how many ticks the oldest of either has waited.
+    pub deferred_events: usize,
+    pub deferred_observations: usize,
+    pub oldest_deferred_age: Option<Tick>,
     pub failed_providers: Vec<String>,
     pub state_hash: String,
 }
@@ -278,6 +283,17 @@ fn channel_of(obs: &Observation) -> String {
     ["channel", "rule"].into_iter().find_map(|k| obs.evidence.get(k).and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "observation".into())
 }
 
+/// A committed world event the kernel read and did not perceive, because the observation queue had no room for
+/// what it teaches an actor; perceived first at the next collection, in order, before anything newer (spec 13:
+/// deferred work is carried forward, nothing dropped). `source` is the name its observations take: the
+/// provider's id on the own-provider path, or `None` on the composition path, where the event's own journal
+/// names them. Saved with the snapshot.
+#[derive(Clone, Debug)]
+struct DeferredEvent {
+    source: Option<String>,
+    event: nexus::Event,
+}
+
 pub struct AnimusKernel {
     pub cfg: KernelConfig,
     pub state: InstanceState,
@@ -335,9 +351,13 @@ pub struct AnimusKernel {
     applied_outcomes: BTreeSet<String>,
     /// Bounded observation inbox for backpressure testing (V-021).
     observation_queue: VecDeque<Observation>,
-    /// Committed world events that did not fit the observation queue when the composition delivered them (B4), in
-    /// order; perceived first at the next collection (spec 13: deferred work is carried forward, nothing dropped).
-    deferred_events: VecDeque<nexus::Event>,
+    /// Committed world events the kernel read and did not perceive, because the observation queue had no room for
+    /// what they teach, in order; perceived first at the next collection (spec 13: deferred work is carried
+    /// forward, nothing dropped).
+    deferred_events: VecDeque<DeferredEvent>,
+    /// Observations the kernel itself made that did not fit the queue, in order; delivered at the next drain, ahead
+    /// of anything newer (spec 13: deferred work is carried forward, nothing dropped).
+    deferred_observations: VecDeque<Observation>,
     /// Priority-ordered scheduled events with cancellation tokens (spec 13).
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
@@ -451,6 +471,7 @@ impl AnimusKernel {
             applied_outcomes: BTreeSet::new(),
             observation_queue: VecDeque::new(),
             deferred_events: VecDeque::new(),
+            deferred_observations: VecDeque::new(),
             scheduled_events: BTreeMap::new(),
             cancelled_tokens: BTreeSet::new(),
             executed_scheduled: Vec::new(),
@@ -975,53 +996,98 @@ impl AnimusKernel {
     ///
     /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
     /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
-    fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, now: Tick) {
-        self.project_location(ev);
-        self.project_relationship(ev);
-        self.project_membership(ev);
-        self.project_capability(ev);
-        self.project_belief(ev);
-        self.project_goal(ev);
-        // Visibility bounds every sensor (V-005): only existing agents the event may reach. A public event reaches
-        // every agent that hears broadcasts, and no observer is built for it.
+    /// The observations the perception rules yield for one event, to the agents it may reach. Visibility bounds
+    /// every sensor (V-005): only existing agents the event may reach. A public event reaches every agent that
+    /// hears broadcasts, and no observer is built for it. `pid` is the source each observation is named under.
+    fn observations_of(&self, pid: &str, ev: &nexus::Event, now: Tick) -> Vec<Observation> {
         let public = ev.visibility == PUBLIC_POLICY;
         let visible: Vec<String> = if public {
             self.agents.keys().filter(|id| self.hears_broadcasts(id)).cloned().collect()
         } else {
             self.agents.iter().filter(|(id, a)| may_see(ev, id, a)).map(|(id, _)| id.clone()).collect()
         };
-        let observed: Vec<Observation> = self
-            .perception_rules
+        self.perception_rules
             .iter()
             .flat_map(|rule| rule.observe(&ev.event_type, &subject_of(ev), &ev.payload, &visible, now, pid))
-            .collect();
+            .collect()
+    }
+
+    /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
+    /// each actor's projections from it when it is the world committing a change to that actor's own
+    /// relationships, memberships, capabilities, beliefs or goals (addendum A3, A5.1, A8, A11; AUTH-005).
+    ///
+    /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
+    /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
+    fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, now: Tick) {
+        let observed = self.observations_of(pid, ev, now);
+        self.perceive_with(ev, observed);
+    }
+
+    /// Applies an event whose observations are computed: the projections from the event (spec 5.3 step 2), then
+    /// each observation carried to the queue (step 3). Neither depends on the other: the projections write where
+    /// an actor is and what it holds, and visibility reads what an actor is.
+    fn perceive_with(&mut self, ev: &nexus::Event, observed: Vec<Observation>) {
+        self.project_location(ev);
+        self.project_relationship(ev);
+        self.project_membership(ev);
+        self.project_capability(ev);
+        self.project_belief(ev);
+        self.project_goal(ev);
         for obs in observed {
-            let _ = self.push_observation(obs);
+            self.carry_observation(obs);
         }
     }
 
-    /// Perceives events the composition delivers, naming their source after the event's own journal (`source`):
-    /// the world's instance id, as the own-provider path names its provider.
-    fn perceive_nexus_events(&mut self, events: &[nexus::Event], now: Tick) {
+    /// Who the actors are in the world's own words: for each world an actor of this kernel has an entity in, that
+    /// entity and the actor's id.
+    fn actor_bindings(&self) -> BTreeMap<String, BTreeMap<String, String>> {
         let mut bindings = BTreeMap::<String, BTreeMap<String, String>>::new();
         for agent in self.agents.values() {
             if let Some(entity) = &agent.world_entity {
                 bindings.entry(entity.instance_id.clone()).or_default().insert(agent.entity_id(), agent.agent_id.clone());
             }
         }
-        for event in events {
-            // The event as it was committed, with the actor ids of the entities it names added under `agents`
-            // for the perception rules. Its payload, its parties and its visibility are its own.
-            let mut view = event.clone();
-            if let Some(actors) = bindings.get(&event.source) {
-                let fields = event.actor_fields(|entity| actors.get(entity).cloned());
-                if !fields.is_empty() {
-                    let mut payload = view.payload.as_map().cloned().unwrap_or_default();
-                    payload.insert("agents".into(), Value::Map(fields));
-                    view.payload = Value::Map(payload);
-                }
+        bindings
+    }
+
+    /// The event as the composition delivers it: as it was committed, with the actor ids of the entities it names
+    /// added under `agents` for the perception rules. Its payload, its parties and its visibility are its own.
+    fn nexus_view(&self, event: &nexus::Event, bindings: &BTreeMap<String, BTreeMap<String, String>>) -> nexus::Event {
+        let mut view = event.clone();
+        if let Some(actors) = bindings.get(&event.source) {
+            let fields = event.actor_fields(|entity| actors.get(entity).cloned());
+            if !fields.is_empty() {
+                let mut payload = view.payload.as_map().cloned().unwrap_or_default();
+                payload.insert("agents".into(), Value::Map(fields));
+                view.payload = Value::Map(payload);
             }
-            self.perceive_event(&event.source, &view, now);
+        }
+        view
+    }
+
+    /// Whether the observation queue has room for one more. A depth of 0 admits the kernel's own work one at a
+    /// time: nothing the kernel accepted is lost; what a host pours in is still refused at its bound.
+    fn queue_has_room(&self) -> bool {
+        self.observation_queue.len() < self.cfg.max_queue_depth.max(1)
+    }
+
+    /// Queues an observation the kernel itself made, for this tick's drain; when the queue has no room for it, or
+    /// older work already waits, it waits behind that work instead of being refused (spec 13: deferred work is
+    /// carried forward, nothing dropped). What a host pours in goes through `push_observation`, whose refusal is
+    /// the bound's (V-021).
+    pub(crate) fn carry_observation(&mut self, obs: Observation) {
+        if self.deferred_observations.is_empty() && self.queue_has_room() {
+            self.observation_queue.push_back(obs);
+        } else {
+            self.deferred_observations.push_back(obs);
+        }
+    }
+
+    /// Moves carried observations back into the queue, in order, as long as it has room.
+    fn admit_deferred(&mut self) {
+        while self.queue_has_room() {
+            let Some(obs) = self.deferred_observations.pop_front() else { break };
+            self.observation_queue.push_back(obs);
         }
     }
 
@@ -1708,7 +1774,7 @@ impl AnimusKernel {
             if fact.arguments.is_empty() {
                 let holders: Vec<String> = self.beliefs.iter().filter(|(_, bs)| bs.beliefs.contains_key(&(fact.subject.clone(), fact.predicate.clone()))).map(|(id, _)| id.clone()).collect();
                 for recipient in holders {
-                    let _ = self.push_observation(Observation {
+                    self.carry_observation(Observation {
                         recipient,
                         subject: fact.subject.clone(),
                         predicate: fact.predicate.clone(),
@@ -1798,9 +1864,11 @@ impl AnimusKernel {
     }
 
     /// Tells an actor something the world answered on its behalf: an observation of full confidence from
-    /// `query:<provider>`, carrying the query as its evidence.
+    /// `query:<provider>`, carrying the query as its evidence. An observation that does not fit the queue is
+    /// carried, never dropped (`carry_observation`); `push_observation` is the form that refuses at the bound
+    /// (V-021), for what a host pours in.
     fn tell(&mut self, agent_id: &str, subject: &str, predicate: &str, value: Value, provider_id: &str, query: &Value) {
-        let _ = self.push_observation(Observation {
+        self.carry_observation(Observation {
             recipient: agent_id.into(),
             subject: subject.into(),
             predicate: predicate.into(),
@@ -1816,6 +1884,12 @@ impl AnimusKernel {
     fn step_one_tick(&mut self) -> Result<()> {
         let now = self.tick;
 
+        // What did not fit the observation queue last tick is perceived first, in order, before anything newer
+        // (spec 13: deferred work is carried forward).
+        if !self.deferred_events.is_empty() {
+            let deferred: VecDeque<DeferredEvent> = self.deferred_events.drain(..).collect();
+            self.perceive_deferred(deferred, now);
+        }
         // 1-2. Poll provider events, detect gaps (V-016), isolate failed providers (V-017).
         let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
         for pid in provider_ids {
@@ -1842,10 +1916,9 @@ impl AnimusKernel {
                         }
                     } else if let Some(last) = events.last() {
                         self.provider_cursors.insert(pid.clone(), last.sequence);
-                        // 3. Deliver permitted observations to eligible agents (V-005).
-                        for ev in &events {
-                            self.perceive_event(&pid, ev, now);
-                        }
+                        // 3. Deliver permitted observations to eligible agents (V-005), as many as the queue holds
+                        // room for; the rest is carried to the next tick, in order (spec 13).
+                        self.perceive_bounded(events, now, Some(&pid));
                     }
                 }
                 Err(e) if e.code == ErrorCode::HistoryGap => {
@@ -1874,7 +1947,12 @@ impl AnimusKernel {
         // family in its descriptor).
         let beliefs_world = self.beliefs_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::BELIEFS).then(|| CONTRACT_WORLD.to_string()));
         let goals_world = self.goals_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::GOALS).then(|| CONTRACT_WORLD.to_string()));
-        while let Some(obs) = self.observation_queue.pop_front() {
+        loop {
+            // Carried observations go back into the queue as it empties, behind what was already there.
+            if self.observation_queue.is_empty() {
+                self.admit_deferred();
+            }
+            let Some(obs) = self.observation_queue.pop_front() else { break };
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
             let key = (obs.subject.clone(), obs.predicate.clone());
             let mut formed_or_confirmed = false;
@@ -2429,7 +2507,11 @@ impl AnimusKernel {
             ("next_sched_token", (self.next_sched_token as i64).into()),
             ("next_activity_seq", (self.next_activity_seq as i64).into()),
             ("observation_queue", Value::List(self.observation_queue.iter().map(Observation::to_value).collect())),
-            ("deferred_events", Value::List(self.deferred_events.iter().map(nexus::Event::to_value).collect())),
+            // Carried work (spec 13): the events not yet perceived, with the name each one's observations take, and
+            // the observations not yet delivered.
+            ("deferred_events", Value::List(self.deferred_events.iter().map(|d| nexus::Event::to_value(&d.event)).collect())),
+            ("deferred_sources", Value::List(self.deferred_events.iter().map(|d| d.source.as_deref().map_or(Value::Null, Value::from)).collect())),
+            ("deferred_observations", Value::List(self.deferred_observations.iter().map(Observation::to_value).collect())),
         ]);
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
@@ -2521,9 +2603,16 @@ impl AnimusKernel {
             }
         }
         self.deferred_events.clear();
-        for e in list_of(&body, "deferred_events") {
+        let sources = list_of(&body, "deferred_sources");
+        for (i, e) in list_of(&body, "deferred_events").iter().enumerate() {
             if let Ok(ev) = nexus::Event::from_value(e) {
-                self.deferred_events.push_back(ev);
+                self.deferred_events.push_back(DeferredEvent { source: sources.get(i).and_then(Value::as_str).map(str::to_string), event: ev });
+            }
+        }
+        self.deferred_observations.clear();
+        for o in list_of(&body, "deferred_observations") {
+            if let Some(obs) = Observation::from_value(o) {
+                self.deferred_observations.push_back(obs);
             }
         }
         self.applied_outcomes = body
@@ -2687,6 +2776,9 @@ impl AnimusKernel {
             committed_outcomes: self.applied_outcomes.len(),
             resync_count: self.resync_count,
             backpressure_rejections: self.backpressure_rejections,
+            deferred_events: self.deferred_events.len(),
+            deferred_observations: self.deferred_observations.len(),
+            oldest_deferred_age: self.oldest_deferred_age(),
             failed_providers: self.failed_providers.iter().cloned().collect(),
             state_hash: self.state_hash(),
         }
@@ -2932,14 +3024,14 @@ impl nexus::DecisionCollector for AnimusKernel {
             self.contract_families = world.describe().authority_scopes.iter().cloned().collect();
             // What did not fit the observation queue when the composition last delivered the journal is perceived first,
             // in order, before anything newer.
-            let deferred: Vec<nexus::Event> = self.deferred_events.drain(..).collect();
+            let deferred: VecDeque<DeferredEvent> = self.deferred_events.drain(..).collect();
             if !deferred.is_empty() {
-                self.perceive_bounded(deferred, tick);
+                self.perceive_deferred(deferred, tick);
             }
             let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
             match world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, 256) {
                 Ok(page) => {
-                    self.perceive_bounded(page.events, tick);
+                    self.perceive_bounded(page.events, tick, None);
                     self.provider_cursors.insert("nexus".into(), page.next_cursor);
                 }
                 Err(e) if e.code == ErrorCode::HistoryGap => {
@@ -3035,7 +3127,7 @@ impl nexus::DecisionCollector for AnimusKernel {
         if let Some(last) = fresh.iter().map(|e| e.sequence).max() {
             self.provider_cursors.insert("nexus".into(), last);
         }
-        self.perceive_bounded(fresh, self.tick);
+        self.perceive_bounded(fresh, self.tick, None);
         Ok(())
     }
 
@@ -3178,27 +3270,57 @@ impl nexus::ActivityHandoff for AnimusKernel {
 }
 
 impl AnimusKernel {
-    /// Perceives the events in order while the observation queue has room for what they teach an actor; what does not
-    /// fit is carried to the next collection, ahead of anything newer (spec 13: deferred work is carried forward).
-    /// Nothing the world committed is dropped: a page larger than the queue (a large world's whole setup journal, a
-    /// crowded tick) is perceived over a few collections instead of losing its tail, as the bounded queue's refusal used
-    /// to (V-021 keeps the bound for what a host pours in through `al_receive`).
-    fn perceive_bounded(&mut self, events: Vec<nexus::Event>, now: Tick) {
-        // One event teaches at most one observation per agent.
-        let limit = self.cfg.max_queue_depth.saturating_sub(self.agents.len().max(1)).max(1);
-        let mut events: VecDeque<nexus::Event> = events.into();
-        while let Some(e) = events.pop_front() {
-            if !self.observation_queue.is_empty() && self.observation_queue.len() >= limit {
-                self.deferred_events.push_back(e);
+    /// Perceives events in order while the observation queue has room for what each one teaches an actor; an event
+    /// the queue has no room for, and the rest after it, are carried to the next collection, ahead of anything
+    /// newer (spec 13: deferred work is carried forward, nothing dropped). `source` is the provider each
+    /// observation is named under on the own-provider path; `None` is the composition path, where the event's own
+    /// journal names them. Nothing the world committed is dropped: a page larger than the queue (a large world's
+    /// whole setup journal, a crowded tick) is perceived over a few collections instead of losing its tail, as the
+    /// bounded queue's refusal used to (V-021 keeps the bound for what a host pours in through `al_receive`). An
+    /// event that teaches more than the queue holds is perceived when the queue is empty, and what does not fit of
+    /// it is carried as observations (`carry_observation`).
+    fn perceive_bounded(&mut self, events: Vec<nexus::Event>, now: Tick, source: Option<&str>) {
+        let deferred: VecDeque<DeferredEvent> = events.into_iter().map(|event| DeferredEvent { source: source.map(str::to_string), event }).collect();
+        self.perceive_deferred(deferred, now);
+    }
+
+    /// Perceives carried events in order by the rule of `perceive_bounded`; what still has no room is carried
+    /// again. Nothing newer is perceived ahead of carried observations (`admit_deferred` fills the queue first).
+    fn perceive_deferred(&mut self, mut events: VecDeque<DeferredEvent>, now: Tick) {
+        self.admit_deferred();
+        let mut bindings: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
+        let depth = self.cfg.max_queue_depth.max(1);
+        while let Some(d) = events.pop_front() {
+            let composition = d.source.is_none();
+            if composition && bindings.is_none() {
+                bindings = Some(self.actor_bindings());
+            }
+            let view = composition.then(|| self.nexus_view(&d.event, bindings.as_ref().expect("built above")));
+            let ev = view.as_ref().unwrap_or(&d.event);
+            let pid = d.source.as_deref().unwrap_or(&d.event.source);
+            let observed = self.observations_of(pid, ev, now);
+            if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() + observed.len() > depth) {
+                self.deferred_events.push_back(d);
                 self.deferred_events.extend(events);
                 return;
             }
-            self.perceive_nexus_events(std::slice::from_ref(&e), now);
+            self.perceive_with(ev, observed);
         }
     }
 
     /// How many committed world events wait for the next collection, not yet perceived (spec 13).
     pub fn deferred_events(&self) -> usize {
         self.deferred_events.len()
+    }
+
+    /// How many observations wait to be delivered, not yet in the queue (spec 13).
+    pub fn deferred_observations(&self) -> usize {
+        self.deferred_observations.len()
+    }
+
+    /// How many ticks the oldest carried event or observation has waited (spec 13: oldest-event age).
+    fn oldest_deferred_age(&self) -> Option<Tick> {
+        let oldest = self.deferred_events.front().map(|e| e.event.tick).into_iter().chain(self.deferred_observations.front().map(|o| o.tick)).min();
+        oldest.map(|t| self.tick.saturating_sub(t))
     }
 }

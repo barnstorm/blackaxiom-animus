@@ -522,8 +522,9 @@ impl AnimusKernel {
         let Some(target) = self.assignment_targets.get(assignment_id).cloned() else { return };
         let Some(def) = self.collective_defs.iter().find(|d| d.id == a.issuer_id).cloned() else { return };
         let evidence = Value::map([("assignment", assignment_id.into()), ("collective", def.id.as_str().into()), ("ended", status.as_str().into()), ("reason", reason.into())]);
-        // The member is told its orders are over; the leader hears how it went, as a report from the member.
-        let _ = self.push_observation(Observation {
+        // The member is told its orders are over; the leader hears how it went, as a report from the member. An
+        // observation that does not fit the queue is carried, not dropped (spec 13).
+        self.carry_observation(Observation {
             recipient: a.recipient_id.clone(),
             subject: target.clone(),
             predicate: def.assigns.clone(),
@@ -535,7 +536,7 @@ impl AnimusKernel {
             evidence: evidence.clone(),
         });
         if let Some(leader) = def.speaks_for.as_ref().filter(|l| self.agents.contains_key(*l)) {
-            let _ = self.push_observation(Observation {
+            self.carry_observation(Observation {
                 recipient: leader.clone(),
                 subject: target.clone(),
                 predicate: format!("{}_outcome", def.assigns),
@@ -677,7 +678,8 @@ impl AnimusKernel {
                         .iter()
                         .filter_map(|(p, _)| self.collective_factor(&sources, &target, p).map(|(_, holder)| self.beliefs[&holder].cite(&format!("{target}.{p}"))))
                         .collect();
-                    let _ = self.push_observation(Observation {
+                    // The order is an observation; one that does not fit the queue is carried, not dropped (spec 13).
+                    self.carry_observation(Observation {
                         recipient: member.clone(),
                         subject: target.clone(),
                         predicate: def.assigns.clone(),
