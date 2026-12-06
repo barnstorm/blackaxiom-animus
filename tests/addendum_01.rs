@@ -4,7 +4,7 @@ use animus::agency::*;
 use animus::beliefs::Observation;
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{AgentActionDef, GoalDef};
-use animus::types::AgentRecord;
+use animus::types::{AgentRecord, IntentStatus};
 use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
 use nexus::{ErrorCode, Status, Value};
 use animus::{GoapState, UtilityCandidate, UtilityEvaluator};
@@ -293,4 +293,84 @@ fn an_v033_to_v043_providers_transfer_calibration_provisional_and_replay() {
     // AN-V043 (recorded replay with no live dispatch) is an ORACLE recorded-provider requirement and is proven in
     // blackaxiom-oracle/tests/oracle_acceptance.rs; the kernel's own save/restore replay is covered by the
     // acceptance suite (animus_100pct_..._full_restore).
+}
+
+/// AN-V039: "Failed world tick discards provisional decision state and random draws." (addendum A11: "Commit or
+/// abort provisional state according to the world's durable transaction decision"; NEXUS §11: "Commit the
+/// associated A-Life decision state only when PWSE commits the tick; otherwise discard or restore it"). A decision
+/// cycle changes the tick, the actors (their goal, their needs, when they next decide), their plans and beliefs,
+/// the event log and the rest of what a step touches; an abort puts every one of them back as it was before the
+/// cycle, so the next tick decides from the same state.
+#[test]
+fn an_v039_an_abort_restores_what_the_cycle_changed() {
+    let mut k = AnimusKernel::new(KernelConfig::new("abort_test", 5));
+    k.need_rules.push(animus::motivation::NeedRule { need: "hunger".into(), rate_per_tick: 7, threshold: 900 });
+    k.goals.push(GoalDef {
+        id: "goal:open".into(),
+        priority_class: 1, urgency: 500, preference: 0, obligation: 0, expected_benefit: 0, estimated_cost: 0, risk: 0,
+        desired_state: GoapState::from([("door.open".into(), true.into())]), min_commitment_ticks: 1, interruptible: true, need_trigger: None,
+        eligibility: GoapState::new(), terms: vec![],
+    });
+    k.actions.push(AgentActionDef {
+        id: "action:open".into(),
+        preconditions: GoapState::new(),
+        predicted_effects: GoapState::from([("door.open".into(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    });
+    k.create_agent(AgentRecord::new("agent:1", "porter")).unwrap();
+    k.start().unwrap();
+    // An observation waiting for the cycle: a belief the cycle forms.
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "door".into(), predicate: "closed".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+
+    k.prepare_provisional("tx:1").unwrap();
+    let (agents, plans, beliefs, tick, cooldowns, assignments) = (k.agents.clone(), k.plans.clone(), k.beliefs.clone(), k.tick(), k.failure_cooldowns.clone(), k.assignments.clone());
+    let log: Vec<_> = k.event_log.iter().cloned().collect();
+    let (state, hash) = (k.canonical_state(), k.state_hash());
+
+    // The cycle: one tick, in which a goal is selected, a plan is made, a need advances, the waiting belief is
+    // formed, the tick moves, events are logged and an intent is dispatched and handed over.
+    k.step(1, 100).unwrap();
+    let handed = k.take_dispatched();
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].status, IntentStatus::Running);
+    assert_eq!(k.tick(), tick + 1);
+    assert_eq!(k.agents["agent:1"].current_goal.as_deref(), Some("goal:open"));
+    assert_eq!(k.plans["agent:1"].steps, vec!["action:open"]);
+    assert_eq!((k.agents["agent:1"].needs.get("hunger"), agents["agent:1"].needs.get("hunger")), (Some(&7), None), "the need advanced");
+    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), &true.into(), "the waiting belief was formed");
+    assert!(k.event_log.len() > log.len(), "the cycle logged its decisions");
+    assert_eq!(k.intents.len(), 1, "the intent is in the journal");
+    let reached = k.state_hash();
+    // What else the provisional window may change, as an order or a refusal applied inside it would.
+    k.failure_cooldowns.insert(("agent:1".into(), "action:open".into()), 9);
+    k.assignments.insert("asg:1".into(), AssignmentRecord {
+        assignment_id: "asg:1".into(), issuer_id: "guild:1".into(), recipient_id: "agent:1".into(), activity_def_id: "demo:work".into(), scope: "yard".into(),
+        priority_class: 1, deadline_tick: Some(5), compulsory: false, status: AssignmentStatus::Proposed, cause: "test".into(),
+    });
+
+    // The world's tick failed: the cycle is aborted.
+    k.abort_provisional("tx:1").unwrap();
+    assert_eq!(k.tick(), tick, "the tick is back");
+    assert_eq!(k.agents, agents, "the actors are as they were: goal, needs, next decision");
+    assert_eq!(k.plans, plans, "no plan of the aborted cycle stands");
+    assert_eq!(k.beliefs, beliefs, "no belief of the aborted cycle stands");
+    assert_eq!(k.failure_cooldowns, cooldowns);
+    assert_eq!(k.assignments, assignments);
+    assert_eq!(k.event_log.iter().cloned().collect::<Vec<_>>(), log, "the aborted cycle left no events");
+    assert!(k.intents.is_empty(), "and dispatched nothing: the intent went with it");
+    assert!(k.provisional_tx.is_empty(), "the transaction is closed");
+    assert_eq!(k.canonical_state(), state, "the state is the one before the cycle, to the hash");
+    assert_eq!(k.state_hash(), hash);
+
+    // The observation the aborted cycle consumed is still waiting: the next tick decides as that one did.
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), &true.into(), "the waiting belief is formed now");
+    assert_eq!(k.plans["agent:1"].steps, vec!["action:open"]);
+    assert_eq!(k.take_dispatched().len(), 1);
+    assert_eq!(k.state_hash(), reached, "tick for tick, the same state the aborted cycle reached: nothing of it leaks into the next");
 }

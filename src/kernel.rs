@@ -294,6 +294,102 @@ struct DeferredEvent {
     event: nexus::Event,
 }
 
+/// The kernel's state as one decision cycle finds it and may leave it (addendum A11: "Commit or abort provisional
+/// state according to the world's durable transaction decision"; AN-V039: "Failed world tick discards provisional
+/// decision state"): every field a decision cycle touches (its step, the perceptions and cursor reads of a
+/// collection, the intents it hands over). `prepare_provisional` captures it
+/// and `abort_provisional` puts it back, whole. What a cycle does not change (configuration, content, the
+/// providers, the decision point, the modules, the host's requests and the kernel's receipts of what it answered
+/// through the contract) is not kept here; nor is a module's own internal state, which is not the kernel's to copy.
+///
+/// The list is written once: capture and restore are both expanded from it.
+#[derive(Clone, Debug)]
+struct CycleState {
+    tick: Tick,
+    provider_cursors: BTreeMap<String, u64>,
+    failed_providers: BTreeSet<String>,
+    agents: BTreeMap<String, AgentRecord>,
+    beliefs: BTreeMap<String, BeliefStore>,
+    plans: BTreeMap<String, ActivePlan>,
+    goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
+    intent_basis: BTreeMap<String, Value>,
+    intent_basis_order: VecDeque<String>,
+    intent_steps: BTreeMap<String, String>,
+    failure_cooldowns: BTreeMap<(String, String), Tick>,
+    fidelity: FidelityManager,
+    fidelity_released: BTreeSet<String>,
+    intents: BTreeMap<String, ActionIntent>,
+    observation_proposals: Vec<ActionIntent>,
+    applied_outcomes: BTreeSet<String>,
+    observation_queue: VecDeque<Observation>,
+    deferred_events: VecDeque<DeferredEvent>,
+    deferred_observations: VecDeque<Observation>,
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
+    cancelled_tokens: BTreeSet<u64>,
+    executed_scheduled: Vec<ScheduledEvent>,
+    event_log: VecDeque<KernelEvent>,
+    journal_seq: u64,
+    activities: BTreeMap<String, ActivityInstance>,
+    routines: BTreeMap<String, RoutineDef>,
+    collectives: BTreeMap<String, CollectiveAgent>,
+    assignments: BTreeMap<String, AssignmentRecord>,
+    assignment_targets: BTreeMap<String, String>,
+    next_assignment_seq: u64,
+    collective_cooldowns: BTreeMap<(String, String), Tick>,
+    adaptation: AdaptationEngine,
+    contract_families: BTreeSet<String>,
+    offered: Vec<nexus::Intent>,
+    offered_ids: BTreeMap<String, (String, Option<String>)>,
+    belief_offers: BTreeMap<String, Vec<(String, Value)>>,
+    belief_offer_ids: BTreeSet<String>,
+    belief_receipts: BTreeMap<String, nexus::Receipt>,
+    belief_receipt_order: VecDeque<String>,
+    goal_receipts: BTreeMap<String, nexus::Receipt>,
+    goal_receipt_order: VecDeque<String>,
+    resync_count: u64,
+    backpressure_rejections: u64,
+    next_intent_seq: u64,
+    next_sched_token: u64,
+    next_activity_seq: u64,
+}
+
+macro_rules! cycle_fields {
+    ($apply:ident($source:ident, $target:ident)) => {
+        $apply!($source, $target:
+            tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
+            intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
+            observation_proposals, applied_outcomes, observation_queue, deferred_events, deferred_observations,
+            scheduled_events, cancelled_tokens, executed_scheduled, event_log, journal_seq, activities, routines,
+            collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
+            contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
+            belief_receipt_order, goal_receipts, goal_receipt_order, resync_count, backpressure_rejections,
+            next_intent_seq, next_sched_token, next_activity_seq,)
+    };
+}
+
+macro_rules! capture_cycle_state {
+    ($source:ident, $unused:ident: $($field:ident),* $(,)?) => {
+        CycleState { $($field: $source.$field.clone(),)* }
+    };
+}
+
+macro_rules! restore_cycle_state {
+    ($source:ident, $target:ident: $($field:ident),* $(,)?) => {
+        $($target.$field = $source.$field;)*
+    };
+}
+
+impl CycleState {
+    fn capture(kernel: &AnimusKernel) -> Self {
+        cycle_fields!(capture_cycle_state(kernel, unused))
+    }
+
+    fn restore(self, kernel: &mut AnimusKernel) {
+        let state = self;
+        cycle_fields!(restore_cycle_state(state, kernel));
+    }
+}
+
 /// The content a kernel was instantiated from (A12: "Save content and provider hashes"): the package's id, its
 /// version and its hash. Set by `AgentPackage::instantiate`; a host that builds a kernel by hand may set it; written
 /// with the snapshot, never taken from one (a restored kernel knows the content it loaded).
@@ -405,12 +501,11 @@ pub struct AnimusKernel {
     /// Agents a host gave back while they were not at a safe point; they return to the policy at the next one.
     pub fidelity_released: BTreeSet<String>,
     pub adaptation: AdaptationEngine,
-    /// Addendum 01: Embedded ORACLE decision runtime for scoped controllers, epochs, and transfers (A6.5).
-    /// Prepared provisional transactions (addendum A11): tx id -> the tick it was prepared at. The decision
-    /// state itself is the kernel's own (activities, intents, adaptation), kept in `provisional_backup`.
+    /// Prepared provisional transactions (addendum A11): tx id -> the tick it was prepared at. The state the
+    /// cycle changes is the kernel's own, kept as it was in `provisional_backup` until the world's tick commits.
     pub provisional_tx: BTreeMap<String, Tick>,
-    /// Same-tick provisional transaction snapshot (A11, AN-V039).
-    provisional_backup: Option<(String, BTreeMap<String, ActivityInstance>, BTreeMap<String, ActionIntent>, AdaptationEngine)>,
+    /// Same-tick provisional transaction snapshot (A11, AN-V039): the kernel's state as the cycle found it.
+    provisional_backup: Option<(String, Box<CycleState>)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
     /// Belief updates the kernel itself put to the world for an actor (an observation or an inference that formed
     /// or confirmed a belief): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Not
@@ -702,12 +797,7 @@ impl AnimusKernel {
         if self.provisional_tx.insert(tx_id.into(), self.tick).is_some() {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("transaction {tx_id} is already prepared")));
         }
-        self.provisional_backup = Some((
-            tx_id.into(),
-            self.activities.clone(),
-            self.intents.clone(),
-            self.adaptation.clone(),
-        ));
+        self.provisional_backup = Some((tx_id.into(), Box::new(CycleState::capture(self))));
         Ok(())
     }
 
@@ -715,7 +805,7 @@ impl AnimusKernel {
         if self.provisional_tx.remove(tx_id).is_none() {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
         }
-        if self.provisional_backup.as_ref().map_or(false, |(id, _, _, _)| id == tx_id) {
+        if self.provisional_backup.as_ref().map_or(false, |(id, _)| id == tx_id) {
             self.provisional_backup = None;
         }
         Ok(())
@@ -725,11 +815,9 @@ impl AnimusKernel {
         if self.provisional_tx.remove(tx_id).is_none() {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
         }
-        if let Some((id, acts, ints, adapt)) = self.provisional_backup.take() {
+        if let Some((id, state)) = self.provisional_backup.take() {
             if id == tx_id {
-                self.activities = acts;
-                self.intents = ints;
-                self.adaptation = adapt;
+                state.restore(self);
             }
         }
         Ok(())
