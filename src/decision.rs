@@ -8,8 +8,14 @@
 //! behind them (episodic memory), and what the world has committed about the actor's dealings with others
 //! (relationship summaries). A host reads them and answers; the kernel adds nothing up.
 
-use nexus::{Tick, Value};
-use std::collections::BTreeMap;
+use crate::beliefs::BeliefStore;
+use crate::motivation::{ActivePlan, AgentActionDef, GoalDef};
+use crate::reference::GoapOutcome;
+use crate::types::AgentRecord;
+use nexus::json;
+use nexus::message::{req, req_str};
+use nexus::{ErrorCode, NexusError, Result, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The name of the kernel's own decision provider (addendum A6: "Retain utility goal selection and finite GOAP as
 /// required reference mechanisms"): the reference goal selection and the reference planner. A decision profile
@@ -69,6 +75,20 @@ pub enum DecisionAnswer {
     Decline,
 }
 
+impl GoalCandidate {
+    /// The candidate as data any host can read.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("goal_id", self.goal_id.as_str().into()),
+            ("utility", self.utility.into()),
+            ("eligible", self.eligible.into()),
+            ("terms", Value::Map(self.terms.iter().map(|(k, v)| (k.clone(), v.map_or(Value::Null, Value::from))).collect())),
+            ("beliefs", Value::List(self.beliefs.clone())),
+            ("memory", Value::List(self.memory.clone())),
+        ])
+    }
+}
+
 impl DecisionRequest {
     pub fn candidate_count(&self) -> usize {
         match self {
@@ -105,21 +125,7 @@ impl DecisionRequest {
                 ("current_goal", current_goal.as_deref().map_or(Value::Null, Value::from)),
                 (
                     "candidates",
-                    Value::List(
-                        candidates
-                            .iter()
-                            .map(|c| {
-                                Value::map([
-                                    ("goal_id", c.goal_id.as_str().into()),
-                                    ("utility", c.utility.into()),
-                                    ("eligible", c.eligible.into()),
-                                    ("terms", Value::Map(c.terms.iter().map(|(k, v)| (k.clone(), v.map_or(Value::Null, Value::from))).collect())),
-                                    ("beliefs", Value::List(c.beliefs.clone())),
-                                    ("memory", Value::List(c.memory.clone())),
-                                ])
-                            })
-                            .collect(),
-                    ),
+                    Value::List(candidates.iter().map(GoalCandidate::to_value).collect()),
                 ),
                 ("relationships", relationships(summaries)),
             ]),
@@ -161,5 +167,224 @@ pub trait DecisionPoint {
 impl<F: FnMut(&DecisionRequest) -> DecisionAnswer> DecisionPoint for F {
     fn decide(&mut self, request: &DecisionRequest) -> DecisionAnswer {
         self(request)
+    }
+}
+
+// ------------------------------------------------------------------------------------ decision providers (A6)
+
+/// The goal stage put to a decision provider (addendum A6.2 "Goal selection"; A6.3: an immutable decision context):
+/// the permitted decision context the decision point receives today (the goal candidates in reference utility order,
+/// each with the beliefs it rests on and what the actor remembers behind them, and the actor's summaries of its
+/// dealings), the actor's belief snapshot, and the work budget the profile gives the stage: the most candidates it
+/// may consider (A9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalRequest {
+    pub agent_id: String,
+    pub tick: Tick,
+    /// The most candidates the stage may consider (addendum A9: a per-profile budget).
+    pub budget: u64,
+    pub current_goal: Option<String>,
+    pub candidates: Vec<GoalCandidate>,
+    pub relationships: RelationshipSummaries,
+    /// The actor's beliefs, as the planner and a provider read them.
+    pub beliefs: BeliefStore,
+}
+
+impl GoalRequest {
+    /// The request as data any host can read, with no kernel types.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("agent_id", self.agent_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("budget", (self.budget as i64).into()),
+            ("current_goal", self.current_goal.as_deref().map_or(Value::Null, Value::from)),
+            ("candidates", Value::List(self.candidates.iter().map(GoalCandidate::to_value).collect())),
+            ("relationships", Value::Map(self.relationships.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("beliefs", self.beliefs.to_value()),
+        ])
+    }
+
+    /// The input revision (spec 10.2: "Include the input revision and dependency facts in the result"): the hash of
+    /// everything the request holds, so a result names exactly the inputs it answers and a recorded one is reused for
+    /// no other (A12: "Do not reuse results for different inputs").
+    pub fn revision(&self) -> String {
+        json::hash(&self.to_value())
+    }
+}
+
+/// The plan stage put to a decision provider (spec 10.2: "The planner receives an immutable belief snapshot, goal
+/// specification, action definitions, resource constraints, and a search budget").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanRequest {
+    pub agent_id: String,
+    pub tick: Tick,
+    /// The search's node expansions the stage may spend (spec 10.2: "limits for node expansions").
+    pub budget: u64,
+    /// The subject's record: its capabilities say which actions it may plan, and where it is is a fact (spec 10.2).
+    pub agent: AgentRecord,
+    pub beliefs: BeliefStore,
+    pub goal: GoalDef,
+    pub actions: Vec<AgentActionDef>,
+    /// The grounded actions the kernel leaves out of the plan: those cooling down after a failure (spec 9, 10.3).
+    pub excluded: BTreeSet<String>,
+}
+
+impl PlanRequest {
+    /// The request as data any host can read, with no kernel types.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("agent_id", self.agent_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("budget", (self.budget as i64).into()),
+            ("agent", self.agent.to_value()),
+            ("beliefs", self.beliefs.to_value()),
+            ("goal", self.goal.to_value()),
+            ("actions", Value::List(self.actions.iter().map(AgentActionDef::to_value).collect())),
+            ("excluded", Value::List(self.excluded.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    /// The input revision, as [`GoalRequest::revision`] gives it.
+    pub fn revision(&self) -> String {
+        json::hash(&self.to_value())
+    }
+}
+
+/// The goal stage's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalResult {
+    /// The goal the subject pursues now: one of the request's candidates, by id.
+    Selected(String),
+    /// No goal this time: the subject keeps the one it has.
+    None,
+    /// The work budget ran out before a goal could be chosen.
+    BudgetExhausted,
+}
+
+impl GoalResult {
+    pub fn to_value(&self) -> Value {
+        match self {
+            GoalResult::Selected(id) => Value::map([("kind", "selected".into()), ("goal_id", id.as_str().into())]),
+            GoalResult::None => Value::map([("kind", "none".into())]),
+            GoalResult::BudgetExhausted => Value::map([("kind", "budget_exhausted".into())]),
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        match v.get("kind").and_then(Value::as_str) {
+            Some("selected") => Ok(GoalResult::Selected(req_str(v, "goal_id")?)),
+            Some("none") => Ok(GoalResult::None),
+            Some("budget_exhausted") => Ok(GoalResult::BudgetExhausted),
+            _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a goal result is selected, none or budget_exhausted")),
+        }
+    }
+}
+
+/// The plan stage's answer, in the shapes the loop uses today (spec 10.2: "It returns a plan, a partial plan, or
+/// a failure code. Include the input revision and dependency facts in the result"): the plan with the facts its
+/// remaining steps depend on, or the search's outcome; the action definitions whose candidate sets were cut at
+/// the limit (spec 10.2), each reported as `plan.grounded`; and the work the provider spent, when it says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanOutcome {
+    pub result: std::result::Result<ActivePlan, GoapOutcome>,
+    pub cut: Vec<String>,
+    /// What the provider spent: the reference reports its expansions.
+    pub work: Option<u64>,
+}
+
+impl PlanOutcome {
+    /// A plan, with nothing cut and no work reported.
+    pub fn planned(plan: ActivePlan) -> Self {
+        PlanOutcome { result: Ok(plan), cut: Vec::new(), work: None }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let result = match &self.result {
+            Ok(plan) => Value::map([("kind", "planned".into()), ("plan", plan.to_value())]),
+            Err(outcome) => Value::map([("kind", "rejected".into()), ("outcome", outcome.to_value())]),
+        };
+        Value::map([
+            ("result", result),
+            ("cut", Value::List(self.cut.iter().map(|s| s.as_str().into()).collect())),
+            ("work", self.work.map_or(Value::Null, |w| (w as i64).into())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let result = req(v, "result")?;
+        let result = match result.get("kind").and_then(Value::as_str) {
+            Some("planned") => Ok(ActivePlan::from_value(req(result, "plan")?).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a planned result holds a plan"))?),
+            Some("rejected") => Err(GoapOutcome::from_value(req(result, "outcome")?)?),
+            _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "a plan result is planned or rejected")),
+        };
+        Ok(PlanOutcome { result, cut: strings(v, "cut"), work: v.get("work").and_then(Value::as_int).map(|w| w as u64) })
+    }
+}
+
+/// A provider's error as data, so a recorded one replays as the same refusal (A12).
+pub fn error_to_value(e: &NexusError) -> Value {
+    Value::map([("kind", "error".into()), ("code", e.code.as_str().into()), ("message", e.message.as_str().into()), ("details", e.details.clone())])
+}
+
+/// The error [`error_to_value`] wrote, or `None` when the value is a result.
+pub fn error_from_value(v: &Value) -> Option<NexusError> {
+    if v.get("kind").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    Some(NexusError { code: ErrorCode::parse(v.get("code").and_then(Value::as_str)?).or(Some(ErrorCode::Internal))?, message: v.get("message").and_then(Value::as_str).unwrap_or_default().to_string(), details: v.get("details").cloned().unwrap_or(Value::Null) })
+}
+
+/// The strings of a list field; none when the field is absent.
+fn strings(v: &Value, key: &str) -> Vec<String> {
+    v.get(key).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+/// A decision provider (addendum A6.1, A6.2; decision D1 (a)): a name, and the two stages at which the kernel
+/// decides for a subject, each over the request the kernel builds for it. A decision profile names a provider for
+/// a stage; the kernel's own answers under [`REFERENCE_PROVIDER`] and a host registers any other by name
+/// ([`crate::kernel::AnimusKernel::register_decision_provider`]). The kernel never calls into a provider's own
+/// types: a request and a result are data, and a host's provider may be a callback, a library of its own or a
+/// message-based service (rule 1: ANIMUS links no decision library).
+///
+/// A provider that fails returns an error: the subject keeps its goal and plan, and one kernel event says why
+/// (A6.4: "A failed external provider must not prevent independent agents from acting"). One that spends its
+/// budget answers `BudgetExhausted` (goal) or `GoapOutcome::BudgetExhausted` (plan), recorded as the kernel
+/// records its own search's exhaustion.
+pub trait DecisionProvider {
+    /// The name a decision profile's stage names, and the name the provider is registered under.
+    fn name(&self) -> &str;
+    /// The goal stage: which goal the subject pursues now, from the request's candidates.
+    fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult>;
+    /// The plan stage: a plan for the request's goal from the subject's beliefs, or the search's outcome.
+    fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome>;
+}
+
+/// The kernel's own provider under [`REFERENCE_PROVIDER`] (decision D1 (a); spec 9.2, 10.2): the reference goal
+/// selection and the reference planner, which a profile names for a stage when no host provider does. Never
+/// registered: it is always there.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReferenceProvider;
+
+impl DecisionProvider for ReferenceProvider {
+    fn name(&self) -> &str {
+        REFERENCE_PROVIDER
+    }
+
+    /// The candidates come in the reference order (spec 9.2: priority class, utility, hysteresis), so the first
+    /// eligible one within the budget is the reference choice; a budget that hides every candidate is exhausted.
+    fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult> {
+        let within = usize::try_from(request.budget).unwrap_or(usize::MAX);
+        Ok(match request.candidates.iter().take(within).find(|c| c.eligible) {
+            Some(c) => GoalResult::Selected(c.goal_id.clone()),
+            None if request.candidates.iter().any(|c| c.eligible) => GoalResult::BudgetExhausted,
+            None => GoalResult::None,
+        })
+    }
+
+    /// The reference search ([`crate::motivation::plan_for_agent_counted`]) over what the request holds, reporting
+    /// its expansions.
+    fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome> {
+        let (result, cut, work) = crate::motivation::plan_for_agent_counted(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, request.budget)?;
+        Ok(PlanOutcome { result, cut, work: Some(work) })
     }
 }

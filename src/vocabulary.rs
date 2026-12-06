@@ -204,12 +204,19 @@ pub fn builtin_vocabulary() -> Vocabulary {
 
     // As `read_events` delivers them: the affected entity is the actor and the subject, the payload holds the
     // reason code, and the correlation id identifies what the event is about.
-    let logged = |correlation: &str| Value::map([("fields", Value::List(vec![field("reason", "string")])), ("correlation", correlation.into())]);
+    let logged = |correlation: &str, fields: Vec<Value>| Value::map([("fields", Value::List(fields)), ("correlation", correlation.into())]);
+    let optional = |name: &str, kind: &str| Value::map([("name", name.into()), ("type", kind.into()), ("optional", true.into())]);
     for (name, correlation) in KERNEL_EVENTS {
-        define(SymbolKind::Event, name, logged(correlation));
+        // A decision's events also say which provider answered the subject's stage and the work it spent, written
+        // when the subject resolved to a decision profile (addendum A6.1, A12).
+        let fields = match *name {
+            event::GOAL_SELECTED | event::GOAL_REJECTED | event::PLAN_GENERATED | event::PLAN_REJECTED => vec![field("reason", "string"), optional("provider", "string"), optional("work", "int")],
+            _ => vec![field("reason", "string")],
+        };
+        define(SymbolKind::Event, name, logged(correlation, fields));
     }
     for status in AssignmentStatus::ALL {
-        define(SymbolKind::Event, &assignment_event(status), logged("assignment"));
+        define(SymbolKind::Event, &assignment_event(status), logged("assignment", vec![field("reason", "string")]));
     }
 
     define(

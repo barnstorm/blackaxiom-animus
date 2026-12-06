@@ -490,6 +490,21 @@ pub fn plan_for_agent_excluding(
     excluded: &BTreeSet<String>,
     max_expansions: u64,
 ) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>)> {
+    let (result, cut, _work) = plan_for_agent_counted(agent, beliefs, goal, actions, excluded, max_expansions)?;
+    Ok((result, cut))
+}
+
+/// As [`plan_for_agent_excluding`], and the third value is the work the search spent: its node expansions, whether
+/// it found a plan, ran out or proved there is none (addendum A12: "budget use"; A6.3: "A decision result must
+/// identify ... work used").
+pub fn plan_for_agent_counted(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    goal: &GoalDef,
+    actions: &[AgentActionDef],
+    excluded: &BTreeSet<String>,
+    max_expansions: u64,
+) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>, u64)> {
     let mut initial = beliefs.to_symbolic_state();
     if let Some(loc) = &agent.location {
         initial.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
@@ -514,6 +529,9 @@ pub fn plan_for_agent_excluding(
         .filter(|g| !excluded.contains(&g.id))
         .collect();
     let outcome = plan_goap(initial, goal.desired_state.clone(), eligible_actions.clone(), max_expansions)?;
+    let work = match &outcome {
+        GoapOutcome::Solved { expansions, .. } | GoapOutcome::ProvenInfeasible { expansions } | GoapOutcome::BudgetExhausted { expansions } => *expansions,
+    };
     let result = match outcome {
         GoapOutcome::Solved { plan, cost, .. } => {
             let cost = cost / RANK_SCALE;
@@ -527,5 +545,5 @@ pub fn plan_for_agent_excluding(
         }
         other => Err(other),
     };
-    Ok((result, cut))
+    Ok((result, cut, work))
 }

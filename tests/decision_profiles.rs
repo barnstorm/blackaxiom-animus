@@ -12,12 +12,15 @@
 
 use animus::content::{AgentPackage, AgentSpec, ContentIssue, DecisionProfile, StageSetting};
 use animus::decision::REFERENCE_PROVIDER;
+use animus::kernel::AnimusKernel;
 use animus::motivation::{AgentActionDef, GoalDef};
 use animus::types::AgentRecord;
 use animus::vocabulary::event;
 use animus::GoapState;
 use nexus::Value;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 fn goal(id: &str, fact: &str) -> GoalDef {
     GoalDef {
@@ -80,6 +83,57 @@ fn stage(provider: &str, budget: u64) -> StageSetting {
 
 fn profile(id: &str) -> DecisionProfile {
     DecisionProfile { id: id.into(), ..Default::default() }
+}
+
+/// A host decision provider: the first goal candidate, and a one-step plan to the first action it is offered. It
+/// keeps what it was asked: the stage, the budget and the request's revision.
+struct Host {
+    name: String,
+    asked: Rc<RefCell<Vec<(&'static str, u64, String)>>>,
+}
+
+impl Host {
+    fn new(name: &str, asked: &Rc<RefCell<Vec<(&'static str, u64, String)>>>) -> Box<Self> {
+        Box::new(Host { name: name.into(), asked: asked.clone() })
+    }
+}
+
+impl animus::decision::DecisionProvider for Host {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        self.asked.borrow_mut().push(("goal", request.budget, request.revision()));
+        Ok(request.candidates.first().map_or(animus::decision::GoalResult::None, |c| animus::decision::GoalResult::Selected(c.goal_id.clone())))
+    }
+    fn plan(&mut self, request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        self.asked.borrow_mut().push(("plan", request.budget, request.revision()));
+        Ok(animus::decision::PlanOutcome { work: Some(1), ..animus::decision::PlanOutcome::planned(animus::ActivePlan { goal_id: request.goal.id.clone(), steps: vec![request.actions[0].id.clone()], next_step: 0, cost: 1, dependencies: Default::default(), valid: true }) })
+    }
+}
+
+fn asked() -> Rc<RefCell<Vec<(&'static str, u64, String)>>> {
+    Rc::new(RefCell::new(Vec::new()))
+}
+
+/// The decision events of one subject, in order: (type, reason, provider, work).
+fn decided(k: &AnimusKernel, who: &str) -> Vec<(String, String, Option<String>, Option<u64>)> {
+    k.filter_events(Some(who), None)
+        .iter()
+        .filter(|e| matches!(e.event_type.as_str(), "goal.selected" | "goal.rejected" | "plan.generated" | "plan.rejected"))
+        .map(|e| (e.event_type.clone(), e.reason_code.clone(), e.provider.clone(), e.work))
+        .collect()
+}
+
+/// A goal four of six one-step actions reach: the reference search expands 43 nodes before it finds the plan.
+fn wide_package() -> AgentPackage {
+    let mut pkg = AgentPackage::new("wide", "1", 7);
+    let mut build = goal("goal:build", "part:1.made");
+    build.desired_state = (1..=4).map(|i| (format!("part:{i}.made"), true.into())).collect();
+    pkg.goals = vec![build];
+    pkg.actions = (1..=6).map(|i| action(&format!("action:step{i}"), &format!("part:{i}.made"))).collect();
+    pkg.agents = vec![agent("agent:a", "builder", &[]), agent("agent:b", "builder", &[]), agent("agent:c", "builder", &[])];
+    pkg
 }
 
 fn errors(pkg: &AgentPackage) -> Vec<ContentIssue> {
@@ -227,4 +281,140 @@ fn an_unknown_provider_is_refused_at_load_and_reported_at_run_time() {
     assert!(issues.iter().any(|i| i.error && i.path == "decision_profiles/profile:mute/goal/provider"), "{issues:?}");
     let err = refusal(&pkg);
     assert!(err.message.starts_with("decision_profiles/profile:mute/goal/provider"), "{err}");
+
+    // Run time: a name only a host could register, and none has. The subject does not decide; one event says which
+    // provider it lacked; the others advance.
+    let mut pkg = package();
+    let mut far = profile("profile:far");
+    far.agent = Some("agent:a".into());
+    far.goal = Some(stage("host:nowhere", 5));
+    far.plan = Some(stage(REFERENCE_PROVIDER, 400));
+    pkg.decision_profiles.push(far);
+    let mut k = pkg.instantiate().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(
+        k.filter_events(Some("agent:a"), Some(event::GOAL_REJECTED)).iter().map(|e| (e.correlation_id.as_str(), e.reason_code.as_str(), e.provider.clone())).collect::<Vec<_>>(),
+        vec![("profile:far", "PROVIDER_UNKNOWN", Some("host:nowhere".into()))]
+    );
+    assert_eq!(k.filter_events(Some("agent:a"), None).len(), 1, "one event, and nothing else happened for the subject");
+    assert!(k.agents["agent:a"].current_goal.is_none() && !k.plans.contains_key("agent:a") && k.intents.values().all(|i| i.agent_id != "agent:a"));
+    assert!(k.agents["agent:b"].current_goal.is_some() && k.plans.contains_key("agent:b"), "the other subject decides");
+
+    // Registered under that name, it resolves and decides for the subject.
+    let mut k = pkg.instantiate().unwrap();
+    let asked = asked();
+    k.register_decision_provider("host:nowhere", Host::new("host:nowhere", &asked)).unwrap();
+    k.step(1, 100).unwrap();
+    assert!(k.filter_events(Some("agent:a"), Some(event::GOAL_REJECTED)).is_empty());
+    assert_eq!(decided(&k, "agent:a")[0].2.as_deref(), Some("host:nowhere"));
+    // Registration refuses an empty name, the kernel's own "reference" (always there), a name already held, and a
+    // provider registered under a name but its own; nothing changes on a refusal.
+    assert!(k.register_decision_provider("", Host::new("", &asked)).is_err());
+    assert!(k.register_decision_provider(REFERENCE_PROVIDER, Host::new(REFERENCE_PROVIDER, &asked)).is_err());
+    assert!(k.register_decision_provider("host:nowhere", Host::new("host:nowhere", &asked)).is_err());
+    assert!(k.register_decision_provider("host:other", Host::new("host:nowhere", &asked)).is_err());
+    assert_eq!(k.decision_provider_names(), vec!["host:nowhere"]);
+}
+
+// ------------------------------------------------------------------------- the provider trait and the sequence (A6.2, A6.4)
+
+/// AN-05.T1: "A configured profile invokes at least two different decision provider types in a defined
+/// sequence." The loop runs the profile's sequence: the goal stage by the profile's provider, then the decision
+/// point, then the plan stage by the profile's provider, then the decision point for the action (D1: the point
+/// stays in front of both stages).
+#[test]
+fn a_profile_invokes_two_provider_types_in_a_defined_sequence() {
+    let mut pkg = package();
+    let mut mixed = profile("profile:mixed");
+    mixed.agent = Some("agent:a".into());
+    mixed.goal = Some(stage("host:counting", 10));
+    mixed.plan = Some(stage(REFERENCE_PROVIDER, 400));
+    pkg.decision_profiles.push(mixed);
+    let mut k = pkg.instantiate().unwrap();
+    let asked = asked();
+    k.register_decision_provider("host:counting", Host::new("host:counting", &asked)).unwrap();
+    k.step(1, 100).unwrap();
+    // The events, in order: the goal by the host provider, then the plan by the reference, each naming who decided.
+    assert_eq!(
+        decided(&k, "agent:a"),
+        vec![
+            ("goal.selected".into(), "PROVIDER".into(), Some("host:counting".into()), None),
+            ("plan.generated".into(), "GOAP".into(), Some("reference".into()), Some(2)),
+        ]
+    );
+    // The goal stage went to the host provider alone, within the profile's budget; the plan stage was the reference's search.
+    assert_eq!(asked.borrow().iter().map(|(stage, budget, _)| (*stage, *budget)).collect::<Vec<_>>(), vec![("goal", 10)]);
+    // The two goals tie in utility and the reference breaks the tie by the lowest id, so the first candidate is the guard's.
+    assert_eq!(k.plans["agent:a"].steps, vec!["action:guard"], "the reference planned for the goal the host chose");
+    assert!(k.intents.values().any(|i| i.agent_id == "agent:a" && i.action_type == "action:guard"));
+
+    // The decision point stays in front of both stages (D1): it is asked for the goal, with the provider's choice
+    // first, then for the action; and its answer stands.
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:counting", Host::new("host:counting", &asked)).unwrap();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let seen = log.clone();
+    k.set_decision_point(move |req: &animus::decision::DecisionRequest| {
+        seen.borrow_mut().push(req.clone());
+        animus::decision::DecisionAnswer::Choose(0)
+    });
+    k.step(1, 100).unwrap();
+    let of_a: Vec<animus::decision::DecisionRequest> = log.borrow().iter().filter(|r| r.agent_id() == "agent:a").cloned().collect();
+    let kinds: Vec<String> = of_a.iter().map(|r| r.to_value().get("kind").and_then(Value::as_str).unwrap().to_string()).collect();
+    assert_eq!(kinds, vec!["select_goal", "next_action"], "the point follows the goal stage and precedes the action");
+    let animus::decision::DecisionRequest::SelectGoal { candidates, .. } = &of_a[0] else { unreachable!() };
+    assert_eq!(candidates[0].goal_id, "goal:guard", "the provider's choice is the first candidate the point sees");
+    assert_eq!(decided(&k, "agent:a")[0].1, "HOST", "and the point's answer is the decision");
+}
+
+/// AN-04.T2: "Two subjects can use different approved decision providers and budgets in one session." Each
+/// subject's events name its provider and its expansions, and a profile's budget is the one its stage keeps: a
+/// host plan provider's budget of 40 holds where the reference search, needing 43 expansions, runs out at 40
+/// and finds the plan at 400.
+#[test]
+fn two_subjects_use_different_providers_and_budgets_in_one_session() {
+    let mut pkg = wide_package();
+    let mut a = profile("profile:a");
+    a.agent = Some("agent:a".into());
+    a.goal = Some(stage("host:counting", 40));
+    a.plan = Some(stage("host:canned", 40));
+    let mut b = profile("profile:b");
+    b.agent = Some("agent:b".into());
+    b.goal = Some(stage(REFERENCE_PROVIDER, 10));
+    b.plan = Some(stage(REFERENCE_PROVIDER, 400));
+    let mut c = profile("profile:c");
+    c.agent = Some("agent:c".into());
+    c.goal = Some(stage(REFERENCE_PROVIDER, 10));
+    c.plan = Some(stage(REFERENCE_PROVIDER, 40));
+    pkg.decision_profiles = vec![a, b, c];
+    let mut k = pkg.instantiate().unwrap();
+    let asked = asked();
+    k.register_decision_provider("host:counting", Host::new("host:counting", &asked)).unwrap();
+    k.register_decision_provider("host:canned", Host::new("host:canned", &asked)).unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(
+        decided(&k, "agent:a"),
+        vec![("goal.selected".into(), "PROVIDER".into(), Some("host:counting".into()), None), ("plan.generated".into(), "PROVIDER".into(), Some("host:canned".into()), Some(1))]
+    );
+    assert_eq!(
+        decided(&k, "agent:b"),
+        vec![("goal.selected".into(), "UTILITY".into(), Some("reference".into()), None), ("plan.generated".into(), "GOAP".into(), Some("reference".into()), Some(43))]
+    );
+    assert_eq!(
+        decided(&k, "agent:c"),
+        vec![("goal.selected".into(), "UTILITY".into(), Some("reference".into()), None), ("plan.rejected".into(), "BUDGET_EXHAUSTED".into(), Some("reference".into()), Some(40))]
+    );
+    assert_eq!(k.plans["agent:a"].steps, vec!["action:step1"], "the host's plan");
+    assert_eq!(k.plans["agent:b"].steps.len(), 4, "the reference's plan, found in 43 expansions");
+    assert!(!k.plans.contains_key("agent:c"), "the reference ran out at 40 for agent c");
+    // Each host provider was asked within its profile's budget.
+    assert_eq!(asked.borrow().iter().map(|(stage, budget, _)| (*stage, *budget)).collect::<Vec<_>>(), vec![("goal", 40), ("plan", 40)]);
+    // With no profile bound to a subject the kernel decides as it always did, and its events name no provider.
+    pkg.decision_profiles.clear();
+    let mut plain = pkg.instantiate().unwrap();
+    plain.step(1, 100).unwrap();
+    assert!(plain.filter_events(None, None).iter().all(|e| e.provider.is_none() && e.work.is_none()));
+    for who in ["agent:a", "agent:b", "agent:c"] {
+        assert_eq!(plain.plans[who].steps.len(), 4, "{who} plans with the kernel's own budget");
+    }
 }

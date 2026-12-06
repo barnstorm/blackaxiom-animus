@@ -249,7 +249,10 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     let selected = v.get(Event, "goal.selected").unwrap();
     assert_eq!(selected.definition.get("correlation").and_then(Value::as_str), Some("goal"));
     let fields: Vec<&str> = selected.definition.get("fields").and_then(Value::as_list).unwrap().iter().filter_map(|f| f.get("name").and_then(Value::as_str)).collect();
-    assert_eq!(fields, ["reason"]);
+    // A decision's events also carry, when the subject resolved to a decision profile, the provider that answered and the work it spent (addendum A6.1, A12).
+    assert_eq!(fields, ["reason", "provider", "work"]);
+    let timed_out = v.get(Event, "intent.timeout").unwrap();
+    assert_eq!(timed_out.definition.get("fields").and_then(Value::as_list).unwrap().len(), 1, "no other event carries them");
 
     // What `al_receive` accepts.
     let create = v.get(Action, "agent.create").unwrap();

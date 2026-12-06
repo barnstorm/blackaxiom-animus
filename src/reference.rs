@@ -4,6 +4,7 @@
 //! algorithms ORACLE also publishes (ORACLE 16), so the kernel builds and plans without ORACLE. Replaceable at the
 //! decision point; not to be extended (AGENTS.md rule 3).
 
+use nexus::message::{req_int};
 use nexus::{ErrorCode, NexusError, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -100,6 +101,33 @@ pub enum GoapOutcome {
     ProvenInfeasible { expansions: u64 },
     /// Work budget reached without proof of infeasibility (D-23).
     BudgetExhausted { expansions: u64 },
+}
+
+impl GoapOutcome {
+    /// The outcome as data any host can read.
+    pub fn to_value(&self) -> Value {
+        match self {
+            GoapOutcome::Solved { plan, cost, expansions } => Value::map([
+                ("kind", "solved".into()),
+                ("plan", Value::List(plan.iter().map(|s| s.as_str().into()).collect())),
+                ("cost", (*cost).into()),
+                ("expansions", (*expansions as i64).into()),
+            ]),
+            GoapOutcome::ProvenInfeasible { expansions } => Value::map([("kind", "proven_infeasible".into()), ("expansions", (*expansions as i64).into())]),
+            GoapOutcome::BudgetExhausted { expansions } => Value::map([("kind", "budget_exhausted".into()), ("expansions", (*expansions as i64).into())]),
+        }
+    }
+
+    /// The outcome [`GoapOutcome::to_value`] wrote (a recorded provider's answer, A12).
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let expansions = || u64::try_from(req_int(v, "expansions")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "expansions must not be negative"));
+        match v.get("kind").and_then(Value::as_str) {
+            Some("solved") => Ok(GoapOutcome::Solved { plan: v.get("plan").and_then(Value::as_list).map(|l| l.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default(), cost: req_int(v, "cost")?, expansions: expansions()? }),
+            Some("proven_infeasible") => Ok(GoapOutcome::ProvenInfeasible { expansions: expansions()? }),
+            Some("budget_exhausted") => Ok(GoapOutcome::BudgetExhausted { expansions: expansions()? }),
+            _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a search outcome is solved, proven_infeasible or budget_exhausted")),
+        }
+    }
 }
 
 /// Resumable A* GOAP search job (D-14: sliced search equals unsliced search for identical total work).

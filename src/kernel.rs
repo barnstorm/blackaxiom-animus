@@ -8,6 +8,7 @@ use crate::agency::{
 };
 use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::content::{AmbiguousProfile, DecisionProfile};
+use crate::decision::{DecisionProvider, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::fidelity::{AggregateCohort, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
@@ -173,6 +174,11 @@ pub struct KernelEvent {
     pub event_type: String,
     pub correlation_id: String,
     pub reason_code: String,
+    /// The decision provider that answered the subject's stage, when the subject resolved to a decision profile
+    /// (addendum A6.1, A12: "Expose ... selected provider and stage ... budget use"); `None` for every other event.
+    pub provider: Option<String>,
+    /// The work the stage spent when it says so: a search's node expansions. `None` otherwise.
+    pub work: Option<u64>,
 }
 
 /// Priority-queued scheduled event with cancellation token (spec 13).
@@ -219,6 +225,19 @@ fn candidate_for(bs: &BeliefStore, step: &str) -> crate::decision::ActionCandida
         }
     }
     crate::decision::ActionCandidate { step: step.to_string(), beliefs, memory }
+}
+
+/// The goal candidates as the decision point and a provider receive them (spec 8; addendum A6.2): `first`, what
+/// the reference chose or a provider chose, then the other eligible goals by utility. Each carries the beliefs it
+/// rests on and what the actor remembers behind them.
+fn goal_candidates(goals: &[GoalDef], breakdowns: &[UtilityBreakdown], first: Option<&GoalDef>, bs: &BeliefStore) -> Vec<crate::decision::GoalCandidate> {
+    let mut ranked: Vec<(GoalDef, UtilityBreakdown)> = goals.iter().zip(breakdowns.iter()).filter(|(g, b)| b.eligible && first.map_or(true, |r| r.id != g.id)).map(|(g, b)| (g.clone(), b.clone())).collect();
+    ranked.sort_by(|x, y| y.1.utility.cmp(&x.1.utility));
+    first.and_then(|r| breakdowns.iter().find(|b| b.goal_id == r.id).map(|b| (r.clone(), b.clone())))
+        .into_iter()
+        .chain(ranked)
+        .map(|(g, b)| crate::decision::GoalCandidate { goal_id: g.id, utility: b.utility, eligible: b.eligible, terms: b.terms, memory: memory_behind(bs, &b.beliefs), beliefs: b.beliefs })
+        .collect()
 }
 
 /// The parties a world event names: its subjects, in the event's order (a dealing between two names both).
@@ -442,6 +461,11 @@ pub struct AnimusKernel {
     /// work budget, by id. Content: loaded by the package, never saved (the snapshot carries the content it
     /// loaded, and a subject's profile is read again from its record).
     pub decision_profiles: BTreeMap<String, DecisionProfile>,
+    /// Host decision providers by name (addendum A6.1; AN-V033, AN-V043): what a decision profile's stage names
+    /// besides `"reference"`. Not saved: a host registers them again after a restore.
+    decision_providers: BTreeMap<String, Box<dyn DecisionProvider>>,
+    /// The kernel's own provider, under [`REFERENCE_PROVIDER`]: always there.
+    reference: ReferenceProvider,
     /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Diagnostic only:
     /// not part of the canonical state.
     pub goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
@@ -577,6 +601,8 @@ impl AnimusKernel {
             profiles: BTreeMap::new(),
             profile_overrides: BTreeMap::new(),
             decision_profiles: BTreeMap::new(),
+            decision_providers: BTreeMap::new(),
+            reference: ReferenceProvider,
             goal_choices: BTreeMap::new(),
             intent_basis: BTreeMap::new(),
             intent_basis_order: VecDeque::new(),
@@ -837,6 +863,13 @@ impl AnimusKernel {
     }
 
     pub fn record_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str) {
+        self.record_stage_event(entity, event_type, correlation_id, reason_code, None, None);
+    }
+
+    /// Records a kernel event (spec 19), naming the decision provider that answered the subject's stage and the work
+    /// it spent when the subject resolved to a decision profile (addendum A12: "Expose ... selected provider and
+    /// stage ... budget use"); with none, the event is as it always was.
+    fn record_stage_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str, provider: Option<&str>, work: Option<u64>) {
         if self.event_log.len() >= self.max_event_log {
             self.event_log.pop_front();
         }
@@ -848,7 +881,68 @@ impl AnimusKernel {
             event_type: event_type.into(),
             correlation_id: correlation_id.into(),
             reason_code: reason_code.into(),
+            provider: provider.map(str::to_string),
+            work,
         });
+    }
+
+    /// Registers a host decision provider under `name`, which a decision profile's stage then names (addendum
+    /// A6.1; AGENTS.md rule 1: the slot is the host's to fill, and ANIMUS links no decision library). Refused: an
+    /// empty name, the kernel's own `"reference"` (always there), a name already registered, or a provider whose
+    /// own name is another. Not saved: a host registers again after a restore.
+    pub fn register_decision_provider(&mut self, name: &str, provider: Box<dyn DecisionProvider>) -> Result<()> {
+        if name.is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a decision provider is registered under a name"));
+        }
+        if name == REFERENCE_PROVIDER {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{name} is the kernel's own decision provider and is always there")));
+        }
+        if self.decision_providers.contains_key(name) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("decision provider {name} is already registered")));
+        }
+        if provider.name() != name {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("decision provider {} is not registered as {name}", provider.name())));
+        }
+        self.decision_providers.insert(name.to_string(), provider);
+        Ok(())
+    }
+
+    /// The names of the decision providers registered, in order.
+    pub fn decision_provider_names(&self) -> Vec<&str> {
+        self.decision_providers.keys().map(String::as_str).collect()
+    }
+
+    /// Puts the goal stage to the provider the subject's profile names (addendum A6.2 "Goal selection"): the
+    /// kernel's own under `"reference"`, else the host's registered by that name. An unregistered name is an error
+    /// the loop reports before it asks (one event, `PROVIDER_UNKNOWN`).
+    fn goal_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::GoalRequest) -> Result<GoalResult> {
+        let name = profile.and_then(|p| p.goal.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
+        if name == REFERENCE_PROVIDER {
+            return self.reference.select_goal(request);
+        }
+        match self.decision_providers.get_mut(name) {
+            Some(provider) => provider.select_goal(request),
+            None => Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+        }
+    }
+
+    /// Puts the plan stage to the provider the subject's profile names, as [`AnimusKernel::goal_stage`] does.
+    fn plan_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::PlanRequest) -> Result<crate::decision::PlanOutcome> {
+        let name = profile.and_then(|p| p.plan.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
+        if name == REFERENCE_PROVIDER {
+            return self.reference.plan(request);
+        }
+        match self.decision_providers.get_mut(name) {
+            Some(provider) => provider.plan(request),
+            None => Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+        }
+    }
+
+    /// A goal stage that gave no goal (addendum A6.4: "A rejected result may cause a new job, fallback, or wait"):
+    /// one event, naming the profile and the provider that answered, and the subject keeps the goal and plan it has.
+    fn reject_goal(&mut self, agent: &str, profile: Option<&DecisionProfile>, reason: &str) {
+        let provider = profile.and_then(|p| p.goal.as_ref()).map(|s| s.provider.as_str());
+        self.record_stage_event(agent, event::GOAL_REJECTED, profile.map_or("", |p| p.id.as_str()), reason, provider, None);
     }
 
     pub fn filter_events(&self, entity: Option<&str>, event_type: Option<&str>) -> Vec<&KernelEvent> {
@@ -2253,59 +2347,98 @@ impl AnimusKernel {
             }
             // The decision profile the subject resolves to (addendum A6.1): with none it decides as it always did;
             // two that match it alike, and it does not decide, one event saying why (A6.1: "Reject ambiguous overrides").
-            match self.decision_profile_for(&aid) {
-                Ok(_) => {}
+            let profile = match self.decision_profile_for(&aid) {
+                Ok(profile) => profile,
                 Err(_) => {
                     self.record_event(&aid, event::GOAL_REJECTED, "", "AMBIGUOUS_PROFILE");
                     continue;
                 }
+            };
+            // A profile whose provider the host has not registered gives a defined result: the subject does not
+            // decide, and one event says which name it lacked (addendum A6.1: a host registers a provider by name).
+            if let Some(profile) = profile.as_ref() {
+                let missing = profile.goal.iter().chain(profile.plan.iter()).map(|s| s.provider.as_str()).find(|name| *name != REFERENCE_PROVIDER && !self.decision_providers.contains_key(*name));
+                if let Some(missing) = missing {
+                    self.record_stage_event(&aid, event::GOAL_REJECTED, &profile.id, "PROVIDER_UNKNOWN", Some(missing), None);
+                    continue;
+                }
             }
-            // The goal choice: the reference utility order, put to the decision point when one holds it.
+            // The goal stage (addendum A6.2 "Goal selection"): the candidates in the reference utility order, put to
+            // the profile's provider when the subject resolves to one and else to the kernel's own; then the decision
+            // point (D1: it stays in front of both stages).
+            let (goal_provider, goal_budget) = profile.as_ref().and_then(|p| p.goal.as_ref()).map_or((REFERENCE_PROVIDER, u64::MAX), |s| (s.provider.as_str(), s.budget));
             let mut goal_reason = "UTILITY";
-            let chosen_goal = {
+            let chosen_goal: Option<GoalDef> = {
                 let a = &self.agents[&aid];
                 let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
                 let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(a, &bs)).collect();
                 let reference = select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+                let current_goal = a.current_goal.clone();
                 self.goal_choices.insert(aid.clone(), breakdowns.clone());
-                match self.decision_point.as_mut() {
-                    None => reference,
-                    Some(point) => {
-                        goal_reason = "HOST";
-                        // Candidates in the reference order: what utility selection chose, then the other eligible
-                        // goals by utility. Each carries the beliefs it rests on, what the actor remembers behind
-                        // them, and the request the actor's summaries of its dealings (spec 8).
-                        let mut ranked: Vec<(GoalDef, UtilityBreakdown)> = goals
-                            .iter()
-                            .zip(breakdowns.iter())
-                            .filter(|(g, b)| b.eligible && reference.as_ref().map_or(true, |r| r.id != g.id))
-                            .map(|(g, b)| (g.clone(), b.clone()))
-                            .collect();
-                        ranked.sort_by(|x, y| y.1.utility.cmp(&x.1.utility));
-                        let candidates: Vec<crate::decision::GoalCandidate> = reference
-                            .iter()
-                            .map(|r| (r.clone(), breakdowns.iter().find(|b| b.goal_id == r.id).cloned().unwrap_or_else(|| r.breakdown(a, &bs))))
-                            .chain(ranked)
-                            .map(|(g, b)| crate::decision::GoalCandidate { goal_id: g.id, utility: b.utility, eligible: b.eligible, terms: b.terms, memory: memory_behind(&bs, &b.beliefs), beliefs: b.beliefs })
-                            .collect();
-                        let request = crate::decision::DecisionRequest::SelectGoal {
-                            agent_id: aid.clone(),
-                            tick: now,
-                            current_goal: a.current_goal.clone(),
-                            candidates,
-                            relationships: bs.relationships.clone(),
-                        };
-                        let chosen = match point.decide(&request) {
-                            crate::decision::DecisionAnswer::Choose(i) => match &request {
-                                crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id).cloned()),
-                                _ => None,
-                            },
-                            crate::decision::DecisionAnswer::Decline => None,
-                        };
-                        if chosen.is_none() {
-                            goal_reason = "HOST_DECLINED";
+                let request = crate::decision::GoalRequest {
+                    agent_id: aid.clone(),
+                    tick: now,
+                    budget: goal_budget,
+                    current_goal: current_goal.clone(),
+                    candidates: goal_candidates(&goals, &breakdowns, reference.as_ref(), &bs),
+                    relationships: bs.relationships.clone(),
+                    beliefs: bs,
+                };
+                let mut first: Option<GoalDef> = match self.goal_stage(profile.as_ref(), &request) {
+                    Ok(GoalResult::Selected(id)) => match goals.iter().find(|g| g.id == id) {
+                        Some(g) => Some(g.clone()),
+                        // A result naming a goal the subject was not offered is refused, not taken (A6.3: "Reject incompatible or stale results").
+                        None => {
+                            self.reject_goal(&aid, profile.as_ref(), "INVALID_RESULT");
+                            goal_reason = "REJECTED";
+                            None
                         }
-                        chosen
+                    },
+                    Ok(GoalResult::None) => None,
+                    Ok(GoalResult::BudgetExhausted) => {
+                        self.reject_goal(&aid, profile.as_ref(), "BUDGET_EXHAUSTED");
+                        goal_reason = "REJECTED";
+                        None
+                    }
+                    Err(_) => {
+                        self.reject_goal(&aid, profile.as_ref(), "PROVIDER_FAILED");
+                        goal_reason = "REJECTED";
+                        None
+                    }
+                };
+                if goal_reason == "REJECTED" {
+                    None
+                } else {
+                    if goal_provider != REFERENCE_PROVIDER {
+                        goal_reason = "PROVIDER";
+                    }
+                    // Candidates in the reference order: what the stage chose, then the other eligible goals by utility. Each
+                    // carries the beliefs it rests on, what the actor remembers behind them, and the actor's summaries of
+                    // its dealings (spec 8).
+                    let candidates = goal_candidates(&goals, &breakdowns, first.as_ref(), &request.beliefs);
+                    match self.decision_point.as_mut() {
+                        None => first,
+                        Some(point) => {
+                            goal_reason = "HOST";
+                            let point_request = crate::decision::DecisionRequest::SelectGoal {
+                                agent_id: aid.clone(),
+                                tick: now,
+                                current_goal,
+                                candidates,
+                                relationships: request.relationships.clone(),
+                            };
+                            first = match point.decide(&point_request) {
+                                crate::decision::DecisionAnswer::Choose(i) => match &point_request {
+                                    crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id).cloned()),
+                                    _ => None,
+                                },
+                                crate::decision::DecisionAnswer::Decline => None,
+                            };
+                            if first.is_none() {
+                                goal_reason = "HOST_DECLINED";
+                            }
+                            first
+                        }
                     }
                 }
             };
@@ -2329,7 +2462,7 @@ impl AnimusKernel {
                 if let Some(a) = self.agents.get_mut(&aid) {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
-                    self.record_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason);
+                    self.record_stage_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason, profile.as_ref().map(|_| goal_provider), None);
                 }
             }
             let needs_plan = self
@@ -2337,25 +2470,42 @@ impl AnimusKernel {
                 .get(&aid)
                 .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
             if needs_plan && !actions.is_empty() {
-                let a = &self.agents[&aid];
-                let bs = &self.beliefs[&aid];
                 let cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
-                let planned = crate::motivation::plan_for_agent_excluding(a, bs, &goal, &actions, &cooling, self.cfg.max_planning_expansions);
-                // A limit the search reached is reported, never dropped in silence (spec 10.2; spec 19): an action
-                // whose candidate set was cut, and a plan the search could not make, each in its own event.
-                for action in planned.as_ref().map_or(&[] as &[String], |(_, cut)| cut) {
-                    self.record_event(&aid, event::PLAN_GROUNDED, action, "BUDGET_EXHAUSTED");
-                }
-                match planned {
-                    Ok((Ok(plan), _)) => {
-                        self.plans.insert(aid.clone(), plan);
-                        self.record_event(&aid, event::PLAN_GENERATED, &goal.id, "GOAP");
+                // The plan stage (spec 10.2): by the profile's provider when the subject resolves to one, and else the
+                // kernel's own search. A limit the search reached is reported, never dropped in silence (spec 10.2; spec
+                // 19): an action whose candidate set was cut, and a plan the search could not make, each in its own event.
+                let (plan_provider, plan_budget) = profile.as_ref().and_then(|p| p.plan.as_ref()).map_or((REFERENCE_PROVIDER, self.cfg.max_planning_expansions), |s| (s.provider.as_str(), s.budget));
+                let request = crate::decision::PlanRequest {
+                    agent_id: aid.clone(),
+                    tick: now,
+                    budget: plan_budget,
+                    agent: self.agents[&aid].clone(),
+                    beliefs: self.beliefs[&aid].clone(),
+                    goal: goal.clone(),
+                    actions: actions.clone(),
+                    excluded: cooling,
+                };
+                let named = profile.as_ref().map(|_| plan_provider);
+                match self.plan_stage(profile.as_ref(), &request) {
+                    Ok(outcome) => {
+                        let work = profile.as_ref().map(|_| outcome.work).flatten();
+                        for action in &outcome.cut {
+                            self.record_stage_event(&aid, event::PLAN_GROUNDED, action, "BUDGET_EXHAUSTED", named, None);
+                        }
+                        match outcome.result {
+                            Ok(plan) => {
+                                self.plans.insert(aid.clone(), plan);
+                                let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
+                                self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                            }
+                            // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
+                            Err(outcome) => {
+                                let verdict = crate::motivation::PlanVerdict::of(&Ok(Err(outcome)));
+                                self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, verdict.reason_code(), named, work);
+                            }
+                        }
                     }
-                    // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
-                    other => {
-                        let verdict = crate::motivation::PlanVerdict::of(&other.map(|(result, _)| result));
-                        self.record_event(&aid, event::PLAN_REJECTED, &goal.id, verdict.reason_code());
-                    }
+                    Err(_) => self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "PROVIDER_FAILED", named, None),
                 }
             }
             if awaiting_outcome {
@@ -3299,7 +3449,17 @@ impl nexus::Provider for AnimusKernel {
                 event_type: e.event_type.clone(),
                 actor_id: Some(e.entity.clone()),
                 subject_ids: vec![e.entity.clone()],
-                payload: Value::map([("reason", e.reason_code.as_str().into())]),
+                payload: {
+                    // The reason, and for a decision's event the provider that answered and the work it spent (addendum A12).
+                    let mut payload: BTreeMap<String, Value> = Some(("reason".to_string(), e.reason_code.as_str().into())).into_iter().collect();
+                    if let Some(provider) = &e.provider {
+                        payload.insert("provider".to_string(), provider.as_str().into());
+                    }
+                    if let Some(work) = e.work {
+                        payload.insert("work".to_string(), (work as i64).into());
+                    }
+                    Value::Map(payload)
+                },
                 cause_event_ids: vec![],
                 correlation_id: Some(e.correlation_id.clone()),
                 visibility: "public".into(),
