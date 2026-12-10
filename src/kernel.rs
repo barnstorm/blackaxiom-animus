@@ -1681,8 +1681,8 @@ impl AnimusKernel {
 
     /// Proposes an assignment from `issuer_id` to `recipient_id`.
     /// Rejects unauthorized issuers and cyclic delegation chains (A5.1-A5.2, AN-V031): the issuer must be a registered
-    /// collective whose authority covers the scope (the world's grants when a world owns capabilities, else its
-    /// registration's), the recipient one of its members, the chain it extends no longer than
+    /// collective whose authority covers the scope (when a world owns capabilities, the world's grants or the group
+    /// the world holds the recipient a member of; else its registration's), the recipient one of its members, the chain it extends no longer than
     /// `max_delegation_depth`, and the issuer's open assignments fewer than `max_delegation_fanout`.
     pub fn propose_assignment(&mut self, assignment: AssignmentRecord) -> Result<String> {
         let issuer = self
@@ -1691,9 +1691,17 @@ impl AnimusKernel {
             .ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("issuer {} is not an authorized collective", assignment.issuer_id)))?;
         // Who validates the issuer's rights (A5.2): a world that owns capabilities, by what it granted the collective;
         // with none, the registration the host made.
+        // A collective formed over a group delegates within that group: the registered group is the authority there
+        // (A5.2: "The registered group or world authority"), and the world says who belongs to it, so a recipient the
+        // world holds as the group's member (its projected memberships) may be assigned under the group's scope.
         let world_authority = self.providers.values().any(|p| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::CAPABILITIES)) || self.contract_world_owns(nexus::ownership::family::CAPABILITIES);
-        let scopes = if world_authority { &issuer.granted_scopes } else { &issuer.delegated_scopes };
-        if !scopes.contains(&assignment.scope) && !scopes.contains("*") {
+        let declared = issuer.delegated_scopes.contains(&assignment.scope) || issuer.delegated_scopes.contains("*");
+        let authorised = if world_authority {
+            issuer.granted_scopes.contains(&assignment.scope) || issuer.granted_scopes.contains("*") || (declared && self.agents.get(&assignment.recipient_id).map_or(false, |a| a.memberships.contains(&assignment.scope)))
+        } else {
+            declared
+        };
+        if !authorised {
             return Err(NexusError::new(
                 ErrorCode::NotAuthorised,
                 format!("collective {} lacks delegation authority for scope {}", assignment.issuer_id, assignment.scope),

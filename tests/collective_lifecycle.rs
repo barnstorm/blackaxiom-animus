@@ -815,8 +815,8 @@ impl nexus::Provider for Authority {
 /// and fan-out limits to recursive delegation"; A5.2: "The registered group or world authority must validate the
 /// issuer's rights"). An assignment to someone who is not the issuer's member is refused. A chain of nested
 /// collectives stops at the depth limit, and an issuer at its fan-out limit assigns no more. With a world that owns
-/// capabilities, the scope a collective declared for itself is not authority: only what the world grants it, and a
-/// revoked grant ends it.
+/// capabilities, the scope a collective declared for itself is not authority: only what the world grants it (a revoked
+/// grant ends it), or the registered group the scope names, for a recipient held as that group's member.
 #[test]
 fn delegation_needs_membership_stays_within_its_limits_and_a_world_authority_validates_the_scope() {
     let delegate = |id: &str, from: &str, to: &str| AssignmentRecord {
@@ -862,8 +862,19 @@ fn delegation_needs_membership_stays_within_its_limits_and_a_world_authority_val
     let world = Authority::default();
     let mut k = AnimusKernel::new(KernelConfig::new("an01-authority", 1));
     k.create_agent(make_agent("agent:1", &[])).unwrap();
+    let mut sworn = make_agent("agent:2", &[]);
+    sworn.memberships.insert("watchmen".into());
+    k.create_agent(sworn).unwrap();
     k.register_nexus_provider(Box::new(world.clone()), nexus::Observer::unrestricted("animus")).unwrap();
     k.register_collective(collective("c:watch", &["agent:1"])).unwrap();
+    // The registered group is an authority too: a collective formed over the watchmen delegates within the group to a
+    // recipient held as its member, and not to one who is not.
+    let mut guild = collective("c:guild", &["agent:1", "agent:2"]);
+    guild.delegated_scopes = BTreeSet::from(["watchmen".to_string()]);
+    k.register_collective(guild).unwrap();
+    let within = |id: &str, to: &str| AssignmentRecord { scope: "watchmen".into(), ..delegate(id, "c:guild", to) };
+    k.propose_assignment(within("g:1", "agent:2")).expect("a member of the group the scope names");
+    assert_eq!(k.propose_assignment(within("g:2", "agent:1")).unwrap_err().code, ErrorCode::NotAuthorised, "agent:1 is not one of the watchmen");
     k.start().unwrap();
     k.step(1, 10).unwrap();
     assert_eq!(k.propose_assignment(delegate("w:1", "c:watch", "agent:1")).unwrap_err().code, ErrorCode::NotAuthorised, "a scope the collective declared for itself is not the world's grant");
