@@ -116,7 +116,12 @@ impl WorldProvider for NexusWorld {
     }
 
     fn query(&self, query: &Value) -> Result<Value> {
-        let page = self.borrowed().query_at(None, query, &self.observer)?;
+        self.query_as(query, &self.observer)
+    }
+
+    /// The query under the observer given, not the kernel's: what an actor asks, it may see only what it may read.
+    fn query_as(&self, query: &Value, observer: &Observer) -> Result<Value> {
+        let page = self.borrowed().query_at(None, query, observer)?;
         Ok(match page.items.len() {
             0 => Value::Null,
             1 => page.items[0].clone(),

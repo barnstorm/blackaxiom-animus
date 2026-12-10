@@ -531,6 +531,37 @@ pub fn check_plan(agent: &AgentRecord, beliefs: &BeliefStore, goal: &GoalDef, ac
     }
 }
 
+/// Whether a step an actor planned may still go out now (spec 3: "Re-read the necessary facts. Revalidate the
+/// action"; spec 10.2: grounding draws only on what the actor believes; BA-CAR-001 AN-02.T3, AN-09.T2): the action is
+/// one the actor is offered, it holds the capabilities the action requires, and each target the step is bound to is
+/// still believed to be what the parameter asks for, with its `also` conditions, at the actor's present location. The
+/// binding is checked directly, not by grounding again, so a candidate limit reached since cannot reject a binding
+/// that holds. Preconditions are not checked here: a later step's may rest on an earlier step's effects, which the
+/// world reports and the planner predicted.
+pub fn check_step(agent: &AgentRecord, beliefs: &BeliefStore, actions: &[AgentActionDef], step: &str) -> std::result::Result<(), &'static str> {
+    let (action_id, params) = split_grounded(step);
+    let Some(def) = actions.iter().find(|a| a.id == action_id) else { return Err("UNKNOWN_ACTION") };
+    if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
+        return Err("MISSING_CAPABILITY");
+    }
+    for p in &def.parameters {
+        let Some(target) = params.get(&p.name).and_then(Value::as_str) else { return Err("UNBELIEVED_BINDING") };
+        let held = beliefs.get(target, &p.believed);
+        let believed = *held != Value::Unknown && p.equals.as_ref().map_or(true, |e| held == e);
+        let also = p.also.iter().all(|(predicate, wanted)| {
+            let held = beliefs.get(target, predicate);
+            match wanted {
+                Value::Str(w) if w == "$location" => agent.location.as_deref().map_or(false, |l| held.as_str() == Some(l)),
+                w => held == w,
+            }
+        });
+        if !believed || !also {
+            return Err("UNBELIEVED_BINDING");
+        }
+    }
+    Ok(())
+}
+
 pub fn plan_for_agent_counted(
     agent: &AgentRecord,
     beliefs: &BeliefStore,

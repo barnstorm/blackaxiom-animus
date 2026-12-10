@@ -44,6 +44,11 @@ pub struct KernelConfig {
     /// entries"; spec 13: "Record backlog"). At the limit the kernel reads no further events from a world: they stay in
     /// the world's journal, nothing is dropped, and each refused read is reported (`observation.backlog`).
     pub max_carried_events: usize,
+    /// Whether the kernel itself asks, at each tick, what an actor's present place offers when the actor believes
+    /// nothing of it (spec 14.3: "An agent discovers available affordances through its observations or authorized
+    /// queries"): each world that serves locations is asked as the actor (`ask_location`). Off by default: a host
+    /// that tells its actors what is around them, or asks on their behalf itself, leaves it off.
+    pub discover_locations: bool,
     pub min_fidelity_residence_ticks: Tick,
     pub goal_hysteresis: i64,
     /// Spec 9 (failure cooldowns) and 10.3: after an action fails, or the world refuses it at admission (a
@@ -78,6 +83,7 @@ impl KernelConfig {
             failure_cooldown_ticks: DEFAULT_FAILURE_COOLDOWN,
             journal_retention_ticks: None,
             max_carried_events: 4096,
+            discover_locations: false,
         }
     }
 }
@@ -2368,7 +2374,8 @@ impl AnimusKernel {
         .into_iter()
         // Written only when the host set one, so a configuration without it hashes as it did.
         .chain(self.cfg.journal_retention_ticks.map(|n| ("journal_retention_ticks", Value::from(n))))
-        .chain((self.cfg.max_carried_events != 4096).then(|| ("max_carried_events", Value::from(self.cfg.max_carried_events as i64)))))
+        .chain((self.cfg.max_carried_events != 4096).then(|| ("max_carried_events", Value::from(self.cfg.max_carried_events as i64))))
+        .chain(self.cfg.discover_locations.then(|| ("discover_locations", Value::from(true)))))
     }
 
     /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
@@ -3489,7 +3496,7 @@ impl AnimusKernel {
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
     /// what a location exposes through authorized queries) and tells the actor what came back: one observation
     /// per field the answer holds (`offers`, `capacity`, `access`, `hazard`, `within`), under the predicates
-    /// `vocabulary::place` names. What the world did not say stays unknown. The query goes out under the kernel's registered observer. The answer is returned as
+    /// `vocabulary::place` names. What the world did not say stays unknown. The query goes out under the actor's own observer. The answer is returned as
     /// the world gave it; `Null` when it knows no such place.
     pub fn ask_location(&mut self, provider_id: &str, agent_id: &str, location: &str) -> Result<Value> {
         let query = Value::map([("kind", "location".into()), ("location", location.into())]);
@@ -3522,13 +3529,19 @@ impl AnimusKernel {
         self.agents.get(agent_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))
     }
 
-    /// Puts `query` to the world `provider_id`, for an actor that must exist.
+    /// Puts `query` to the world `provider_id` as the actor, which must exist: under the actor's own observer (its
+    /// entity and `policies_of`, I-06), so an answer holds only what the actor may read, never what the kernel's
+    /// registered observer could (spec 14.3: "authorized queries"; BA-CAR-001 AN-02.T3: grounding does not expose
+    /// hidden facts).
     fn ask_world(&self, provider_id: &str, agent_id: &str, query: &Value) -> Result<Value> {
-        self.agent(agent_id)?;
+        let agent = self.agent(agent_id)?;
+        let policies = policies_of(agent);
+        let held: Vec<&str> = policies.iter().map(String::as_str).collect();
+        let observer = nexus::Observer::scoped(&agent.entity_id(), &held);
         self.providers
             .get(provider_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?
-            .query(query)
+            .query_as(query, &observer)
     }
 
     /// Tells an actor something the world answered on its behalf: an observation of full confidence from
@@ -3613,6 +3626,30 @@ impl AnimusKernel {
                 Err(_) => {
                     // V-017: Provider failure isolated; independent agents/providers continue.
                     self.failed_providers.insert(pid);
+                }
+            }
+        }
+
+        // Spec 14.3: an actor discovers what its place offers through authorized queries. With `discover_locations`, an
+        // actor that believes nothing of what its present place offers asks each working world that serves locations,
+        // as itself, and what comes back is perceived with this tick's observations (BA-CAR-001 AN-09.T3).
+        if self.cfg.discover_locations {
+            let worlds: Vec<String> = self
+                .providers
+                .iter()
+                .filter(|(id, p)| !self.failed_providers.contains(*id) && p.topology().iter().any(|t| t == crate::world_provider::topology::LOCATIONS))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let asks: Vec<(String, String)> = self
+                .agents
+                .values()
+                .filter_map(|a| a.location.clone().map(|l| (a.agent_id.clone(), l)))
+                .filter(|(id, l)| self.beliefs.get(id).map_or(true, |b| *b.get(l, place::OFFERS) == Value::Unknown))
+                .collect();
+            for (agent_id, location) in asks {
+                for world in &worlds {
+                    // A world that cannot answer leaves the actor not knowing; it is asked again at the next tick.
+                    let _ = self.ask_location(world, &agent_id, &location);
                 }
             }
         }
@@ -4059,6 +4096,26 @@ impl AnimusKernel {
         let now = self.tick;
         // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
         let (action_id, parameters) = crate::motivation::split_grounded(step);
+        // The binding is checked again before anything is reserved or sent (spec 3: "Re-read the necessary facts.
+        // Revalidate the action"; BA-CAR-001 AN-02.T3, AN-09.T2): a step whose target the actor no longer believes is
+        // what it was bound for, or whose capability the actor no longer holds, goes nowhere. The actor's plan is
+        // marked for replanning and the actor decides again now.
+        let checked = match (self.agents.get(aid), self.beliefs.get(aid)) {
+            (Some(agent), Some(bs)) => crate::motivation::check_step(agent, bs, actions, step),
+            (Some(agent), None) => crate::motivation::check_step(agent, &BeliefStore::default(), actions, step),
+            (None, _) => Err("UNKNOWN_ACTION"),
+        };
+        if let Err(reason) = checked {
+            self.record_event(aid, event::PLAN_REJECTED, goal_id, reason);
+            self.detail_last_event(Value::map([("step", step.into())]));
+            if let Some(plan) = self.plans.get_mut(aid).filter(|p| p.goal_id == goal_id) {
+                plan.valid = false;
+            }
+            if let Some(a) = self.agents.get_mut(aid) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            return None;
+        }
         let action_def = actions.iter().find(|a| a.id == action_id).cloned();
         let temporal = self.temporal_constraint_for(aid, goal_id);
         let epoch = self.fidelity.leases.current(aid).map_or(1, |l| l.epoch);

@@ -185,6 +185,12 @@ pub trait WorldProvider {
         Ok((self.poll_events(after_cursor, limit)?, None))
     }
     fn query(&self, query: &Value) -> Result<Value>;
+    /// Puts `query` to the world on an actor's behalf, under that actor's observer (spec 14.3: "An agent discovers
+    /// available affordances through its observations or authorized queries"; NEXUS §8: providers filter what an
+    /// observer may not read). A world with no notion of observers answers as `query` does.
+    fn query_as(&self, query: &Value, _observer: &nexus::Observer) -> Result<Value> {
+        self.query(query)
+    }
     fn validate(&self, command_type: &str, params: &Value) -> Result<bool>;
     fn submit(&mut self, command_id: &str, command_type: &str, params: &Value) -> Result<Receipt>;
     fn status(&self, command_id: &str) -> Result<Receipt>;
