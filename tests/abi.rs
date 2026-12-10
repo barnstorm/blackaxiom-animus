@@ -188,3 +188,28 @@ fn a_restore_clears_the_outbox() {
         al_destroy(inst);
     }
 }
+
+/// AN-06.T3 at the C ABI (addendum A4.5: "Request suspension or cancellation through the execution coordinator"): the
+/// scout's executor has the scouting under way when the goal's deadline moves before the scouting can finish; the
+/// next step hands the executor a `cancel` message for that intent, once, and the executor answers with the outcome.
+#[test]
+fn a_cancellation_asked_of_an_executor_leaves_through_the_outbox_once() {
+    unsafe {
+        let inst = scout();
+        let _ = polled(inst);
+        assert_eq!(send(inst, r#"{"type":"observation","recipient":"agent:c1","subject":"ridge","predicate":"reachable","value":true,"tick":1,"source":"host","confidence":1000}"#), AL_OK);
+        assert_eq!(al_step(inst, 2, 100), AL_OK);
+        let out = polled(inst);
+        let intent_id = out.iter().find(|m| kind(m) == "intent").and_then(|m| m.get("intent_id")).and_then(Value::as_str).unwrap().to_string();
+        let now = kernel(inst).tick();
+        kernel(inst).report_temporal_change("goal:scout", animus::motivation::TemporalConstraint { earliest_tick: None, deadline_tick: Some(now - 1) });
+        assert_eq!(al_step(inst, now + 1, 100), AL_OK);
+        let cancels: Vec<(String, String)> = polled(inst).iter().filter(|m| kind(m) == "cancel").map(|m| (m.get("intent_id").and_then(Value::as_str).unwrap().to_string(), m.get("reason").and_then(Value::as_str).unwrap().to_string())).collect();
+        assert_eq!(cancels, vec![(intent_id.clone(), "WINDOW_CHANGED".to_string())]);
+        assert_eq!(al_step(inst, now + 2, 100), AL_OK);
+        assert!(polled(inst).iter().all(|m| kind(m) != "cancel"), "handed out once");
+        assert_eq!(send(inst, &format!(r#"{{"type":"outcome","intent_id":"{intent_id}","outcome_id":"stopped","status":"cancelled","completion_tick":{now},"effects":null,"event_refs":[],"reason_code":"STOPPED"}}"#)), AL_OK);
+        assert_eq!(kernel(inst).intents[&intent_id].status, IntentStatus::Cancelled);
+        al_destroy(inst);
+    }
+}

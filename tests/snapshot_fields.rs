@@ -343,6 +343,8 @@ fn fixture() -> AnimusKernel {
     k.set_agent_goal_temporal("agent:1", "acquire_food", TemporalConstraint { earliest_tick: None, deadline_tick: Some(70) });
     // A cooldown, the counter past every id it holds, and observation demand.
     k.collective_cooldowns.insert(("guild:1".into(), "field:2".into()), 9);
+    // A cancellation asked of an executor and not yet taken.
+    k.cancel_requests.insert("intent.9".into(), "SUSPENDED".into());
     k.next_assignment_seq = 8;
     k.set_observation_demand("agent:1", 800).unwrap();
     // A check cancelled before it falls due, and an offer on the table (AN-07).
@@ -397,6 +399,7 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     assert_eq!(r.assignment_targets, k.assignment_targets);
     assert_eq!(r.next_assignment_seq, k.next_assignment_seq);
     assert_eq!(r.collective_cooldowns, k.collective_cooldowns);
+    assert_eq!(r.cancel_requests, k.cancel_requests);
     assert_eq!(r.observation_demand, k.observation_demand);
     assert_eq!(r.fidelity_requests, k.fidelity_requests, "a request waiting for a safe point");
     assert_eq!(r.fidelity_released, k.fidelity_released, "an agent given back before its safe point");

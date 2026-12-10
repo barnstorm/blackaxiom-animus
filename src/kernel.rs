@@ -407,6 +407,7 @@ struct CycleState {
     fidelity_released: BTreeSet<String>,
     intents: BTreeMap<String, ActionIntent>,
     observation_proposals: Vec<ActionIntent>,
+    cancel_requests: BTreeMap<String, String>,
     applied_outcomes: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     observation_queue: VecDeque<Observation>,
@@ -455,7 +456,7 @@ macro_rules! cycle_fields {
         $apply!($source, $target:
             tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
             intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
-            observation_proposals, applied_outcomes, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
+            observation_proposals, cancel_requests, applied_outcomes, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
             contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
@@ -553,6 +554,7 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("fidelity", "snapshot:/state/fidelity"),
     ("intents", "snapshot:/state/intents"),
     ("observation_proposals", "snapshot:/observation_proposals"),
+    ("cancel_requests", "snapshot:/cancel_requests"),
     ("applied_outcomes", "snapshot:/applied_outcomes"),
     ("journal_closed", "snapshot:/journal_closed"),
     ("observation_queue", "snapshot:/observation_queue"),
@@ -673,6 +675,10 @@ pub struct AnimusKernel {
     pub intents: BTreeMap<String, ActionIntent>,
     /// Uncommitted proposals emitted in `DeploymentMode::Observation` (V-003).
     pub observation_proposals: Vec<ActionIntent>,
+    /// Requests to stop an intent an executor has taken (A4.5: "Request suspension or cancellation through the
+    /// execution coordinator"), by intent id with the reason, until the host takes them (`take_cancellations`). The
+    /// executor answers with the intent's outcome, `cancelled` or whatever it reached.
+    pub cancel_requests: BTreeMap<String, String>,
     /// Deduplication set of applied terminal outcome IDs (V-009).
     applied_outcomes: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
@@ -825,6 +831,7 @@ impl AnimusKernel {
             fidelity: FidelityManager::new(min_res),
             intents: BTreeMap::new(),
             observation_proposals: Vec::new(),
+            cancel_requests: BTreeMap::new(),
             applied_outcomes: BTreeSet::new(),
             journal_closed: BTreeMap::new(),
             observation_queue: VecDeque::new(),
@@ -1354,6 +1361,7 @@ impl AnimusKernel {
             .map(|(aid, _)| aid.clone())
             .collect();
         for aid in affected {
+            let goal = self.plans.get(&aid).map(|p| p.goal_id.clone()).unwrap_or_default();
             if let Some(p) = self.plans.get_mut(&aid) {
                 p.valid = false;
             }
@@ -1361,6 +1369,23 @@ impl AnimusKernel {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
             self.record_event(&aid, event::TEMPORAL_CHANGED, goal_or_agent, "WINDOW_CHANGED");
+            // An intent sent under the old window is obsolete if the new window does not hold it: one no executor has
+            // taken is cancelled, with its reservations, and the executor of one under way is asked to stop it; the actor
+            // replans (AN-06.T3: "A change in a temporal dependency causes reevaluation").
+            let Some(tc) = self.temporal_constraint_for(&aid, &goal) else { continue };
+            let obsolete: Vec<String> = self
+                .intents
+                .values()
+                .filter(|i| i.agent_id == aid && !i.status.is_terminal())
+                .filter(|i| {
+                    let duration = self.actions.iter().find(|a| a.id == i.action_type).map_or(0, |a| a.duration_ticks.max(0));
+                    tc.earliest_tick.map_or(false, |e| e > now) || tc.deadline_tick.map_or(false, |d| now > d || i.requested_tick.max(now).saturating_add(duration) > d)
+                })
+                .map(|i| i.intent_id.clone())
+                .collect();
+            for intent_id in obsolete {
+                self.withdraw_intent(&intent_id, "WINDOW_CHANGED");
+            }
         }
     }
 
@@ -1512,25 +1537,32 @@ impl AnimusKernel {
         Ok(id)
     }
 
-    /// Interrupts any active interruptible activity for `subject_id` in `conflict_scope` so urgent work can run (A4.5, AN-V024).
-    /// Preserves confirmed progress so resuming never repeats completed work.
+    /// Interrupts any active interruptible activity for `subject_id` in `conflict_scope` so urgent work can run (A4.5,
+    /// AN-V024): the activity is suspending; an intent of it that no executor has taken yet is cancelled (its
+    /// reservations released, `intent.cancelled` with reason `SUSPENDED`), and the executor of one already under way is
+    /// asked to stop it (`take_cancellations`) and its outcome is waited for (A4.3: "A suspension or abandonment must
+    /// not imply that outstanding effects did not occur"). With nothing
+    /// outstanding the activity is suspended at once; otherwise when the last outcome comes. Confirmed progress is
+    /// kept, so resuming never repeats committed work. Every activity is checked before any is changed.
     pub fn interrupt_for_urgent(&mut self, subject_id: &str, conflict_scope: &str, cause: &str) -> Result<Vec<String>> {
-        let mut suspended_ids = Vec::new();
-        for (id, act) in &mut self.activities {
-            if act.subject_id == subject_id && act.conflict_scope == conflict_scope && act.status == ActivityStatus::Active {
-                if !act.interruptible {
-                    return Err(NexusError::new(ErrorCode::InvalidTransition, format!("activity {id} is uninterruptible")));
-                }
-                act.transition(ActivityStatus::Suspending)?;
+        let ids: Vec<String> = self.activities.values().filter(|a| a.subject_id == subject_id && a.conflict_scope == conflict_scope && a.status == ActivityStatus::Active).map(|a| a.activity_id.clone()).collect();
+        if let Some(id) = ids.iter().find(|id| !self.activities[*id].interruptible) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("activity {id} is uninterruptible")));
+        }
+        for id in &ids {
+            let act = self.activities.get_mut(id).expect("listed above");
+            act.transition(ActivityStatus::Suspending)?;
+            act.interruption_cause = Some(cause.into());
+            for intent_id in act.active_intent_ids.clone() {
+                self.withdraw_intent(&intent_id, "SUSPENDED");
+            }
+            let act = self.activities.get_mut(id).expect("listed above");
+            if act.status == ActivityStatus::Suspending && act.active_intent_ids.is_empty() {
                 act.transition(ActivityStatus::Suspended)?;
-                act.interruption_cause = Some(cause.into());
-                suspended_ids.push(id.clone());
+                self.record_event(subject_id, event::ACTIVITY_SUSPENDED, id, cause);
             }
         }
-        for id in &suspended_ids {
-            self.record_event(subject_id, event::ACTIVITY_SUSPENDED, id, cause);
-        }
-        Ok(suspended_ids)
+        Ok(ids)
     }
 
     /// Resumes a suspended activity from its preserved `confirmed_units` (A4.5, AN-V024).
@@ -1539,9 +1571,25 @@ impl AnimusKernel {
             .activities
             .get_mut(activity_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown activity {activity_id}")))?;
+        // Revalidated before it resumes (A4.5 step 6): its subject must still be one that may carry it out.
+        if act.status != ActivityStatus::Suspended {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("activity {activity_id} is {} and resumes only when suspended", act.status.as_str())));
+        }
+        let (subj, def_id) = (act.subject_id.clone(), act.definition_id.clone());
+        if let Some(def) = self.activity_defs.get(&def_id) {
+            let subject = self.agent(&subj)?;
+            if let Some(missing) = def.required_capabilities.iter().find(|c| !subject.capabilities.contains(*c)) {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{subj} no longer holds the capability {missing} that {def_id} requires")));
+            }
+        }
+        let now = self.tick;
+        let act = self.activities.get_mut(activity_id).expect("found above");
         act.transition(ActivityStatus::Active)?;
         act.interruption_cause = None;
-        let subj = act.subject_id.clone();
+        // The actor takes the work up again at its next decision, from the plan step after the last committed one.
+        if let Some(a) = self.agents.get_mut(&subj) {
+            a.next_decision_tick = a.next_decision_tick.min(now);
+        }
         self.record_event(&subj, event::ACTIVITY_RESUMED, activity_id, "RESUME");
         Ok(())
     }
@@ -1574,7 +1622,12 @@ impl AnimusKernel {
                 .values()
                 .filter(|a| a.subject_id == subj && a.definition_id == def_id && !a.status.is_terminal())
                 .count();
-            if active_overlap < max_ov {
+            // The conflict scope's capacity binds a routine's occurrence as it binds a started activity (AN-06.T3).
+            let scope_full = self.scope_capacities.get(&scope).map_or(false, |cap| self.activities.values().filter(|a| a.conflict_scope == scope && !a.status.is_terminal()).count() >= *cap);
+            if scope_full {
+                self.record_event(&subj, event::ROUTINE_OCCURRENCE_CREATED, &occ_key, "SCOPE_FULL");
+            }
+            if active_overlap < max_ov && !scope_full {
                 let aid = format!("activity.{}", self.next_activity_seq);
                 self.next_activity_seq += 1;
                 let mut act = ActivityInstance::new(&aid, &def_id, &subj, req_units, now);
@@ -2045,7 +2098,7 @@ impl AnimusKernel {
                     goal: goal.clone(),
                     actions: actions.clone(),
                     excluded: cooling,
-                    temporal: None,
+                    temporal: self.temporal_constraint_for(&cid, &goal.id),
                 };
                 let planned = match self.plan_stage(profile.as_ref(), &request) {
                     Ok(outcome) => match outcome.result {
@@ -2057,6 +2110,9 @@ impl AnimusKernel {
                             } else {
                                 crate::motivation::check_plan(&synth, &bs, &goal, &actions, &request.excluded, &plan.steps).err()
                             };
+                            // The collective's goal under a window or deadline: a shared plan that cannot meet it is
+                            // rejected as an actor's is (AN-06.T1).
+                            let invalid = invalid.or_else(|| request.temporal.filter(|tc| !tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions))).map(|_| "DEADLINE_EXCEEDED"));
                             match invalid {
                                 None => Some(plan),
                                 Some(reason) => {
@@ -2066,7 +2122,8 @@ impl AnimusKernel {
                             }
                         }
                         Err(o) => {
-                            let reason = crate::motivation::PlanVerdict::of(&Ok(Err(o))).reason_code();
+                            let verdict = crate::motivation::PlanVerdict::of(&Ok(Err(o)));
+                            let reason = if request.temporal.is_some() && verdict == crate::motivation::PlanVerdict::ProvenInfeasible { "INFEASIBLE_TEMPORAL" } else { verdict.reason_code() };
                             self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), outcome.work);
                             None
                         }
@@ -4372,6 +4429,19 @@ impl AnimusKernel {
         }
         let action_def = actions.iter().find(|a| a.id == action_id).cloned();
         let temporal = self.temporal_constraint_for(aid, goal_id);
+        // Nothing goes out before the window opens (AN-06.T1: "an execution window"): the step waits, and the actor
+        // decides again when the window opens.
+        if let Some(earliest) = temporal.and_then(|t| t.earliest_tick).filter(|e| *e > now) {
+            if let Some(a) = self.agents.get_mut(aid) {
+                a.next_decision_tick = a.next_decision_tick.min(earliest);
+            }
+            return None;
+        }
+        // A goal whose activity is suspended is not worked on until the activity resumes (A4.5: "Distinguish a goal
+        // that remains valid from an activity that can execute now").
+        if self.activities.values().any(|a| a.subject_id == aid && a.goal_refs.iter().any(|g| g == goal_id) && matches!(a.status, ActivityStatus::Suspending | ActivityStatus::Suspended)) {
+            return None;
+        }
         let epoch = self.fidelity.leases.current(aid).map_or(1, |l| l.epoch);
         // The limit on outstanding requests holds new work back before anything is reserved for it (spec 18).
         if self.cfg.deployment_mode != DeploymentMode::Observation && self.outstanding() >= self.cfg.max_outstanding_requests {
@@ -4427,6 +4497,13 @@ impl AnimusKernel {
             if let Some(old) = self.intent_basis_order.pop_front() {
                 self.intent_basis.remove(&old);
             }
+        }
+        // The intent and its reservations are the actor's active activity's for this goal (A4.2: `active_intent_ids`,
+        // `reservation_refs`): its outcome is the activity's progress.
+        for activity in self.activities.values_mut().filter(|a| a.subject_id == aid && a.status == ActivityStatus::Active && a.goal_refs.iter().any(|g| g == goal_id)) {
+            activity.active_intent_ids.push(dispatched.intent_id.clone());
+            activity.reservation_refs.extend(dispatched.reservations.iter().cloned());
+            activity.revision += 1;
         }
         self.intents.insert(dispatched.intent_id.clone(), dispatched);
         Some(intent_id)
@@ -4566,6 +4643,33 @@ impl AnimusKernel {
         out
     }
 
+    /// The cancellations the kernel asks of executors (A4.5 step 2), by intent id with the reason, oldest id first;
+    /// taken, they are the host's to carry out. An intent that ends before they are taken needs none.
+    pub fn take_cancellations(&mut self) -> Vec<(String, String)> {
+        let open: Vec<(String, String)> = std::mem::take(&mut self.cancel_requests).into_iter().filter(|(i, _)| self.intents.get(i).map_or(false, |x| !x.status.is_terminal())).collect();
+        open
+    }
+
+    /// Ends an intent nobody has taken (`Dispatched`) as cancelled, with its reservations, and asks the executor of one
+    /// already under way to stop it (`cancel_requests`); `intent.cancelled` says which and why.
+    fn withdraw_intent(&mut self, intent_id: &str, reason: &str) {
+        let Some(intent) = self.intents.get(intent_id) else { return };
+        let agent = intent.agent_id.clone();
+        match intent.status {
+            IntentStatus::Dispatched => {
+                let outcome = ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("{intent_id}:{}", reason.to_lowercase()), status: IntentStatus::Cancelled, completion_tick: self.tick, effects: Value::Null, event_refs: vec![], reason_code: reason.into() };
+                if self.apply_outcome_unchecked(outcome).is_ok() {
+                    self.record_event(&agent, event::INTENT_CANCELLED, intent_id, reason);
+                }
+            }
+            s if !s.is_terminal() => {
+                self.cancel_requests.insert(intent_id.into(), reason.into());
+                self.record_event(&agent, event::INTENT_CANCELLED, intent_id, &format!("{reason}_REQUESTED"));
+            }
+            _ => {}
+        }
+    }
+
     /// Intents whose outcome is not yet known, for an executor or adapter to reconcile after a restore.
     pub fn outstanding_intents(&self) -> Vec<&ActionIntent> {
         self.intents.values().filter(|i| !i.status.is_terminal()).collect()
@@ -4647,6 +4751,7 @@ impl AnimusKernel {
         let agent_id = intent.agent_id.clone();
         let intent_parameters = intent.parameters.clone();
         let intent_action = intent.action_type.clone();
+        let intent_reservations = intent.reservations.clone();
         // An intent that carries out a step of a shared plan reports to the collective, not to the actor's own
         // plan (A5.3: "Propagate outcomes upward only through permitted reports"): committed, the assignment is
         // fulfilled; ended any other way, it failed and the collective's configured response follows.
@@ -4698,6 +4803,10 @@ impl AnimusKernel {
             // distinguish estimated progress, confirmed progress, and committed effects").
             for activity in self.activities.values_mut().filter(|a| a.active_intent_ids.contains(&outcome.intent_id)) {
                 activity.record_confirmed_progress(1)?;
+                // A suspension pending this outcome that the outcome completes is a completion (A4.3).
+                if activity.status == ActivityStatus::Suspending && activity.confirmed_units >= activity.required_units {
+                    activity.transition(ActivityStatus::Completed)?;
+                }
             }
             // Apply any need satisfaction reported in committed outcome effects
             if let Some(sat) = outcome.effects.get("satisfy_need").and_then(Value::as_str) {
@@ -4715,6 +4824,23 @@ impl AnimusKernel {
         } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) {
             if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
                 plan.valid = false;
+            }
+        }
+        // An activity's intent that has an outcome is no longer outstanding, nor are its reservations; a suspension
+        // that waited for it is complete (A4.3: "Use a pending state while an action outcome is unknown").
+        if outcome.status.is_terminal() {
+            let mut suspended: Vec<(String, String, String)> = Vec::new();
+            for activity in self.activities.values_mut().filter(|a| a.active_intent_ids.contains(&outcome.intent_id)) {
+                activity.active_intent_ids.retain(|i| i != &outcome.intent_id);
+                activity.reservation_refs.retain(|r| !intent_reservations.contains(r));
+                activity.revision += 1;
+                if activity.status == ActivityStatus::Suspending && activity.active_intent_ids.is_empty() {
+                    activity.transition(ActivityStatus::Suspended)?;
+                    suspended.push((activity.subject_id.clone(), activity.activity_id.clone(), activity.interruption_cause.clone().unwrap_or_default()));
+                }
+            }
+            for (subject, id, cause) in suspended {
+                self.record_event(&subject, event::ACTIVITY_SUSPENDED, &id, &cause);
             }
         }
         Ok(true)
@@ -4946,6 +5072,10 @@ impl AnimusKernel {
             // Proposals an Observation deployment emitted and the host has not taken (V-003): written when there are any.
             if !self.observation_proposals.is_empty() {
                 m.insert("observation_proposals".into(), Value::List(self.observation_proposals.iter().map(ActionIntent::to_value).collect()));
+            }
+            // Cancellations asked of executors and not yet taken: written when there are any.
+            if !self.cancel_requests.is_empty() {
+                m.insert("cancel_requests".into(), Value::List(self.cancel_requests.iter().map(|(i, r)| Value::map([("intent_id", i.as_str().into()), ("reason", r.as_str().into())])).collect()));
             }
             // The state a prepared transaction goes back to when the world aborts it (addendum A11; A12: "provisional
             // transaction status"): the snapshot of the kernel as the cycle found it.
@@ -5234,6 +5364,7 @@ struct Restored {
     life: crate::life::ParsedLife,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
     observation_proposals: Vec<ActionIntent>,
+    cancel_requests: BTreeMap<String, String>,
     /// The prepared transaction's id and the snapshot body of the state it goes back to on abort.
     provisional_before: Option<(String, Value)>,
 }
@@ -5447,6 +5578,10 @@ impl Restored {
             let id = req_str(iv, "intent_id")?;
             observation_proposals.push(intent_from_value(&id, iv)?);
         }
+        let mut cancel_requests = BTreeMap::new();
+        for cv in list_of(body, "cancel_requests") {
+            cancel_requests.insert(req_str(cv, "intent_id")?, req_str(cv, "reason")?);
+        }
         let provisional_before = match body.get("provisional_before") {
             None => None,
             Some(p) => Some((req_str(p, "tx")?, req(p, "body")?.clone())),
@@ -5508,6 +5643,7 @@ impl Restored {
             life,
             nexus_receipts,
             observation_proposals,
+            cancel_requests,
             provisional_before,
         })
     }
@@ -5553,6 +5689,7 @@ impl Restored {
             life,
             nexus_receipts,
             observation_proposals,
+            cancel_requests,
             provisional_before,
         } = self;
         k.tick = tick;
@@ -5573,6 +5710,7 @@ impl Restored {
         k.provisional_backup = provisional_before.map(|(tx, body)| (tx, Backup::Snapshot(body)));
         k.provisional_tx = provisional_tx;
         k.observation_proposals = observation_proposals;
+        k.cancel_requests = cancel_requests;
         k.failure_cooldowns = failure_cooldowns;
         k.intent_steps = intent_steps;
         k.intent_basis = intent_basis;

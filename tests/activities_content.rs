@@ -153,7 +153,8 @@ fn a_definition_or_routine_that_names_something_the_package_lacks_is_reported_at
 
 /// A4.1: "An activity must not directly commit a world effect. Use the intent and outcome protocol in base §11.
 /// Progress must distinguish estimated progress, confirmed progress, and committed effects." The activity's
-/// intents are its instance's `active_intent_ids` (A4.2); a committed outcome of one of them is a committed effect
+/// intents are its instance's `active_intent_ids` (A4.2), which the kernel writes as the guard sends the check for the
+/// round's goal; a committed outcome of one of them is a committed effect
 /// and counts as one confirmed unit of the activity's progress, in the definition's units (its `progress_units` are
 /// the confirmed units that complete it), and a failed outcome counts as none.
 #[test]
@@ -189,7 +190,8 @@ fn a_committed_outcome_of_the_activity_counts_toward_its_progress() {
         let sent = k.take_dispatched();
         assert_eq!(sent.len(), 3, "tick {tick}: one check each");
         let mine = sent.iter().find(|i| i.agent_id == "agent:a").expect("the guard's check").intent_id.clone();
-        k.activities.get_mut("activity.round").unwrap().active_intent_ids.push(mine.clone());
+        // The kernel holds the guard's check as the round's: the intent for the activity's goal is its intent.
+        assert_eq!(k.activities["activity.round"].active_intent_ids, vec![mine.clone()], "tick {tick}: the round's intent is the guard's check");
         for i in &sent {
             let status = if i.intent_id == mine && !commit { IntentStatus::Failed } else { IntentStatus::Committed };
             k.apply_outcome(animus::ActionOutcome { intent_id: i.intent_id.clone(), outcome_id: format!("outcome:{}", i.intent_id), status, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: if status == IntentStatus::Committed { "OK".into() } else { "REFUSED".into() } }).unwrap();

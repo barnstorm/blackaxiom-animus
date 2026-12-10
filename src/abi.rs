@@ -186,6 +186,11 @@ pub unsafe extern "C" fn al_step(i: *mut AlInstance, target_tick: i64, work_budg
             }
             (*i).outbox.push_back(json::encode(&m));
         }
+        // And the cancellations asked of executors, each handed out once.
+        for (intent_id, reason) in (*i).kernel.take_cancellations() {
+            let m = Value::map([(message::TYPE, message::CANCEL.into()), ("intent_id", intent_id.as_str().into()), ("reason", reason.as_str().into())]);
+            (*i).outbox.push_back(json::encode(&m));
+        }
         Ok(())
     })) {
         Ok(Ok(())) => AL_OK,

@@ -259,6 +259,10 @@ pub mod message {
     /// Inbound: an executor's report on an intent, in the fields `ActionOutcome::to_value` writes, with the
     /// reporter's `executor_id` and `execution_epoch` when it says who it is.
     pub const OUTCOME: &str = "outcome";
+    /// Outbound: a request that an intent's executor stop it (addendum A4.5: "Request suspension or cancellation
+    /// through the execution coordinator"), with `intent_id` and `reason`. Handed out once; the executor answers with
+    /// the intent's `outcome`.
+    pub const CANCEL: &str = "cancel";
     pub const EXECUTOR_ID: &str = "executor_id";
     pub const EXECUTION_EPOCH: &str = "execution_epoch";
     pub const AGENT_ID: &str = "agent_id";
