@@ -1003,13 +1003,7 @@ fn the_state_inventory_names_every_field_and_every_persistent_one_is_saved_and_h
         let mut there = again.clone();
         assert_eq!(at(&mut there, path), &value, "{field}: read back the same");
         // And in the state hash: the same kernel with that part of its snapshot changed hashes differently.
-        let unhashed = |v: &mut Value| {
-            if let Value::Map(m) = v {
-                for key in animus::kernel::UNHASHED {
-                    m.remove(*key);
-                }
-            }
-        };
+        let unhashed = |v: &mut Value| animus::kernel::strip_unhashed(v);
         if !animus::kernel::UNHASHED.iter().any(|key| path == format!("/{key}") || path.starts_with(&format!("/{key}/"))) {
             let mut changed = saved.clone();
             *at(&mut changed, path) = Value::from("changed");

@@ -682,7 +682,9 @@ fn a_held_goal_and_an_action_running_to_its_outcome_survive_a_save_and_a_restore
         assert_eq!(al_step(restored, 2, 100), AL_OK);
         assert_eq!(goal_of(kernel(restored), "agent:g").as_deref(), Some("goal:feast"), "the failure was saved");
         assert_eq!(intents(&polled(restored)).into_iter().map(|(_, a)| a).collect::<Vec<_>>(), ["eat"]);
-        assert_eq!(kernel(restored).filter_events(Some("agent:g"), Some("plan.rejected")).len(), 0, "not planned again first");
+        // The journal is restored with the kernel (snapshot schema 3): the goal's failure before the save is in it; after
+        // the restore nothing is rejected again.
+        assert_eq!(kernel(restored).filter_events(Some("agent:g"), Some("plan.rejected")).iter().filter(|e| e.tick > 1).count(), 0, "not planned again first");
         al_destroy(restored);
     }
 }

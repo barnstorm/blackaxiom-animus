@@ -5147,11 +5147,7 @@ impl AnimusKernel {
     /// restored; the journal is compared by reading it (`read_events`).
     pub fn state_hash(&self) -> String {
         let mut body = self.snapshot_body();
-        if let Value::Map(m) = &mut body {
-            for key in UNHASHED {
-                m.remove(*key);
-            }
-        }
+        strip_unhashed(&mut body);
         json::hash(&body)
     }
 
@@ -5506,6 +5502,21 @@ fn intent_from_value(id: &str, iv: &Value) -> Result<ActionIntent> {
 /// The parts of a snapshot body the state hash leaves out (`AnimusKernel::state_hash`): the explanations of intents,
 /// the goal evaluations they cite, and the decision journal. Saved and restored with the rest.
 pub const UNHASHED: &[&str] = &["intent_basis", "journal", "goal_choices"];
+
+/// Removes from a snapshot body what the state hash leaves out ([`UNHASHED`]), and from the body of the state a
+/// prepared transaction goes back to, which a snapshot carries whole (`provisional_before`).
+pub fn strip_unhashed(body: &mut Value) {
+    if let Value::Map(m) = body {
+        for key in UNHASHED {
+            m.remove(*key);
+        }
+        if let Some(Value::Map(before)) = m.get_mut("provisional_before") {
+            if let Some(inner) = before.get_mut("body") {
+                strip_unhashed(inner);
+            }
+        }
+    }
+}
 
 /// The snapshot schema this kernel writes (spec 17: "schema versions"). Schema 3 adds the decision journal (its head
 /// and the events the bound keeps), the accepted result ledger (`decision_records`), the receipts of the belief and
