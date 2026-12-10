@@ -199,6 +199,22 @@ Tests: `tests/life.rs`.
 
 Tests: `tests/journal.rs`.
 
+## The decision journal across a save (`src/kernel.rs`)
+
+- The decision journal is what the kernel serves as `nexus::journal::DECISION` (`read_events`, `get_frontier`):
+  its events, numbered `animus:ev:<sequence>` from 1, and the head, the sequence the last event took. It keeps the
+  newest `max_event_log` events (4096 by default); a cursor before what it keeps is refused with `STALE_CURSOR`.
+- Since snapshot schema 3 the journal is in the snapshot (`journal`: `head` and `events`). A kernel restored into a
+  new instance, as a host's load does, answers a reader's cursor from before the save as the saved kernel would, and
+  numbers its next event on from the saved head: an id or a sequence is never issued twice (NEXUS §10, §18).
+- The journal is not in the state hash (`kernel::UNHASHED`, with the intent explanations): a refusal that changes
+  nothing still writes to it. Compare journals by reading them.
+- A snapshot of schema 2 or before has no journal. A kernel restored from one keeps the head it had and starts an
+  empty journal there.
+
+Tests: `tests/resume.rs` (`a_restored_kernel_continues_its_decision_journal_under_the_same_ids_and_sequences`),
+`tests/snapshot_fields.rs`.
+
 ## The order observations are delivered in (`src/kernel.rs`)
 
 - What the kernel has taken and could not deliver yet is carried: committed events it has read

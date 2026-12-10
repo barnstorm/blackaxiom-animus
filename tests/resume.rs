@@ -326,3 +326,77 @@ fn a_restored_kernel_goes_on_as_the_uninterrupted_one_after_a_fidelity_change_an
     assert_eq!(k2.canonical_state().get("beliefs"), k.canonical_state().get("beliefs"), "beliefs, memory included, are the same");
     assert_eq!(k2.state_hash(), k.state_hash());
 }
+
+/// The kernel's decision journal as a reader of the contract sees it (NEXUS §8, §10): each event's id, sequence, tick,
+/// type, subject and payload, read from `after` to the head.
+fn journal_from(k: &AnimusKernel, after: u64) -> Vec<(String, u64, Tick, String, Option<String>, Value)> {
+    nexus::Provider::read_events(k, nexus::journal::DECISION, after, None, &nexus::EventFilter::any(), &nexus::Observer::unrestricted("reader"), 100_000)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|e| (e.event_id, e.sequence, e.tick, e.event_type, e.actor_id, e.payload))
+        .collect()
+}
+
+fn journal_head(k: &AnimusKernel) -> u64 {
+    nexus::Provider::get_frontier(k, nexus::journal::DECISION).unwrap().cursor
+}
+
+/// BA-CAR-001 AN-11.T2 ("A restored session and an uninterrupted session produce equivalent future decisions,
+/// committed outcomes and event order under identical inputs"), SYS-08 and AN-11's correction ("Include required
+/// runtime state, sequence counters"): a kernel restored into a new instance, as a host's load does, continues its
+/// decision journal. Its frontier's cursor is the saved kernel's; a reader's cursor from before the save still reads
+/// the same events under the same ids and sequences (NEXUS §18: "A provider checkpoint shall contain the history
+/// consumed by each dependent engine"); and the events after the save are numbered from the saved head on, as the
+/// uninterrupted kernel numbers them, never again from `animus:ev:1` (NEXUS §10: "Do not rewrite prior events").
+#[test]
+fn a_restored_kernel_continues_its_decision_journal_under_the_same_ids_and_sequences() {
+    let feed = Feed::new(0);
+    let mut k = company();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    k.start().unwrap();
+    for (tick, leader) in [(1, "voss"), (2, "hale")] {
+        k.step(tick, 100).unwrap();
+        feed.commit("example:raid", "place:square", Value::map([("place", "place:square".into()), ("leader", leader.into())]), tick);
+    }
+    let saved_head = journal_head(&k);
+    assert!(saved_head >= 3, "the ticks before the save journaled decisions: {saved_head}");
+    let before_save = journal_from(&k, 0);
+    assert_eq!(before_save.len() as u64, saved_head);
+
+    let _ = feed.poll_events(1, 256).unwrap();
+    let snapshot = k.export_snapshot();
+    let saved_feed = feed.checkpoint();
+    let feed2 = Feed::new(0);
+    let mut k2 = company();
+    k2.restore_snapshot(&snapshot).unwrap();
+    k2.register_provider(Box::new(feed2.clone())).unwrap();
+    feed2.restore(saved_feed);
+    k2.start().unwrap();
+
+    assert_eq!(journal_head(&k2), saved_head, "the restored kernel's frontier is at the saved head");
+    assert_eq!(journal_from(&k2, 0), before_save, "a reader from before the save reads the same events, ids and sequences");
+    assert_eq!(journal_from(&k2, saved_head - 1), journal_from(&k, saved_head - 1), "a cursor one short of the head reads the last event");
+    assert!(journal_from(&k2, saved_head).is_empty(), "a reader at the saved head has nothing new yet");
+
+    for (kx, fx) in [(&mut k, &feed), (&mut k2, &feed2)] {
+        kx.step(3, 100).unwrap();
+        fx.commit("example:raid", "place:square", Value::map([("place", "place:square".into()), ("leader", "pike".into())]), 3);
+        kx.step(4, 100).unwrap();
+        fx.commit("example:raid", "place:square", Value::map([("place", "place:square".into()), ("leader", "nash".into())]), 4);
+        kx.step(5, 100).unwrap();
+    }
+    assert!(journal_head(&k) > saved_head, "the ticks after the save journaled decisions");
+    assert_eq!(journal_head(&k2), journal_head(&k), "the same head after the same inputs");
+    let after = journal_from(&k2, saved_head);
+    assert_eq!(after, journal_from(&k, saved_head), "the events after the save: same ids, sequences, ticks, types and payloads");
+    assert_eq!(after[0].0, format!("animus:ev:{}", saved_head + 1), "numbered on from the saved head");
+    assert_eq!(after[0].1, saved_head + 1);
+    let sequences: Vec<u64> = journal_from(&k2, 0).iter().map(|e| e.1).collect();
+    assert_eq!(sequences, (1..=journal_head(&k2)).collect::<Vec<_>>(), "one journal, each sequence once, in order");
+    assert_eq!(journal_from(&k2, 0), journal_from(&k, 0), "the whole journal is the uninterrupted kernel's");
+    // And again across a second save: the restored kernel saves its journal as it holds it.
+    let mut k3 = company();
+    k3.restore_snapshot(&k2.export_snapshot()).unwrap();
+    assert_eq!(journal_from(&k3, 0), journal_from(&k, 0));
+}

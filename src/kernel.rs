@@ -224,6 +224,57 @@ pub struct KernelEvent {
     pub detail: Value,
 }
 
+impl KernelEvent {
+    /// The event as a snapshot's decision journal writes it (NEXUS §18: "A provider checkpoint shall contain the
+    /// history consumed by each dependent engine"): the optional fields only when they are set.
+    pub fn to_value(&self) -> Value {
+        let mut m: BTreeMap<String, Value> = [
+            ("tick", Value::from(self.tick)),
+            ("instance_id", self.instance_id.as_str().into()),
+            ("entity", self.entity.as_str().into()),
+            ("event_type", self.event_type.as_str().into()),
+            ("correlation_id", self.correlation_id.as_str().into()),
+            ("reason_code", self.reason_code.as_str().into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        if let Some(p) = &self.provider {
+            m.insert("provider".into(), p.as_str().into());
+        }
+        if let Some(w) = self.work {
+            m.insert("work".into(), (w as i64).into());
+        }
+        if self.detail != Value::Null {
+            m.insert("detail".into(), self.detail.clone());
+        }
+        Value::Map(m)
+    }
+
+    /// Reads an event written by [`KernelEvent::to_value`].
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let work = match v.get("work") {
+            None => None,
+            Some(w) => Some(w.as_int().and_then(|w| u64::try_from(w).ok()).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a journal event's work is a whole number"))?),
+        };
+        let provider = match v.get("provider") {
+            None => None,
+            Some(p) => Some(p.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a journal event's provider is a name"))?.to_string()),
+        };
+        Ok(KernelEvent {
+            tick: req_int(v, "tick")?,
+            instance_id: req_str(v, "instance_id")?,
+            entity: req_str(v, "entity")?,
+            event_type: req_str(v, "event_type")?,
+            correlation_id: req_str(v, "correlation_id")?,
+            reason_code: req_str(v, "reason_code")?,
+            provider,
+            work,
+            detail: v.get("detail").cloned().unwrap_or(Value::Null),
+        })
+    }
+}
+
 /// Priority-queued scheduled event with cancellation token (spec 13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledEvent {
@@ -565,9 +616,9 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("scheduled_events", "snapshot:/scheduled_events"),
     ("cancelled_tokens", "snapshot:/cancelled_tokens"),
     ("executed_scheduled", "diagnostic"),
-    ("event_log", "diagnostic"),
+    ("event_log", "snapshot:/journal/events"),
     ("max_event_log", "configuration"),
-    ("journal_seq", "diagnostic"),
+    ("journal_seq", "snapshot:/journal/head"),
     ("activities", "snapshot:/state/activities"),
     ("routines", "snapshot:/state/routines"),
     ("activity_defs", "content"),
@@ -2402,7 +2453,9 @@ impl AnimusKernel {
     /// it spent when the subject resolved to a decision profile (addendum A12: "Expose ... selected provider and
     /// stage ... budget use"); with none, the event is as it always was.
     fn record_stage_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str, provider: Option<&str>, work: Option<u64>) {
-        if self.event_log.len() >= self.max_event_log {
+        // The bound (spec 19: "bounded retention"): a journal restored from a kernel with a larger bound comes back
+        // whole and is trimmed here, oldest first, so a cursor before what is kept is refused, never misread.
+        while !self.event_log.is_empty() && self.event_log.len() >= self.max_event_log {
             self.event_log.pop_front();
         }
         self.journal_seq += 1;
@@ -5084,12 +5137,16 @@ impl AnimusKernel {
     /// canonical state hashes"; BA-CAR-001 AN-11.T4): the hashed state, and beside it the journal's applied outcomes
     /// and closing record, the plan step behind each open intent, the cooldowns, the scheduler, the queues and carried
     /// work, the counters, the receipts, the transaction in progress, the authority map, the overrides, the host's
-    /// fidelity requests and demand, and the identity of the content and configuration. Left out: `intent_basis`,
-    /// the explanation of each intent (spec 19 diagnostics).
+    /// fidelity requests and demand, and the identity of the content and configuration. Left out ([`UNHASHED`]):
+    /// `intent_basis`, the explanation of each intent (spec 19 diagnostics), and the decision journal, the record of
+    /// what the kernel did and why, which a refusal that changes nothing still writes to. Both are saved and
+    /// restored; the journal is compared by reading it (`read_events`).
     pub fn state_hash(&self) -> String {
         let mut body = self.snapshot_body();
         if let Value::Map(m) = &mut body {
-            m.remove("intent_basis");
+            for key in UNHASHED {
+                m.remove(*key);
+            }
         }
         json::hash(&body)
     }
@@ -5183,6 +5240,13 @@ impl AnimusKernel {
             ("authority_map", Value::Map(self.authority_map.iter().map(|(s, o)| (s.clone(), o.as_str().into())).collect())),
             ("profile_overrides", Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect())),
             ("content", self.content.as_ref().map_or(Value::Null, |c| Value::map([("package_id", c.package_id.as_str().into()), ("version", c.version.as_str().into()), ("hash", c.hash.as_str().into())]))),
+            // Schema 3: the decision journal the kernel serves on the contract (NEXUS §8, §10, `read_events` and
+            // `get_frontier` of `nexus::journal::DECISION`): its head, the sequence the last event took, and the events
+            // the bound still keeps. A restored kernel numbers on from the head and answers a reader's cursor from
+            // before the save as the saved kernel would (NEXUS §10: "Do not rewrite prior events"; §18: "A provider
+            // checkpoint shall contain the history consumed by each dependent engine"; BA-CAR-001 AN-11: "sequence
+            // counters").
+            ("journal", Value::map([("head", (self.journal_seq as i64).into()), ("events", Value::List(self.event_log.iter().map(KernelEvent::to_value).collect()))])),
         ]);
         if !self.decision_profiles.is_empty() {
             if let Value::Map(m) = &mut body {
@@ -5401,13 +5465,19 @@ fn intent_from_value(id: &str, iv: &Value) -> Result<ActionIntent> {
     })
 }
 
-/// The snapshot schema this kernel writes (spec 17: "schema versions"). Schema 2 carries what 1 did not: the
+/// The parts of a snapshot body the state hash leaves out (`AnimusKernel::state_hash`): the explanations of intents
+/// and the decision journal. Saved and restored with the rest.
+pub const UNHASHED: &[&str] = &["intent_basis", "journal"];
+
+/// The snapshot schema this kernel writes (spec 17: "schema versions"). Schema 3 adds the decision journal (its head
+/// and the events the bound keeps); a snapshot of schema 2 or before has none, and a kernel restored from it keeps
+/// the head it had and starts an empty journal there, so no sequence is issued twice. Schema 2 carries what 1 did not: the
 /// cohort ledgers, the collectives, the adaptation estimates and applied keys, the authority map, the profile
 /// overrides, an intent's expected revisions and reservations, an activity's goal, commitment, intent and
 /// reservation references and its interruption cause, the content block and the configuration hash. Every one of
 /// them is optional in the body (a snapshot from before loads with it empty), and the transition count left the
 /// hashed state.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Brings a snapshot body from the version it was written at up to `SCHEMA_VERSION`, one step per version in
 /// order (spec 17: "Support schema migration functions. Apply migrations in version order."). A step adds only
@@ -5431,6 +5501,10 @@ fn migrate_snapshot(mut body: Value, ver: i64) -> Result<Value> {
                 if let Some(Value::Map(fidelity)) = m.get_mut("state").and_then(|st| if let Value::Map(st) = st { st.get_mut("fidelity") } else { None }) {
                     fidelity.remove("transition_count");
                 }
+            }
+            // Schema 2 wrote no decision journal: it is read as absent (`Restored::journal` is `None`).
+            2 => {
+                m.insert("schema_version".into(), 3.into());
             }
             other => unreachable!("no migration from schema {other}"),
         }
@@ -5494,6 +5568,8 @@ struct Restored {
     cancel_requests: BTreeMap<String, String>,
     /// The prepared transaction's id and the snapshot body of the state it goes back to on abort.
     provisional_before: Option<(String, Value)>,
+    /// The decision journal's head and kept events; `None` when the snapshot has no journal (schema 2 or before).
+    journal: Option<(u64, VecDeque<KernelEvent>)>,
 }
 
 impl Restored {
@@ -5732,7 +5808,19 @@ impl Restored {
             let receipt = rv.get("receipt").map(nexus::Receipt::from_value).transpose()?.ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("receipt {id} has none")))?;
             nexus_receipts.insert(id.clone(), (hash, receipt));
         }
+        let journal = match body.get("journal") {
+            None => None,
+            Some(j) => {
+                let head = u64::try_from(req_int(j, "head")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "the decision journal's head is a whole number"))?;
+                let events = j.get("events").and_then(Value::as_list).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "the decision journal lists its events"))?;
+                if events.len() as u64 > head {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("the decision journal keeps {} events under head {head}", events.len())));
+                }
+                Some((head, events.iter().map(KernelEvent::from_value).collect::<Result<VecDeque<_>>>()?))
+            }
+        };
         Ok(Restored {
+            journal,
             tick,
             agents,
             retired_ids,
@@ -5819,8 +5907,18 @@ impl Restored {
             observation_proposals,
             cancel_requests,
             provisional_before,
+            journal,
         } = self;
         k.tick = tick;
+        // The decision journal goes on from the saved head (NEXUS §10). A snapshot without one leaves the head where this
+        // kernel had it and the journal empty from there: a sequence is never issued twice.
+        match journal {
+            Some((head, events)) => {
+                k.journal_seq = head;
+                k.event_log = events;
+            }
+            None => k.event_log.clear(),
+        }
         // Observations queued before the restore belonged to the state being replaced; kept, they would be
         // delivered a second time on top of the restored memory.
         k.observation_queue = observation_queue;

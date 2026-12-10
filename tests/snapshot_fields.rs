@@ -537,7 +537,7 @@ fn archived(text: &str) -> Value {
 }
 
 #[test]
-fn a_version_1_snapshot_still_loads_under_schema_2_and_a_later_one_is_refused() {
+fn a_version_1_snapshot_still_loads_under_schema_3_and_a_later_one_is_refused() {
     let snap = archived(ARCHIVED_V1);
     let mut k = AnimusKernel::new(KernelConfig::new("archived", 99));
     k.restore_snapshot(&snap).unwrap();
@@ -562,10 +562,14 @@ fn a_version_1_snapshot_still_loads_under_schema_2_and_a_later_one_is_refused() 
     assert_eq!(k.collective_cooldowns.get(&("guild:1".to_string(), "field:2".to_string())), Some(&14));
     assert_eq!(k.provisional_tx.get("tx:old"), Some(&8));
     assert!(k.collectives.is_empty() && k.fidelity.cohorts.is_empty() && k.adaptation.estimates.is_empty(), "what version 1 did not save comes back empty");
-    // It is saved again as schema 2, and that round-trips: the migrated kernel's hash is the one a kernel of this
+    // Version 1 wrote no decision journal: the kernel starts one, empty, at the head it had (a new kernel's 0).
+    assert_eq!(nexus::Provider::get_frontier(&k, nexus::journal::DECISION).unwrap().cursor, 0);
+    assert!(k.event_log.is_empty());
+    // It is saved again as schema 3, and that round-trips: the migrated kernel's hash is the one a kernel of this
     // schema computes (version 1 hashed the transition count, and this one does not).
     let again = k.export_snapshot();
-    assert_eq!(body(&again).get("schema_version"), Some(&Value::Int(2)));
+    assert_eq!(body(&again).get("schema_version"), Some(&Value::Int(3)));
+    assert_eq!(body(&again).get("journal"), Some(&Value::map([("head", 0.into()), ("events", Value::List(vec![]))])));
     let mut twice = AnimusKernel::new(KernelConfig::new("archived", 99));
     twice.restore_snapshot(&again).unwrap();
     assert_eq!(twice.state_hash(), k.state_hash());
@@ -580,8 +584,27 @@ fn a_version_1_snapshot_still_loads_under_schema_2_and_a_later_one_is_refused() 
     assert_eq!(old.tick(), 9);
     assert_eq!(old.export_snapshot().get("body").and_then(|b| b.get("next_intent_seq").and_then(Value::as_int)), Some(2), "the counter starts past the ids the snapshot holds");
 
+    // A snapshot of schema 2 (before the decision journal) restored into a kernel whose journal has run on: the head
+    // stays where this kernel had it and the journal is empty from there, so no sequence is issued twice.
+    let mut running = AnimusKernel::new(KernelConfig::new("archived", 99));
+    for n in 0..5 {
+        running.record_event("agent:a", "test.noted", &format!("n{n}"), "OK");
+    }
+    let mut v2_body = body(&again);
+    if let Value::Map(m) = &mut v2_body {
+        m.remove("journal");
+        m.insert("schema_version".into(), 2.into());
+    }
+    let v2 = Value::map([("checksum", json::hash(&v2_body).into()), ("body", v2_body)]);
+    running.restore_snapshot(&v2).unwrap();
+    assert_eq!(nexus::Provider::get_frontier(&running, nexus::journal::DECISION).unwrap().cursor, 5, "the head is not rewound");
+    assert!(running.event_log.is_empty(), "the events of the state replaced go with it");
+    running.record_event("agent:a", "test.noted", "after", "OK");
+    let page = nexus::Provider::read_events(&running, nexus::journal::DECISION, 5, None, &nexus::EventFilter::any(), &nexus::Observer::unrestricted("reader"), 10).unwrap();
+    assert_eq!(page.events.iter().map(|e| e.event_id.as_str()).collect::<Vec<_>>(), vec!["animus:ev:6"]);
+
     // A later schema is refused with the kernel as it was.
-    let later = archived(&ARCHIVED_V1.replace("\"schema_version\": 1", "\"schema_version\": 3"));
+    let later = archived(&ARCHIVED_V1.replace("\"schema_version\": 1", "\"schema_version\": 4"));
     let before = old.export_snapshot();
     assert_eq!(old.restore_snapshot(&later).unwrap_err().code, ErrorCode::IncompatibleVersion);
     assert_eq!(old.export_snapshot(), before);
@@ -886,17 +909,20 @@ fn the_state_inventory_names_every_field_and_every_persistent_one_is_saved_and_h
         let mut there = again.clone();
         assert_eq!(at(&mut there, path), &value, "{field}: read back the same");
         // And in the state hash: the same kernel with that part of its snapshot changed hashes differently.
-        if path != "/intent_basis" {
+        let unhashed = |v: &mut Value| {
+            if let Value::Map(m) = v {
+                for key in animus::kernel::UNHASHED {
+                    m.remove(*key);
+                }
+            }
+        };
+        if !animus::kernel::UNHASHED.iter().any(|key| path == format!("/{key}") || path.starts_with(&format!("/{key}/"))) {
             let mut changed = saved.clone();
             *at(&mut changed, path) = Value::from("changed");
             let mut changed_m = changed.clone();
-            if let Value::Map(m) = &mut changed_m {
-                m.remove("intent_basis");
-            }
+            unhashed(&mut changed_m);
             let mut plain = saved.clone();
-            if let Value::Map(m) = &mut plain {
-                m.remove("intent_basis");
-            }
+            unhashed(&mut plain);
             assert_eq!(k.state_hash(), json::hash(&plain), "the state hash is the hash of the snapshot without the explanations");
             assert_ne!(json::hash(&changed_m), k.state_hash(), "{field} is in the state hash");
         }
