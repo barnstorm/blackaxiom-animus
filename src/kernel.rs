@@ -1122,7 +1122,8 @@ impl AnimusKernel {
         } else {
             return;
         };
-        let Some(agent) = self.agents.get(&awaited).filter(|a| a.lifecycle == AgentLifecycle::Active).cloned() else { return };
+        // A party at the aggregate profile does not answer for itself (spec 12.1): the offer waits, or lapses.
+        let Some(agent) = self.agents.get(&awaited).filter(|a| a.lifecycle == AgentLifecycle::Active && a.fidelity != FidelityProfile::Aggregate).cloned() else { return };
         let perceived = self.beliefs.get(&awaited).and_then(|b| b.get(proposal_id, negotiation::OFFER).get("revision").and_then(Value::as_int));
         if perceived != Some(p.revision as i64) {
             return;
@@ -1784,6 +1785,11 @@ impl AnimusKernel {
         }
         if !issuer.members.contains(&assignment.recipient_id) {
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is not a member of {}", assignment.recipient_id, assignment.issuer_id)));
+        }
+        // A recipient answers an assignment for itself (A5.2): one at the aggregate profile decides only as its cohort
+        // (spec 12.1), so it is not offered work until it is individual again.
+        if !self.decides_individually(&assignment.recipient_id) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{} is aggregate: it decides as its cohort, not for itself", assignment.recipient_id)));
         }
         let open = self.assignments.values().filter(|a| a.issuer_id == assignment.issuer_id && !a.status.is_terminal()).count();
         if open >= self.cfg.max_delegation_fanout {
@@ -4239,6 +4245,11 @@ impl AnimusKernel {
             if !due || self.goals.is_empty() {
                 continue;
             }
+            // A subject at the aggregate profile decides as its cohort, not as an individual (spec 12.1): it stays due,
+            // and decides at once when it is individual again.
+            if !self.decides_individually(&aid) {
+                continue;
+            }
             // The next decision is one interval on (spec 12.1 decision frequency); an outcome or a new observation
             // brings it forward.
             let interval = self.decision_interval(&aid);
@@ -4693,6 +4704,21 @@ impl AnimusKernel {
     }
 
     /// How many of an actor's intents have no terminal outcome yet.
+    /// Whether the subject decides as an individual (spec 12.1: the aggregate profile's decision representation is
+    /// "Cohort or group"): every active profile but `Aggregate`. A subject at the aggregate profile selects no goal,
+    /// plans nothing, sends no intent, answers no assignment or proposal and is offered no work, until a profile
+    /// change (an expansion, a revert, a host's request) makes it individual again. Its beliefs, needs and
+    /// obligations stay as they are for that moment. A subject that is not an actor record (a collective) is not at
+    /// a profile and is not held back here.
+    pub fn decides_individually(&self, agent_id: &str) -> bool {
+        !self.agents.get(agent_id).map_or(false, |a| a.fidelity == FidelityProfile::Aggregate)
+    }
+
+    /// The cohort whose ledger holds the subject, if any.
+    pub fn cohort_of(&self, agent_id: &str) -> Option<&str> {
+        self.fidelity.cohorts.iter().find(|(_, c)| c.member_ids.iter().any(|m| m == agent_id)).map(|(id, _)| id.as_str())
+    }
+
     pub(crate) fn open_intents_of(&self, agent_id: &str) -> usize {
         self.intents.values().filter(|i| i.agent_id == agent_id && !i.status.is_terminal()).count()
     }

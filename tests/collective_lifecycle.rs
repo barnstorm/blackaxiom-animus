@@ -890,3 +890,78 @@ fn delegation_needs_membership_stays_within_its_limits_and_a_world_authority_val
     r.restore_snapshot(&k.export_snapshot()).unwrap();
     assert_eq!(r.collectives, k.collectives);
 }
+
+/// BA-CAR-001 SYS-06 and spec 12.1 (the aggregate profile's decision representation is "Cohort or group"): a subject
+/// contracted into a cohort does not decide as an individual. Three reserves who would each seal the vault on their
+/// own are contracted; for as long as they are aggregate none of them selects a goal, plans or sends an intent, a
+/// collective offers them no work (a proposal naming one is refused), the fidelity policy does not move one out of
+/// its cohort and a host's request for one is refused, while an individual beside them, who believes the same,
+/// decides and sends its work. Once the cohort is expanded, each of them decides at once and sends its own work.
+/// Before, the decision loop did not look at the profile, so a cohort's members went on deciding and sending work
+/// as individuals while their quantities sat in the cohort's account.
+#[test]
+fn an_aggregate_member_decides_only_as_its_cohort_and_for_itself_again_after_expansion() {
+    use animus::fidelity::AggregationPolicy;
+    use animus::types::FidelityProfile;
+    let mut k = AnimusKernel::new(KernelConfig::new("sys06-aggregate", 42));
+    k.start().unwrap();
+    let reserves = ["agent:r1", "agent:r2", "agent:r3"];
+    for id in reserves.iter().chain(["agent:free"].iter()) {
+        k.create_agent(make_agent(id, &["patrol", "bar"])).unwrap();
+    }
+    content(&mut k);
+    // The policy holds everyone individual: were it to reach a cohort's member, it would move it out of the cohort.
+    k.fidelity_policy = Some(animus::life::FidelityPolicy::default());
+    let mut watch = CollectiveAgent::new("collective:reserve");
+    for id in reserves {
+        watch.members.insert(id.into());
+    }
+    watch.delegated_scopes.insert("patrol".into());
+    watch.assignment_scope = "patrol".into();
+    k.register_collective(watch).unwrap();
+    let holdings: BTreeMap<String, BTreeMap<String, i64>> = reserves.iter().map(|id| (id.to_string(), BTreeMap::from([("coin".to_string(), 10)]))).collect();
+    k.contract_cohort("cohort:reserve", &holdings, AggregationPolicy::ExactPreservation, BTreeSet::new(), "executor:herd").unwrap();
+    for id in reserves.iter().chain(["agent:free"].iter()) {
+        tell(&mut k, id, "vault", "threat", true);
+    }
+    let mut sent = Vec::new();
+    for _ in 0..3 {
+        step_once(&mut k);
+        sent.extend(k.take_dispatched());
+    }
+    for id in reserves {
+        assert_eq!(k.agents[id].fidelity, FidelityProfile::Aggregate, "{id} is still aggregate: the policy did not move it out of its cohort");
+        assert!(k.agents[id].current_goal.is_none(), "{id} selected no goal");
+        assert!(!k.plans.contains_key(id), "{id} made no plan");
+        assert!(sent.iter().all(|i| i.agent_id != id), "{id} sent nothing");
+        assert!(k.filter_events(Some(id), Some(event::GOAL_SELECTED)).is_empty() && k.filter_events(Some(id), Some(event::PLAN_GENERATED)).is_empty(), "{id} journaled no decision");
+    }
+    assert_eq!(sent.iter().filter(|i| i.agent_id == "agent:free").map(|i| i.action_type.as_str()).collect::<Vec<_>>(), vec!["seal_vault"], "the individual beside them decides and sends its work");
+    // No work is offered to a cohort's member, and a host may not move one out of its cohort alone.
+    let offer = AssignmentRecord {
+        assignment_id: "assignment.host".into(),
+        issuer_id: "collective:reserve".into(),
+        recipient_id: "agent:r1".into(),
+        activity_def_id: "patrol".into(),
+        scope: "patrol".into(),
+        priority_class: 5,
+        deadline_tick: None,
+        compulsory: true,
+        status: AssignmentStatus::Proposed,
+        cause: "test".into(),
+    };
+    assert_eq!(k.propose_assignment(offer).unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert!(k.assignments.is_empty());
+    assert_eq!(k.request_fidelity("agent:r2", FidelityProfile::Individual, None).unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(k.agents["agent:r2"].fidelity, FidelityProfile::Aggregate);
+
+    // Expanded, each decides for itself at once and sends its own work.
+    k.expand_cohort("cohort:reserve", 0, "executor:town").unwrap();
+    step_once(&mut k);
+    let after = k.take_dispatched();
+    for id in reserves {
+        assert_eq!(k.agents[id].fidelity, FidelityProfile::Individual);
+        assert_eq!(k.agents[id].current_goal.as_deref(), Some("goal:secure_vault"), "{id} decides again");
+        assert_eq!(after.iter().filter(|i| i.agent_id == id).map(|i| i.action_type.as_str()).collect::<Vec<_>>(), vec!["seal_vault"], "{id} sends its own work");
+    }
+}

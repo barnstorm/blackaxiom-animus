@@ -73,6 +73,14 @@ agent package and are written only when present. See `blackaxiom-nexus/A_LIFE_RE
 - `request_fidelity(agent, profile, executor)` is a host's request. It outranks the policy until
   `withdraw_fidelity_request(agent)`. Each change of executor is a new execution epoch, and an outcome reported
   under an old one is refused (spec 12.2).
+- An agent at the `aggregate` profile decides as its cohort, not for itself (spec 12.1: its decision
+  representation is "Cohort or group"): it selects no goal, plans nothing, sends no intent, answers no assignment
+  or proposal, and is offered no work (`propose_assignment` refuses it, `PRECONDITION_FAILED`). It goes on
+  perceiving, and its needs and obligations stay as they are; it decides at once when it is individual again.
+  `decides_individually(agent)` says which.
+- A member of a cohort (`contract_cohort`) keeps the aggregate profile while the cohort's ledger holds it: the
+  policy passes it over and `request_fidelity` refuses it. `expand_cohort` changes it. `cohort_of(agent)` names
+  the cohort.
 
 **Collectives** (A5). A group that hands work to its members:
 

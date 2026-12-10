@@ -390,6 +390,9 @@ impl AnimusKernel {
         if !self.agents.contains_key(agent_id) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")));
         }
+        if let Some(cohort) = self.cohort_of(agent_id) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{agent_id} is a member of cohort {cohort}: its profile changes when the cohort is expanded or reverted")));
+        }
         let executor = executor.map(str::to_string).unwrap_or_else(|| self.profile_settings(profile).executor);
         self.fidelity_requests.insert(agent_id.into(), (profile, executor.clone()));
         if !self.at_safe_point(agent_id) {
@@ -403,6 +406,10 @@ impl AnimusKernel {
     pub fn withdraw_fidelity_request(&mut self, agent_id: &str) -> Result<Option<FidelityCheckpoint>> {
         if self.fidelity_requests.remove(agent_id).is_none() {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{agent_id} is not held by a host request")));
+        }
+        // A cohort's member is given back to the policy, which takes it up once the cohort is expanded or reverted.
+        if self.cohort_of(agent_id).is_some() {
+            return Ok(None);
         }
         if !self.at_safe_point(agent_id) {
             self.fidelity_released.insert(agent_id.into());
@@ -466,6 +473,9 @@ impl AnimusKernel {
             .agents
             .iter()
             .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
+            // A cohort's member keeps the aggregate profile while the cohort's ledger holds it: only the cohort's
+            // expansion or revert changes it (spec 12.2), so neither the policy nor a request moves it alone.
+            .filter(|(id, _)| self.cohort_of(id).is_none())
             .map(|(id, a)| {
                 let significance = a.current_goal.as_ref().and_then(|g| self.goals.iter().find(|d| &d.id == g)).map_or(0, |g| g.priority_class);
                 (!self.fidelity_requests.contains_key(id), -self.observation_demand.get(id).copied().unwrap_or(0), -significance, id.clone())
@@ -649,6 +659,8 @@ impl AnimusKernel {
             let mut free: Vec<(usize, String)> = all_members
                 .iter()
                 .filter(|m| !busy.contains(*m))
+                // A member at the aggregate profile decides as its cohort and answers no assignment (spec 12.1).
+                .filter(|m| self.decides_individually(m))
                 .filter(|m| self.agents.get(*m).map_or(false, |a| def.required_capabilities.iter().all(|c| a.capabilities.contains(c))))
                 .map(|m| (self.open_intents_of(m), m.clone()))
                 .collect();

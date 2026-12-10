@@ -563,3 +563,25 @@ fn with_a_world_a_commitment_needs_the_worlds_action() {
     assert!(k.negotiations.commitments.is_empty(), "nothing commits that the world did not confirm");
     assert_eq!(logged(&k, event::PROPOSAL_REJECTED), vec![("agent:seller".to_string(), "proposal.1".to_string(), "UNVALIDATED".to_string())]);
 }
+
+/// BA-CAR-001 SYS-06 and spec 12.1: a party at the aggregate profile does not answer an offer for itself. The buyer is
+/// contracted into a cohort before it perceives the seller's offer: it perceives it and does not answer, so the offer
+/// stays as proposed; expanded again, it answers at its next decision as it would have.
+#[test]
+fn an_aggregate_party_answers_no_offer_until_it_is_individual_again() {
+    use animus::fidelity::AggregationPolicy;
+    let mut k = market(60, 80);
+    offer(&mut k, "offer:1", 100, &[]);
+    step_once(&mut k);
+    assert_eq!(status(&k, "proposal.1"), ProposalStatus::Proposed);
+    let holdings = BTreeMap::from([("agent:buyer".to_string(), BTreeMap::from([("coin".to_string(), 80)]))]);
+    k.contract_cohort("cohort:buyers", &holdings, AggregationPolicy::ExactPreservation, Default::default(), "executor:herd").unwrap();
+    step_once(&mut k);
+    step_once(&mut k);
+    assert_eq!(k.beliefs["agent:buyer"].get("proposal.1", negotiation::OFFER).get("revision").and_then(Value::as_int), Some(1), "the buyer perceives the offer");
+    assert_eq!(status(&k, "proposal.1"), ProposalStatus::Proposed, "and does not answer it while aggregate");
+    assert_eq!(journal(&k).len(), 1, "only the seller's message");
+    k.expand_cohort("cohort:buyers", 0, animus::DEFAULT_EXECUTOR).unwrap();
+    step_once(&mut k);
+    assert_eq!((status(&k, "proposal.1"), price(&k, "proposal.1")), (ProposalStatus::Countered, Some(80)), "individual again, it revises the price to its limit");
+}
