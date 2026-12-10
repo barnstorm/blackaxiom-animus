@@ -133,3 +133,29 @@ fn goals_profiles_and_overrides_survive_the_package_format() {
     assert!(plain.get("profiles").is_none() && plain.get("profile_overrides").is_none() && plain.get("perception_rules").is_none());
     assert!(goal("g", "x").to_value().get("terms").is_none() && action("a", "x").to_value().get("parameters").is_none());
 }
+
+/// AN-04.T1: "A subject cannot select a goal excluded by its profile, even when the need threshold is met." Two
+/// subjects with the same need over the threshold of a goal that would win on utility: the one whose profile excludes it
+/// selects the other goal, and its events never name the excluded one; the one whose profile admits it selects it.
+#[test]
+fn an_excluded_goal_is_not_selected_even_with_its_need_over_the_threshold() {
+    let mut k = AnimusKernel::new(KernelConfig::new("excluded", 4));
+    let mut eat = goal("goal:eat", "belly.full");
+    eat.urgency = 9000;
+    eat.need_trigger = Some(("hunger".into(), 400));
+    let idle = goal("goal:idle", "time.passed");
+    k.goals = vec![eat, idle];
+    k.actions = vec![action("action:eat", "belly.full"), action("action:idle", "time.passed")];
+    k.profiles.insert("faster".into(), ArchetypeProfile { id: "faster".into(), goals: vec!["goal:idle".into()], actions: vec![] });
+    for (id, archetype) in [("agent:fasting", "faster"), ("agent:eating", "eater")] {
+        let mut a = AgentRecord::new(id, archetype);
+        a.needs.insert("hunger".into(), 900);
+        k.create_agent(a).unwrap();
+    }
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!(k.agents["agent:eating"].current_goal.as_deref(), Some("goal:eat"), "the need is over the threshold and the goal wins on utility");
+    assert_eq!(k.agents["agent:fasting"].current_goal.as_deref(), Some("goal:idle"), "the profile excludes it");
+    assert!(k.goal_choices["agent:fasting"].iter().all(|c| c.goal_id != "goal:eat"), "it is not even a candidate");
+    assert!(k.filter_events(Some("agent:fasting"), None).iter().all(|e| e.correlation_id != "goal:eat"));
+}

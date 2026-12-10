@@ -2169,18 +2169,40 @@ impl AnimusKernel {
             return self.reference.select_goal(request);
         }
         let request_hash = request.revision();
-        let res = match self.decision_providers.get_mut(name) {
-            Some(provider) => provider.select_goal(request),
-            None => return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+        let Some(provider) = self.decision_providers.get_mut(name) else {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered")));
         };
+        let version = provider.version().to_string();
+        // A provider that panics fails its call and nothing else (addendum A6.4: "A failed external provider must not
+        // prevent independent agents from acting").
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.select_goal(request)))
+            .unwrap_or_else(|_| Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} panicked"))));
         if !res.as_ref().err().map_or(false, crate::decision::is_replay_mismatch) {
             let value = match &res {
                 Ok(r) => r.to_value(),
                 Err(e) => crate::decision::error_to_value(e),
             };
-            self.decision_records.push(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), DecisionStage::Goal, request_hash, value));
+            self.record_decision(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), version, DecisionStage::Goal, request_hash, value));
         }
         res
+    }
+
+    /// Keeps a recorded provider call, at most [`MAX_DECISION_RECORDS`] of them: at the bound the oldest goes, with one
+    /// `decision.record_dropped` event naming its job (spec 19: "Use bounded retention"). A host that replays a run
+    /// takes the records as they come (`take_decision_records`).
+    fn record_decision(&mut self, record: DecisionRecord) {
+        if self.decision_records.len() >= MAX_DECISION_RECORDS {
+            let dropped = self.decision_records.remove(0);
+            let instance = self.cfg.instance_id.clone();
+            self.record_event(&instance, event::DECISION_RECORD_DROPPED, &dropped.job_id, "RECORD_LIMIT");
+        }
+        self.decision_records.push(record);
+    }
+
+    /// Takes the recorded provider calls kept so far, oldest first, leaving none (addendum A12: a host writes them
+    /// beside its snapshots for replay).
+    pub fn take_decision_records(&mut self) -> Vec<DecisionRecord> {
+        std::mem::take(&mut self.decision_records)
     }
 
     /// Puts the plan stage to the provider the subject's profile names, as [`AnimusKernel::goal_stage`] does.
@@ -2190,16 +2212,18 @@ impl AnimusKernel {
             return self.reference.plan(request);
         }
         let request_hash = request.revision();
-        let res = match self.decision_providers.get_mut(name) {
-            Some(provider) => provider.plan(request),
-            None => return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered"))),
+        let Some(provider) = self.decision_providers.get_mut(name) else {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered")));
         };
+        let version = provider.version().to_string();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.plan(request)))
+            .unwrap_or_else(|_| Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} panicked"))));
         if !res.as_ref().err().map_or(false, crate::decision::is_replay_mismatch) {
             let value = match &res {
                 Ok(r) => r.to_value(),
                 Err(e) => crate::decision::error_to_value(e),
             };
-            self.decision_records.push(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), DecisionStage::Plan, request_hash, value));
+            self.record_decision(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), version, DecisionStage::Plan, request_hash, value));
         }
         res
     }
@@ -3763,6 +3787,18 @@ impl AnimusKernel {
                     self.record_stage_event(&aid, event::GOAL_REJECTED, &profile.id, "PROVIDER_UNKNOWN", Some(missing), None);
                     continue;
                 }
+                // A stage approved for one version of its provider is not decided by another (addendum A6.1).
+                let unapproved = profile.goal.iter().chain(profile.plan.iter()).find(|s| {
+                    s.version.as_deref().map_or(false, |wanted| {
+                        let have = if s.provider == REFERENCE_PROVIDER { self.reference.version() } else { self.decision_providers[&s.provider].version() };
+                        have != wanted
+                    })
+                });
+                if let Some(stage) = unapproved {
+                    let name = stage.provider.clone();
+                    self.record_stage_event(&aid, event::GOAL_REJECTED, &profile.id, "PROVIDER_VERSION", Some(&name), None);
+                    continue;
+                }
             }
             // The goal stage (addendum A6.2 "Goal selection"): the candidates in the reference utility order, put to
             // the profile's provider when the subject resolves to one and else to the kernel's own; then the decision
@@ -3795,7 +3831,15 @@ impl AnimusKernel {
                             None
                         }
                     },
-                    Ok(GoalResult::None) => None,
+                    // A provider other than the kernel's own that names no goal says so in an event (spec 19: "goal
+                    // selection"); the subject keeps the goal and plan it has.
+                    Ok(GoalResult::None) => {
+                        if goal_provider != REFERENCE_PROVIDER {
+                            self.reject_goal(&aid, profile.as_ref(), "NO_GOAL");
+                            goal_reason = "REJECTED";
+                        }
+                        None
+                    }
                     Ok(GoalResult::BudgetExhausted) => {
                         self.reject_goal(&aid, profile.as_ref(), "BUDGET_EXHAUSTED");
                         goal_reason = "REJECTED";
@@ -3898,20 +3942,29 @@ impl AnimusKernel {
                         }
                         match outcome.result {
                             Ok(plan) => {
-                                let valid_plan = plan.goal_id == goal.id
-                                    && plan.steps.iter().all(|step| {
-                                        let (action_id, _) = crate::motivation::split_grounded(step);
-                                        actions.iter().any(|a| a.id == action_id)
-                                    });
-                                let temporally_feasible = temporal.map_or(true, |tc| tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions)));
-                                if valid_plan && temporally_feasible {
-                                    self.plans.insert(aid.clone(), plan);
-                                    let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
-                                    self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
-                                } else if valid_plan {
-                                    self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "DEADLINE_EXCEEDED", named, work);
+                                // A plan another provider gave is checked before it is taken (addendum A6.3: "Before a
+                                // result enters arbitration, validate its schema ... Reject incompatible or stale
+                                // results"): its goal, each step against the subject's profile, capabilities, beliefs and
+                                // cooldowns, the preconditions in order, the goal reached, and the work it spent within the
+                                // stage's budget (A9: "Define per-profile budgets for decision work").
+                                let invalid: Option<&str> = if plan.goal_id != goal.id {
+                                    Some("INVALID_RESULT")
+                                } else if plan_provider == REFERENCE_PROVIDER {
+                                    None
+                                } else if outcome.work.map_or(false, |w| w > plan_budget) {
+                                    Some("BUDGET_EXCEEDED")
                                 } else {
-                                    self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "INVALID_RESULT", named, work);
+                                    crate::motivation::check_plan(&request.agent, &request.beliefs, &goal, &actions, &request.excluded, &plan.steps).err()
+                                };
+                                let temporally_feasible = temporal.map_or(true, |tc| tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions)));
+                                match invalid {
+                                    None if temporally_feasible => {
+                                        self.plans.insert(aid.clone(), plan);
+                                        let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
+                                        self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                                    }
+                                    None => self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "DEADLINE_EXCEEDED", named, work),
+                                    Some(reason) => self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work),
                                 }
                             }
                             // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
@@ -4678,6 +4731,9 @@ impl AnimusKernel {
         }
     }
 }
+
+/// The most recorded provider calls a kernel keeps before the oldest goes (spec 19: bounded retention).
+pub const MAX_DECISION_RECORDS: usize = 4096;
 
 /// The counters a restore lifts past every id the snapshot holds (spec 7.2: "Do not reuse an identifier"): given
 /// back at or above what the snapshot wrote.

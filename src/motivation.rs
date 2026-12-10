@@ -497,6 +497,40 @@ pub fn plan_for_agent_excluding(
 /// As [`plan_for_agent_excluding`], and the third value is the work the search spent: its node expansions, whether
 /// it found a plan, ran out or proved there is none (addendum A12: "budget use"; A6.3: "A decision result must
 /// identify ... work used").
+/// Whether a plan a provider other than the kernel's own gave is one the subject could carry out toward its goal
+/// (addendum A6.3: "Before a result enters arbitration, validate its schema ... Reject incompatible or stale results";
+/// BA-CAR-001 AN-05.T2: no invalid decision is committed). Each step must be an action the subject's profile offers it,
+/// with every capability it requires, grounded on targets the subject believes in, and not cooling down after a
+/// failure (`excluded`); each step's preconditions must hold where the steps before leave the subject, from what it
+/// believes; and the last must leave the goal's desired state. The reason code says which failed.
+pub fn check_plan(agent: &AgentRecord, beliefs: &BeliefStore, goal: &GoalDef, actions: &[AgentActionDef], excluded: &BTreeSet<String>, steps: &[String]) -> std::result::Result<(), &'static str> {
+    let mut state = beliefs.to_symbolic_state();
+    if let Some(loc) = &agent.location {
+        state.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
+    }
+    for step in steps {
+        let (action_id, _) = split_grounded(step);
+        let Some(def) = actions.iter().find(|a| a.id == action_id) else { return Err("UNKNOWN_ACTION") };
+        if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
+            return Err("MISSING_CAPABILITY");
+        }
+        if excluded.contains(step) {
+            return Err("COOLING_DOWN");
+        }
+        let grounded = def.ground_at(beliefs, agent.location.as_deref()).0;
+        let Some(action) = grounded.into_iter().find(|g| &g.id == step) else { return Err("UNBELIEVED_BINDING") };
+        if !action.applicable(&state) {
+            return Err("PRECONDITION");
+        }
+        state = action.apply(&state);
+    }
+    if goal.desired_state.iter().all(|(k, v)| state.get(k) == Some(v)) {
+        Ok(())
+    } else {
+        Err("GOAL_NOT_REACHED")
+    }
+}
+
 pub fn plan_for_agent_counted(
     agent: &AgentRecord,
     beliefs: &BeliefStore,

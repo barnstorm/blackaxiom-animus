@@ -396,6 +396,13 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
 pub trait DecisionProvider {
     /// The name a decision profile's stage names, and the name the provider is registered under.
     fn name(&self) -> &str;
+    /// The provider's implementation version (addendum A6.1: "Register a provider descriptor with implementation ID,
+    /// version ..."). A profile stage that names a version is decided only by a provider of that version (an approved
+    /// provider, BA-CAR-001 AN-04.T2); each recorded call carries it (A12: "Recorded results must match job identity,
+    /// input context, and provider version").
+    fn version(&self) -> &str {
+        "0"
+    }
     /// The goal stage: which goal the subject pursues now, from the request's candidates.
     fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult>;
     /// The plan stage: a plan for the request's goal from the subject's beliefs, or the search's outcome.
@@ -478,6 +485,11 @@ pub struct DecisionRecord {
     pub tick: Tick,
     pub agent_id: String,
     pub provider: String,
+    /// The version of the provider that answered (A12).
+    pub provider_version: String,
+    /// The decision job the call was (addendum A6.3: a context's job ID): the subject, the tick and the stage, which
+    /// name one call, since a subject's stage is put once a tick.
+    pub job_id: String,
     pub stage: DecisionStage,
     pub request_hash: String,
     pub result_hash: String,
@@ -485,9 +497,10 @@ pub struct DecisionRecord {
 }
 
 impl DecisionRecord {
-    pub fn new(tick: Tick, agent_id: String, provider: String, stage: DecisionStage, request_hash: String, result: Value) -> Self {
+    pub fn new(tick: Tick, agent_id: String, provider: String, provider_version: String, stage: DecisionStage, request_hash: String, result: Value) -> Self {
         let result_hash = json::hash(&result);
-        DecisionRecord { tick, agent_id, provider, stage, request_hash, result_hash, result }
+        let job_id = job_id(&agent_id, tick, stage);
+        DecisionRecord { tick, agent_id, provider, provider_version, job_id, stage, request_hash, result_hash, result }
     }
 
     /// Writes the record as data a host can persist beside a snapshot.
@@ -496,6 +509,8 @@ impl DecisionRecord {
             ("tick", self.tick.into()),
             ("agent_id", self.agent_id.as_str().into()),
             ("provider", self.provider.as_str().into()),
+            ("provider_version", self.provider_version.as_str().into()),
+            ("job_id", self.job_id.as_str().into()),
             ("stage", self.stage.as_str().into()),
             ("request_hash", self.request_hash.as_str().into()),
             ("result_hash", self.result_hash.as_str().into()),
@@ -509,12 +524,19 @@ impl DecisionRecord {
             tick: req_int(v, "tick")?,
             agent_id: req_str(v, "agent_id")?,
             provider: req_str(v, "provider")?,
+            provider_version: req_str(v, "provider_version")?,
+            job_id: req_str(v, "job_id")?,
             stage: DecisionStage::parse(&req_str(v, "stage")?)?,
             request_hash: req_str(v, "request_hash")?,
             result_hash: req_str(v, "result_hash")?,
             result: req(v, "result")?.clone(),
         })
     }
+}
+
+/// The id of the decision job a subject's stage is at a tick (addendum A6.3).
+pub fn job_id(agent_id: &str, tick: Tick, stage: DecisionStage) -> String {
+    format!("{agent_id}@{tick}/{}", stage.as_str())
 }
 
 /// Refusal when a recorded decision cannot answer a replayed request (addendum A12: "Recorded results must match
@@ -590,7 +612,7 @@ impl RecordedProvider {
             .iter()
             .find(|r| r.provider == self.name && r.stage == stage && r.request_hash == request_hash)
             .ok_or_else(|| mismatch("no recorded decision matches request hash".into()))?;
-        if rec.agent_id != agent_id || rec.tick != tick {
+        if rec.agent_id != agent_id || rec.tick != tick || rec.job_id != job_id(agent_id, tick, stage) {
             return Err(mismatch("recorded decision metadata does not match request".into()));
         }
         if json::hash(&rec.result) != rec.result_hash {
@@ -635,6 +657,12 @@ impl RecordedProvider {
 impl DecisionProvider for RecordedProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The version of the provider whose calls were recorded: a replay answers as that provider did, and a profile
+    /// that names another version refuses it (A12: results must match the provider version).
+    fn version(&self) -> &str {
+        self.records.iter().find(|r| r.provider == self.name).map_or("0", |r| r.provider_version.as_str())
     }
 
     fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult> {

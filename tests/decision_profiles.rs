@@ -78,7 +78,7 @@ fn package() -> AgentPackage {
 }
 
 fn stage(provider: &str, budget: u64) -> StageSetting {
-    StageSetting { provider: provider.into(), budget }
+    StageSetting { provider: provider.into(), budget, version: None }
 }
 
 fn profile(id: &str) -> DecisionProfile {
@@ -108,8 +108,22 @@ impl animus::decision::DecisionProvider for Host {
     }
     fn plan(&mut self, request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
         self.asked.borrow_mut().push(("plan", request.budget, request.revision()));
-        Ok(animus::decision::PlanOutcome { work: Some(1), ..animus::decision::PlanOutcome::planned(animus::ActivePlan { goal_id: request.goal.id.clone(), steps: vec![request.actions[0].id.clone()], next_step: 0, cost: 1, dependencies: Default::default(), valid: true }) })
+        Ok(animus::decision::PlanOutcome { work: Some(1), ..animus::decision::PlanOutcome::planned(animus::ActivePlan { goal_id: request.goal.id.clone(), steps: reaching(request), next_step: 0, cost: 1, dependencies: Default::default(), valid: true }) })
     }
+}
+
+/// The plan a host provider gives: for each fact of the goal in turn, the first action that predicts it (a plan the
+/// kernel takes: it checks every plan another provider gives, addendum A6.3).
+fn reaching(request: &animus::decision::PlanRequest) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
+    for (k, v) in &request.goal.desired_state {
+        if let Some(a) = request.actions.iter().find(|a| a.predicted_effects.get(k) == Some(v)) {
+            if !steps.contains(&a.id) {
+                steps.push(a.id.clone());
+            }
+        }
+    }
+    steps
 }
 
 fn asked() -> Rc<RefCell<Vec<(&'static str, u64, String)>>> {
@@ -404,7 +418,7 @@ fn two_subjects_use_different_providers_and_budgets_in_one_session() {
         decided(&k, "agent:c"),
         vec![("goal.selected".into(), "UTILITY".into(), Some("reference".into()), None), ("plan.rejected".into(), "BUDGET_EXHAUSTED".into(), Some("reference".into()), Some(40))]
     );
-    assert_eq!(k.plans["agent:a"].steps, vec!["action:step1"], "the host's plan");
+    assert_eq!(k.plans["agent:a"].steps, vec!["action:step1", "action:step2", "action:step3", "action:step4"], "the host's plan");
     assert_eq!(k.plans["agent:b"].steps.len(), 4, "the reference's plan, found in 43 expansions");
     assert!(!k.plans.contains_key("agent:c"), "the reference ran out at 40 for agent c");
     // Each host provider was asked within its profile's budget.
@@ -486,7 +500,7 @@ impl animus::decision::DecisionProvider for Faulty {
                 work: Some(1),
                 ..animus::decision::PlanOutcome::planned(animus::ActivePlan {
                     goal_id: request.goal.id.clone(),
-                    steps: vec![request.actions[0].id.clone()],
+                    steps: reaching(request),
                     next_step: 0,
                     cost: 1,
                     dependencies: Default::default(),
@@ -561,7 +575,7 @@ fn a_failing_provider_gives_a_defined_result_and_other_subjects_advance() {
     // invalid decision, logs plan.rejected naming the provider, and agent:b advances.
     for (mode, expected_reason, expected_work) in [
         (Mode::Fail, "PROVIDER_FAILED", None),
-        (Mode::Invalid, "INVALID_RESULT", None),
+        (Mode::Invalid, "UNKNOWN_ACTION", None),
         (Mode::Budget, "BUDGET_EXHAUSTED", Some(40)),
     ] {
         *goal_mode.borrow_mut() = Mode::Ok;
@@ -746,4 +760,217 @@ fn recorded_results_replay_to_the_same_state_hash_with_no_live_dispatch() {
     assert_eq!(bad.agents["agent:a"].current_goal, goal_before, "tampered record changes nothing");
     assert_eq!(bad.plans["agent:a"], plan_before, "tampered record leaves plan untouched");
     assert!(bad.take_dispatched().iter().all(|i| i.agent_id != "agent:a"), "no intent dispatched on mismatch");
+}
+
+/// A host provider the test scripts: the plan it gives (its steps and the work it says it spent), the goal it names
+/// (none, when `no_goal`), whether it panics, and its version.
+struct Scripted {
+    name: String,
+    version: String,
+    steps: Rc<RefCell<Vec<String>>>,
+    work: Rc<RefCell<u64>>,
+    panics: Rc<RefCell<bool>>,
+    no_goal: Rc<RefCell<bool>>,
+}
+
+impl animus::decision::DecisionProvider for Scripted {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn version(&self) -> &str {
+        &self.version
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        if *self.panics.borrow() {
+            panic!("the host's goal stage broke");
+        }
+        if *self.no_goal.borrow() {
+            return Ok(animus::decision::GoalResult::None);
+        }
+        Ok(request.candidates.first().map_or(animus::decision::GoalResult::None, |c| animus::decision::GoalResult::Selected(c.goal_id.clone())))
+    }
+    fn plan(&mut self, request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        if *self.panics.borrow() {
+            panic!("the host's plan stage broke");
+        }
+        Ok(animus::decision::PlanOutcome {
+            work: Some(*self.work.borrow()),
+            ..animus::decision::PlanOutcome::planned(animus::ActivePlan { goal_id: request.goal.id.clone(), steps: self.steps.borrow().clone(), next_step: 0, cost: 1, dependencies: Default::default(), valid: true })
+        })
+    }
+}
+
+/// The handles a test scripts a [`Scripted`] provider by.
+#[derive(Clone)]
+struct Script {
+    steps: Rc<RefCell<Vec<String>>>,
+    work: Rc<RefCell<u64>>,
+    panics: Rc<RefCell<bool>>,
+    no_goal: Rc<RefCell<bool>>,
+}
+
+impl Script {
+    fn new() -> Self {
+        Script { steps: Rc::new(RefCell::new(vec![])), work: Rc::new(RefCell::new(1)), panics: Rc::new(RefCell::new(false)), no_goal: Rc::new(RefCell::new(false)) }
+    }
+    fn provider(&self, name: &str, version: &str) -> Box<Scripted> {
+        Box::new(Scripted { name: name.into(), version: version.into(), steps: self.steps.clone(), work: self.work.clone(), panics: self.panics.clone(), no_goal: self.no_goal.clone() })
+    }
+}
+
+/// The package for the plan checks: agent:a guards home through a host provider for both stages; it cannot climb (it
+/// lacks the capability), it can only `bar` a door it believes in, and `guard` needs the door barred first.
+fn checked_package() -> AgentPackage {
+    let mut pkg = package();
+    let mut climb = action("action:climb", "home.safe");
+    climb.required_capabilities = BTreeSet::from(["climb".to_string()]);
+    let mut bar = action("action:bar", "{door}.barred");
+    bar.parameters = vec![animus::motivation::ActionParam { name: "door".into(), believed: "door".into(), equals: None, rank_by: None, also: vec![] }];
+    let mut guard = action("action:guard", "home.safe");
+    guard.preconditions = GoapState::from([("door:front.barred".to_string(), true.into())]);
+    pkg.actions = vec![action("action:hunt", "quarry.caught"), guard, climb, bar];
+    pkg.agents[0].beliefs = vec![animus::content::InitialBelief { subject: "door:front".into(), predicate: "door".into(), value: true.into(), confidence: 1000 }];
+    pkg.agents[1].beliefs = pkg.agents[0].beliefs.clone();
+    let mut a = profile("profile:a");
+    a.agent = Some("agent:a".into());
+    a.goal = Some(stage("host:script", 10));
+    a.plan = Some(stage("host:script", 40));
+    pkg.decision_profiles = vec![a];
+    pkg
+}
+
+/// AN-05.T2: "A provider failure or exhausted work budget produces a defined result. It does not commit an invalid
+/// decision or prevent unrelated subjects from advancing." Addendum A6.3: "Before a result enters arbitration, validate
+/// its schema ... Reject incompatible or stale results." A plan a host provider gives is checked as the kernel would
+/// make one: each step must be offered to the subject, within its capabilities, grounded on what it believes, not cooling
+/// down, its preconditions met in order, and the plan must reach the goal within the stage's budget. Each defect is a
+/// plan.rejected naming it, no plan and no intent; a provider that panics fails its own call and nothing else; a goal
+/// stage that names no goal says so. Before, only the goal and the action ids were checked: a plan with a missing
+/// capability, an unbelieved binding, a cooling step, or one that did not reach its goal was dispatched, a panic
+/// unwound through the kernel, and a goal stage that named nothing left no trace.
+#[test]
+fn a_host_plan_is_checked_as_the_kernel_would_make_it_and_a_panic_is_contained() {
+    let pkg = checked_package();
+    let cases: Vec<(&str, Vec<&str>, u64, Option<&str>)> = vec![
+        ("the actor lacks the capability", vec!["action:climb"], 1, Some("MISSING_CAPABILITY")),
+        ("a door it does not believe in", vec!["action:bar?door=door:back", "action:guard"], 1, Some("UNBELIEVED_BINDING")),
+        ("guard before the door is barred", vec!["action:guard"], 1, Some("PRECONDITION")),
+        ("barred and never guarded", vec!["action:bar?door=door:front"], 1, Some("GOAL_NOT_REACHED")),
+        ("more work than the stage's budget", vec!["action:bar?door=door:front", "action:guard"], 41, Some("BUDGET_EXCEEDED")),
+        ("a sound plan", vec!["action:bar?door=door:front", "action:guard"], 40, None),
+    ];
+    for (what, steps, work, rejected) in cases {
+        let script = Script::new();
+        *script.steps.borrow_mut() = steps.iter().map(|s| s.to_string()).collect();
+        *script.work.borrow_mut() = work;
+        let mut k = pkg.instantiate().unwrap();
+        k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+        k.step(1, 100).unwrap();
+        let sent = k.take_dispatched();
+        assert!(sent.iter().any(|i| i.agent_id == "agent:b"), "{what}: agent:b advances");
+        match rejected {
+            Some(reason) => {
+                assert_eq!(decided(&k, "agent:a").last().map(|d| (d.0.as_str(), d.1.as_str())), Some(("plan.rejected", reason)), "{what}");
+                assert!(!k.plans.contains_key("agent:a"), "{what}: no plan taken");
+                assert!(sent.iter().all(|i| i.agent_id != "agent:a"), "{what}: nothing dispatched");
+            }
+            None => {
+                assert_eq!(k.plans["agent:a"].steps, steps, "{what}");
+                assert!(sent.iter().any(|i| i.agent_id == "agent:a" && i.action_type == "action:bar"), "{what}: the first step goes out");
+            }
+        }
+    }
+
+    // A step cooling down after a failure is not taken again from a host either.
+    let script = Script::new();
+    *script.steps.borrow_mut() = vec!["action:bar?door=door:front".into(), "action:guard".into()];
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    k.failure_cooldowns.insert(("agent:a".into(), "action:bar?door=door:front".into()), 50);
+    k.step(1, 100).unwrap();
+    assert_eq!(decided(&k, "agent:a").last().map(|d| d.1.clone()), Some("COOLING_DOWN".to_string()));
+
+    // A provider that panics: its call fails with a defined result, and the other subject goes on.
+    let script = Script::new();
+    *script.panics.borrow_mut() = true;
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(decided(&k, "agent:a"), vec![("goal.rejected".into(), "PROVIDER_FAILED".into(), Some("host:script".into()), None)]);
+    assert!(k.take_dispatched().iter().any(|i| i.agent_id == "agent:b"));
+    assert_eq!(k.decision_records().len(), 1, "the failed call is recorded");
+
+    // A goal stage that names no goal says so.
+    let script = Script::new();
+    *script.no_goal.borrow_mut() = true;
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(decided(&k, "agent:a"), vec![("goal.rejected".into(), "NO_GOAL".into(), Some("host:script".into()), None)]);
+}
+
+/// AN-04.T2: "Two subjects can use different approved decision providers and budgets in one session." Addendum A6.1:
+/// "Register a provider descriptor with implementation ID, version ... Reject an incompatible required stage." A profile
+/// stage that names the provider version it is approved for is decided only by that version: another version of the
+/// provider leaves the subject undecided with goal.rejected PROVIDER_VERSION, and the reference provider is version 0.
+/// Each recorded call carries the provider's version and its job (A12).
+#[test]
+fn a_stage_is_decided_only_by_the_provider_version_it_is_approved_for() {
+    let mut pkg = checked_package();
+    for p in pkg.decision_profiles.iter_mut() {
+        for s in p.goal.iter_mut().chain(p.plan.iter_mut()) {
+            s.version = Some("2".into());
+        }
+    }
+    let script = Script::new();
+    *script.steps.borrow_mut() = vec!["action:bar?door=door:front".into(), "action:guard".into()];
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(decided(&k, "agent:a"), vec![("goal.rejected".into(), "PROVIDER_VERSION".into(), Some("host:script".into()), None)]);
+    assert!(k.decision_records().is_empty(), "the unapproved provider was never asked");
+
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "2")).unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.plans["agent:a"].steps.len(), 2, "the approved version decides");
+    let records = k.decision_records();
+    assert_eq!(records.iter().map(|r| (r.provider_version.as_str(), r.job_id.as_str())).collect::<Vec<_>>(), [("2", "agent:a@1/goal"), ("2", "agent:a@1/plan")]);
+    let again = animus::decision::DecisionRecord::from_value(&records[0].to_value()).unwrap();
+    assert_eq!(&again, &records[0], "the version and the job travel with the record");
+}
+
+/// AN-05.T3: "Provisional decisions can be aborted without residual changes. Recorded inputs and results permit replay as
+/// specified." A cycle decided by a host provider inside a decision transaction is aborted with nothing of it left: no
+/// goal, plan, intent or recorded call, the state hash as before. The record is bounded (spec 19): past
+/// `MAX_DECISION_RECORDS` the oldest goes with one decision.record_dropped event, and a host takes the records as they
+/// come. Before, the abort was shown only on the reference path, and the records grew without bound.
+#[test]
+fn a_host_decided_cycle_aborts_without_residue_and_the_record_is_bounded() {
+    let pkg = checked_package();
+    let script = Script::new();
+    *script.steps.borrow_mut() = vec!["action:bar?door=door:front".into(), "action:guard".into()];
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    let before = k.state_hash();
+    k.prepare_provisional("tx:1").unwrap();
+    k.step(1, 100).unwrap();
+    assert!(k.plans.contains_key("agent:a") && !k.decision_records().is_empty() && !k.outstanding_intents().is_empty());
+    k.abort_provisional("tx:1").unwrap();
+    assert_eq!(k.state_hash(), before, "nothing of the cycle is left");
+    assert!(k.plans.is_empty() && k.decision_records().is_empty() && k.outstanding_intents().is_empty());
+    assert!(k.agents["agent:a"].current_goal.is_none());
+
+    // Bounded: a host that never takes them keeps the newest MAX_DECISION_RECORDS.
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    *script.no_goal.borrow_mut() = true;
+    let max = animus::kernel::MAX_DECISION_RECORDS as i64;
+    k.step(max + 2, (max + 2) as usize).unwrap();
+    assert_eq!(k.decision_records().len() as i64, max);
+    assert_eq!(k.decision_records()[0].job_id, "agent:a@3/goal", "the two oldest went");
+    assert_eq!(k.filter_events(None, Some(event::DECISION_RECORD_DROPPED)).len(), 2);
+    let taken = k.take_decision_records();
+    assert_eq!(taken.len() as i64, max);
+    assert!(k.decision_records().is_empty());
 }

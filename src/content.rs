@@ -989,7 +989,14 @@ impl DecisionProfile {
         let name = |key: &str| v.get(key).filter(|x| **x != Value::Null).and_then(Value::as_str).map(str::to_string);
         let stage = |key: &str| match v.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(s) => Ok(Some(StageSetting { provider: req_str(s, "provider")?, budget: u64::try_from(req_int(s, "budget")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("{key}/budget must not be negative")))? })),
+            Some(s) => Ok(Some(StageSetting {
+                provider: req_str(s, "provider")?,
+                budget: u64::try_from(req_int(s, "budget")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("{key}/budget must not be negative")))?,
+                version: match s.get("version") {
+                    None | Some(Value::Null) => None,
+                    Some(x) => Some(x.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{key}/version is a name")))?.to_string()),
+                },
+            })),
         };
         let version = u32::try_from(int(v, "version", 1)).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "version out of range"))?;
         Ok(DecisionProfile {
@@ -1058,11 +1065,18 @@ impl DecisionProfile {
 pub struct StageSetting {
     pub provider: String,
     pub budget: u64,
+    /// The provider version the stage is approved for (addendum A6.1: "Reject an incompatible required stage"):
+    /// named, a provider of another version does not decide, and the subject records why (`PROVIDER_VERSION`).
+    pub version: Option<String>,
 }
 
 impl StageSetting {
     pub fn to_value(&self) -> Value {
-        Value::map([("provider", self.provider.as_str().into()), ("budget", (self.budget as i64).into())])
+        let mut v = Value::map([("provider", self.provider.as_str().into()), ("budget", (self.budget as i64).into())]);
+        if let (Value::Map(m), Some(version)) = (&mut v, &self.version) {
+            m.insert("version".into(), version.as_str().into());
+        }
+        v
     }
 }
 
