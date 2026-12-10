@@ -269,13 +269,17 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     let create = v.get(Action, "agent.create").unwrap();
     let parameters: Vec<&str> = create.definition.get("parameters").and_then(Value::as_list).unwrap().iter().filter_map(|p| p.get("name").and_then(Value::as_str)).collect();
     assert_eq!(parameters, ["agent_id", "archetype", "observer_policies", "needs"]);
-    assert_eq!(v.of_kind(Action).count(), 1);
+    // ... and the four messages of a negotiation, each an actor's intent the kernel carries out itself (AN-07).
+    let actions: Vec<&str> = v.of_kind(Action).map(|s| s.id.as_str()).collect();
+    assert_eq!(actions, ["agent.create", "proposal.accept", "proposal.counter", "proposal.propose", "proposal.reject"]);
+    let propose: Vec<&str> = v.get(Action, "proposal.propose").unwrap().definition.get("parameters").and_then(Value::as_list).unwrap().iter().filter_map(|p| p.get("name").and_then(Value::as_str)).collect();
+    assert_eq!(propose, ["counterparty", "terms", "expires_tick", "reservations", "capabilities", "commit_action", "max_revisions"]);
 
     // The facts the kernel itself supplies or teaches: where the agent is, the reference sensor's `open`, and
     // the three an opportunity and the five a place are described by, the route to a place, and what a
     // collective's leader is told of an assignment handed up to it.
     let predicates: Vec<&str> = v.of_kind(Predicate).map(|s| s.id.as_str()).collect();
-    assert_eq!(predicates, ["access", "assignment_escalated", "at", "available", "capacity", "hazard", "location", "offers", "open", "route", "within"]);
+    assert_eq!(predicates, ["access", "assignment_escalated", "at", "available", "capacity", "hazard", "location", "offers", "open", "proposal_offer", "route", "within"]);
     assert_eq!(v.get(Predicate, "assignment_escalated").unwrap().definition.get("report").and_then(Value::as_str), Some("assignment"));
     assert_eq!(v.get(Predicate, "open").unwrap().definition.get("sensor").and_then(|s| s.get("id")).and_then(Value::as_str), Some("perception:reference_open"));
     // A place's hazard is taught by the reference world's sensor and by the kernel's own location query: one name, one definition saying both.
@@ -285,7 +289,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 43 + 1 + 11);
+    assert_eq!(v.len(), 43 + 5 + 12);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);

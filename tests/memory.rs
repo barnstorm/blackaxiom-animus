@@ -452,7 +452,7 @@ fn a_host_answers_from_memory_and_the_kernel_steps_with_it() {
             i.map_or(DecisionAnswer::Decline, DecisionAnswer::Choose)
         }
         DecisionRequest::NextAction { .. } => DecisionAnswer::Choose(0),
-        DecisionRequest::Narrative { .. } | DecisionRequest::Assignment { .. } => DecisionAnswer::Decline,
+        DecisionRequest::Narrative { .. } | DecisionRequest::Assignment { .. } | DecisionRequest::Proposal { .. } => DecisionAnswer::Decline,
     });
     k.start().unwrap();
     k.step(1, 100).unwrap();

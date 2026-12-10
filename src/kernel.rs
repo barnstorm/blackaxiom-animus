@@ -16,7 +16,7 @@ use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
-use crate::vocabulary::{assignment_event, event, place, world};
+use crate::vocabulary::{assignment_event, event, negotiation, place, world};
 use crate::world_provider::{command, WorldProvider, WorldSnapshot};
 use nexus::message::{req, req_int, req_str};
 use nexus::provider::{event_readable, PUBLIC_POLICY, WITNESSED};
@@ -713,12 +713,336 @@ impl AnimusKernel {
 
     // ---------------------------------------------------------------- Negotiation & Counterparty Proposals (AN-07)
 
-    /// Proposes a domain-neutral offer from `proposer_id` to `counterparty_id` (AN-07.T1, T2, T3).
-    /// Idempotent on `proposal.idempotency_key`; acquires required reservations atomically.
-    pub fn propose_offer(&mut self, mut proposal: crate::agency::ProposalRecord) -> Result<String> {
-        if self.negotiations.applied_message_keys.contains(&proposal.idempotency_key) {
-            return Ok(proposal.proposal_id);
+    /// The negotiation stage of the tick (BA-CAR-001 AN-07). Proposals nobody settled in time lapse; the messages
+    /// actors or their hosts sent (`proposal.propose`, `.counter`, `.accept`, `.reject` intents waiting in the
+    /// journal) are carried out against the ledger and closed with their outcome; then each party whose answer is
+    /// awaited, and who has perceived the terms on the table, answers for itself.
+    pub(crate) fn run_negotiations(&mut self) {
+        use crate::agency::ProposalStatus;
+        self.expire_due_proposals();
+        let waiting: Vec<String> = self.intents.values().filter(|i| i.status == IntentStatus::Dispatched && negotiation::is_message(&i.action_type)).map(|i| i.intent_id.clone()).collect();
+        for id in waiting {
+            self.carry_out_message(&id);
         }
+        let open: Vec<String> = self.negotiations.proposals.values().filter(|p| matches!(p.status, ProposalStatus::Proposed | ProposalStatus::Countered)).map(|p| p.proposal_id.clone()).collect();
+        for id in open {
+            self.answer_proposal(&id);
+        }
+    }
+
+    /// Carries out one message intent against the ledger and closes it: committed when the ledger took it (or had
+    /// taken the same message before), rejected with the reason when it did not. The outcome goes through the
+    /// journal like any other (spec 11.2).
+    fn carry_out_message(&mut self, intent_id: &str) {
+        let Some(intent) = self.intents.get(intent_id).cloned() else { return };
+        let params = &intent.parameters;
+        let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);
+        let refused = |reason: &str| -> std::result::Result<Value, String> { Err(reason.to_string()) };
+        let key = intent.idempotency_key.clone();
+        let duplicate = self.negotiations.applied_message_keys.contains(&key);
+        let result: std::result::Result<Value, String> = if duplicate {
+            // The same message again (a retry under a new envelope): answered, and nothing is done twice.
+            let proposal = self.negotiations.proposals.values().find(|p| p.idempotency_key == key).map(|p| p.proposal_id.clone()).or_else(|| text(negotiation::PROPOSAL_ID));
+            Ok(Value::map([("duplicate", true.into()), (negotiation::PROPOSAL_ID, proposal.as_deref().map_or(Value::Null, Value::from))]))
+        } else if intent.action_type == negotiation::PROPOSE {
+            self.message_propose(&intent).map_err(|e| e.code.as_str().to_string())
+        } else {
+            match text(negotiation::PROPOSAL_ID) {
+                None => refused("INVALID_SCHEMA"),
+                Some(pid) => {
+                    // An answer says which terms it answers: one that names a revision no longer on the table is a
+                    // delayed message, and authorises nothing.
+                    let answered = params.get(negotiation::REVISION).and_then(Value::as_int);
+                    let current = self.negotiations.proposals.get(&pid).map(|p| p.revision as i64);
+                    let needs_revision = intent.action_type != negotiation::REJECT;
+                    if current.is_some() && (answered.map_or(needs_revision, |r| Some(r) != current)) {
+                        refused("STALE_REVISION")
+                    } else {
+                        let done = match intent.action_type.as_str() {
+                            negotiation::COUNTER => match params.get(negotiation::TERMS) {
+                                Some(terms @ Value::Map(_)) => self.counter_offer(&pid, &intent.agent_id, terms.clone(), &key, None).map(|_| ()),
+                                _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a counter puts terms")),
+                            },
+                            negotiation::ACCEPT => self.accept_offer(&pid, &intent.agent_id, &key).map(|_| ()),
+                            _ => self.reject_offer(&pid, &intent.agent_id, &key, &text(negotiation::REASON).unwrap_or_else(|| "REJECTED".into())).map(|_| ()),
+                        };
+                        match done {
+                            Ok(()) => Ok(Value::map([(negotiation::PROPOSAL_ID, pid.as_str().into())])),
+                            Err(e) if e.message.contains("no more revisions") => refused("REVISIONS_EXHAUSTED"),
+                            Err(e) => refused(e.code.as_str()),
+                        }
+                    }
+                }
+            }
+        };
+        let (status, effects, reason) = match result {
+            Ok(effects) => (IntentStatus::Committed, effects, "DELIVERED".to_string()),
+            Err(reason) => (IntentStatus::Rejected, Value::Null, reason),
+        };
+        let now = self.tick;
+        let _ = self.apply_outcome_unchecked(ActionOutcome { intent_id: intent_id.to_string(), outcome_id: format!("{intent_id}:delivered"), status, completion_tick: now, effects, event_refs: Vec::new(), reason_code: reason });
+        // Both parties have authorised the same terms: the commitment is made, or put to the world.
+        let accepted: Vec<String> = self.negotiations.proposals.values().filter(|p| p.status == crate::agency::ProposalStatus::Accepted && p.commit_intent_id.is_none()).map(|p| p.proposal_id.clone()).collect();
+        for pid in accepted {
+            self.settle_proposal(&pid);
+        }
+    }
+
+    /// `proposal.propose`: a new proposal from the intent's actor, under the next proposal id.
+    fn message_propose(&mut self, intent: &ActionIntent) -> Result<Value> {
+        let params = &intent.parameters;
+        let names = |k: &str| -> Vec<String> { params.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+        let counterparty = req_str(params, negotiation::COUNTERPARTY)?;
+        let terms = match params.get(negotiation::TERMS) {
+            Some(t @ Value::Map(_)) => t.clone(),
+            _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "a proposal puts terms")),
+        };
+        if counterparty == intent.agent_id {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a proposal is put to another"));
+        }
+        let pid = format!("proposal.{}", self.negotiations.next_proposal_seq + 1);
+        let mut record = crate::agency::ProposalRecord::new(&pid, &intent.agent_id, &counterparty, terms, self.tick, &intent.idempotency_key);
+        record.expires_tick = params.get(negotiation::EXPIRES_TICK).and_then(Value::as_int);
+        record.required_reservations = names(negotiation::RESERVATIONS);
+        record.required_capabilities = names(negotiation::CAPABILITIES).into_iter().collect();
+        record.commit_action = params.get(negotiation::COMMIT_ACTION).and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_string);
+        if let Some(n) = params.get(negotiation::MAX_REVISIONS).and_then(Value::as_int) {
+            record.max_revisions = n.max(1) as u64;
+        }
+        // The proposer authorises what it proposes: it must hold what the proposal requires of a party.
+        let proposer = self.agent(&intent.agent_id)?;
+        if let Some(missing) = record.required_capabilities.iter().find(|c| !proposer.capabilities.contains(*c)) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} lacks required capability {missing} to propose", intent.agent_id)));
+        }
+        self.propose_offer(record)?;
+        self.negotiations.next_proposal_seq += 1;
+        Ok(Value::map([(negotiation::PROPOSAL_ID, pid.as_str().into())]))
+    }
+
+    /// What one party put reaches the other as an observation (spec 6.3): the proposal is the subject, and the
+    /// value says which revision, who put it and the terms.
+    fn tell_of_offer(&mut self, proposal_id: &str, to: &str, by: &str) {
+        let Some(p) = self.negotiations.proposals.get(proposal_id) else { return };
+        let value = Value::map([("revision", (p.revision as i64).into()), ("by", by.into()), ("terms", p.terms.clone())]);
+        let now = self.tick;
+        self.carry_observation(Observation {
+            recipient: to.to_string(),
+            subject: proposal_id.to_string(),
+            predicate: negotiation::OFFER.into(),
+            value,
+            tick: now,
+            source: format!("proposal:{by}"),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::map([(negotiation::PROPOSAL_ID, proposal_id.into()), ("by", by.into())]),
+        });
+    }
+
+    /// The answers `agent` may give to `p`, the reference rule's first (BA-CAR-001 AN-07: "Two subjects with
+    /// different preferences"). The rule reads the actor's own preferences: an integer term `<term>` it would
+    /// authorise lies between `offer.<term>.min` and `offer.<term>.max`, where it has either. Terms within its
+    /// limits it accepts. Terms outside them it revises, each to its own nearest limit, while the proposal may
+    /// still be revised, and otherwise rejects. An actor without a capability the proposal requires cannot
+    /// authorise it, and rejects.
+    fn proposal_answers(agent: &AgentRecord, p: &crate::agency::ProposalRecord) -> Vec<Value> {
+        let answer = |kind: &str, extra: Option<(&str, Value)>| Value::Map([("answer".to_string(), Value::from(kind))].into_iter().chain(extra.map(|(k, v)| (k.to_string(), v))).collect());
+        let reject = |reason: &str| answer(negotiation::REJECT, Some((negotiation::REASON, reason.into())));
+        if p.required_capabilities.iter().any(|c| !agent.capabilities.contains(c)) {
+            return vec![reject("CAPABILITY")];
+        }
+        let bound = |term: &str, side: &str| agent.preferences.get(&format!("{}{term}.{side}", negotiation::PREFERENCE_PREFIX)).copied();
+        let mut revised = p.terms.as_map().cloned().unwrap_or_default();
+        let mut objects = false;
+        for (term, value) in revised.iter_mut() {
+            let Some(n) = value.as_int() else { continue };
+            let wanted = bound(term, "max").map_or(n, |max| n.min(max));
+            let wanted = bound(term, "min").map_or(wanted, |min| wanted.max(min));
+            if wanted != n {
+                *value = wanted.into();
+                objects = true;
+            }
+        }
+        let accept = answer(negotiation::ACCEPT, None);
+        if !objects {
+            vec![accept, reject("DECLINED")]
+        } else if p.revision < p.max_revisions {
+            vec![answer(negotiation::COUNTER, Some((negotiation::TERMS, Value::Map(revised)))), reject("TERMS"), accept]
+        } else {
+            vec![reject("REVISIONS_EXHAUSTED"), accept]
+        }
+    }
+
+    /// The party whose authorisation an open proposal waits on answers it, when it is one of the kernel's active
+    /// actors and has perceived the terms on the table (it believes the revision it is to answer). The answer is
+    /// the reference rule's on its own preferences, or the decision point's when one is installed (D1), and is
+    /// issued as the actor's own message intent and carried out at once.
+    fn answer_proposal(&mut self, proposal_id: &str) {
+        let Some(p) = self.negotiations.proposals.get(proposal_id).cloned() else { return };
+        let awaited = if !p.counterparty_authorized {
+            p.counterparty_id.clone()
+        } else if !p.proposer_authorized {
+            p.proposer_id.clone()
+        } else {
+            return;
+        };
+        let Some(agent) = self.agents.get(&awaited).filter(|a| a.lifecycle == AgentLifecycle::Active).cloned() else { return };
+        let perceived = self.beliefs.get(&awaited).and_then(|b| b.get(proposal_id, negotiation::OFFER).get("revision").and_then(Value::as_int));
+        if perceived != Some(p.revision as i64) {
+            return;
+        }
+        let candidates = Self::proposal_answers(&agent, &p);
+        let now = self.tick;
+        let chosen = match self.decision_point.as_mut() {
+            None => candidates.first().cloned(),
+            Some(point) => {
+                let request = crate::decision::DecisionRequest::Proposal { agent_id: awaited.clone(), tick: now, proposal: p.to_value(), candidates: candidates.clone() };
+                match point.decide(&request) {
+                    crate::decision::DecisionAnswer::Choose(i) => candidates.get(i).cloned(),
+                    crate::decision::DecisionAnswer::Decline => None,
+                }
+            }
+        };
+        let Some(chosen) = chosen else { return };
+        let Some(action) = chosen.get("answer").and_then(Value::as_str).map(str::to_string) else { return };
+        let mut parameters = BTreeMap::from([(negotiation::PROPOSAL_ID.to_string(), Value::from(proposal_id)), (negotiation::REVISION.to_string(), Value::Int(p.revision as i64))]);
+        for extra in [negotiation::TERMS, negotiation::REASON] {
+            if let Some(v) = chosen.get(extra) {
+                parameters.insert(extra.to_string(), v.clone());
+            }
+        }
+        if let Some(intent_id) = self.issue_intent(&awaited, &action, Value::Map(parameters), p.expires_tick) {
+            self.carry_out_message(&intent_id);
+        }
+    }
+
+    /// Issues an intent the kernel itself makes for an actor outside its plan (a negotiation message, or the
+    /// world action a commitment is), under the actor's lease, with the next intent id. An Observation deployment
+    /// proposes and does not dispatch (V-003), and the limit on outstanding requests applies.
+    fn issue_intent(&mut self, agent_id: &str, action_type: &str, parameters: Value, deadline_tick: Option<Tick>) -> Option<String> {
+        let now = self.tick;
+        let seq = self.next_intent_seq;
+        let intent_id = format!("intent.{seq}");
+        let lease = self.fidelity.leases.current(agent_id).map(|l| (l.holder.clone(), l.epoch));
+        let intent = ActionIntent {
+            intent_id: intent_id.clone(),
+            agent_id: agent_id.to_string(),
+            action_type: action_type.to_string(),
+            parameters,
+            requested_tick: now,
+            deadline_tick: Some(deadline_tick.unwrap_or(now + 100)),
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
+            execution_epoch: lease.as_ref().map_or(1, |l| l.1),
+            status: IntentStatus::Dispatched,
+            executor_id: lease.map_or(crate::life::DEFAULT_EXECUTOR.into(), |l| l.0),
+            progress: 0,
+            reservations: Vec::new(),
+        };
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            let mut proposed = intent;
+            proposed.status = IntentStatus::Proposed;
+            self.observation_proposals.push(proposed);
+            return None;
+        }
+        if self.intents.len() >= self.cfg.max_outstanding_requests {
+            return None;
+        }
+        self.next_intent_seq += 1;
+        self.intents.insert(intent_id.clone(), intent);
+        Some(intent_id)
+    }
+
+    /// Both parties have authorised the terms (BA-CAR-001 AN-07.T2: "No commitment becomes effective without the
+    /// required authorization"; correction: "Validate all final commitments through the authoritative
+    /// provider"). Each must still hold what the proposal requires. A proposal that names no world action is then
+    /// committed. One that names a world action waits on the world: the action goes out as the proposer's own
+    /// intent, with the proposal, the counterparty and the terms, and its outcome decides
+    /// (`settle_from_outcome`).
+    fn settle_proposal(&mut self, proposal_id: &str) {
+        use crate::agency::ProposalStatus;
+        let Some(p) = self.negotiations.proposals.get(proposal_id).cloned() else { return };
+        if p.status != ProposalStatus::Accepted || !p.proposer_authorized || !p.counterparty_authorized || p.commit_intent_id.is_some() {
+            return;
+        }
+        for party in [&p.proposer_id, &p.counterparty_id] {
+            let capable = self.agents.get(party).map_or(false, |a| p.required_capabilities.iter().all(|c| a.capabilities.contains(c)));
+            if !capable {
+                self.end_proposal(proposal_id, ProposalStatus::Rejected, party, "CAPABILITY");
+                return;
+            }
+        }
+        match p.commit_action.as_deref() {
+            None => self.commit_proposal(proposal_id, None, &[]),
+            Some(action) => {
+                let parameters = Value::map([(negotiation::PROPOSAL_ID, proposal_id.into()), (negotiation::COUNTERPARTY, p.counterparty_id.as_str().into()), (negotiation::TERMS, p.terms.clone())]);
+                if let Some(intent_id) = self.issue_intent(&p.proposer_id, action, parameters, p.expires_tick) {
+                    if let Some(open) = self.negotiations.proposals.get_mut(proposal_id) {
+                        open.commit_intent_id = Some(intent_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The outcome of the intent that carried a proposal's commit action to the world: committed, the commitment
+    /// is effective and cites the intent and the events the world committed; ended any other way, the world has
+    /// refused, the proposal is rejected with the outcome's reason and there is no commitment.
+    fn settle_from_outcome(&mut self, outcome: &ActionOutcome) {
+        use crate::agency::ProposalStatus;
+        let Some(p) = self.negotiations.proposals.values().find(|p| p.commit_intent_id.as_deref() == Some(outcome.intent_id.as_str()) && p.status == ProposalStatus::Accepted).cloned() else { return };
+        if outcome.status == IntentStatus::Committed {
+            self.commit_proposal(&p.proposal_id, Some(&outcome.intent_id), &outcome.event_refs);
+        } else {
+            let reason = if outcome.reason_code.is_empty() { outcome.status.as_str() } else { outcome.reason_code.as_str() };
+            self.end_proposal(&p.proposal_id, ProposalStatus::Rejected, &p.proposer_id, reason);
+        }
+    }
+
+    /// Makes the one commitment of a proposal both parties have authorised, and releases what it reserved.
+    fn commit_proposal(&mut self, proposal_id: &str, intent_id: Option<&str>, event_refs: &[String]) {
+        use crate::agency::ProposalStatus;
+        let now = self.tick;
+        let Some(p) = self.negotiations.proposals.get(proposal_id).cloned() else { return };
+        if p.status != ProposalStatus::Accepted || p.commitment_id.is_some() {
+            return;
+        }
+        self.negotiations.next_commitment_seq += 1;
+        let cid = format!("commitment.{}", self.negotiations.next_commitment_seq);
+        let mut commitment = BTreeMap::from([
+            ("commitment_id".to_string(), Value::from(cid.as_str())),
+            ("proposal_id".to_string(), proposal_id.into()),
+            ("proposer_id".to_string(), p.proposer_id.as_str().into()),
+            ("counterparty_id".to_string(), p.counterparty_id.as_str().into()),
+            ("terms".to_string(), p.terms.clone()),
+            ("committed_tick".to_string(), now.into()),
+        ]);
+        if let Some(intent_id) = intent_id {
+            commitment.insert("intent_id".into(), intent_id.into());
+            commitment.insert("event_refs".into(), Value::List(event_refs.iter().map(|e| e.as_str().into()).collect()));
+        }
+        self.negotiations.commitments.insert(cid.clone(), Value::Map(commitment));
+        self.release_reservations_for(proposal_id);
+        if let Some(prop) = self.negotiations.proposals.get_mut(proposal_id) {
+            prop.status = ProposalStatus::Committed;
+            prop.commitment_id = Some(cid.clone());
+            prop.reservation_refs.clear();
+        }
+        self.record_event(&p.proposer_id, event::PROPOSAL_COMMITTED, &cid, proposal_id);
+    }
+
+    /// Ends an open proposal as rejected or expired: what it reserved is released, and the event says who or what
+    /// ended it and why.
+    fn end_proposal(&mut self, proposal_id: &str, status: crate::agency::ProposalStatus, by: &str, reason: &str) {
+        let Some(p) = self.negotiations.proposals.get_mut(proposal_id).filter(|p| !p.status.is_terminal()) else { return };
+        p.status = status;
+        p.reservation_refs.clear();
+        self.release_reservations_for(proposal_id);
+        let kind = if status == crate::agency::ProposalStatus::Expired { event::PROPOSAL_EXPIRED } else { event::PROPOSAL_REJECTED };
+        self.record_event(by, kind, proposal_id, reason);
+    }
+
+    /// Enters a new proposal in the ledger: acquires what it reserves as one bundle, and tells the counterparty.
+    fn propose_offer(&mut self, mut proposal: crate::agency::ProposalRecord) -> Result<String> {
         let _ = self.agent(&proposal.proposer_id)?;
         let _ = self.agent(&proposal.counterparty_id)?;
         if !proposal.required_reservations.is_empty() {
@@ -728,62 +1052,44 @@ impl AnimusKernel {
         let id = proposal.proposal_id.clone();
         let counterparty = proposal.counterparty_id.clone();
         let proposer = proposal.proposer_id.clone();
-        let terms = proposal.terms.clone();
-        let now = self.tick;
         self.negotiations.applied_message_keys.insert(proposal.idempotency_key.clone());
         self.negotiations.proposals.insert(id.clone(), proposal);
         self.record_event(&counterparty, event::PROPOSAL_PROPOSED, &id, &proposer);
-        self.carry_observation(Observation {
-            recipient: counterparty,
-            subject: id.clone(),
-            predicate: "proposal_received".into(),
-            value: terms,
-            tick: now,
-            source: format!("proposal:{proposer}"),
-            confidence: 1000,
-            expiry_tick: None,
-            evidence: Value::map([("proposal_id", id.as_str().into()), ("proposer", proposer.as_str().into())]),
-        });
+        self.tell_of_offer(&id, &counterparty, &proposer);
         Ok(id)
     }
 
-    /// Revises / counters an active proposal with new terms (AN-07.T1). Idempotent on `message_key`.
-    pub fn counter_offer(
-        &mut self,
-        proposal_id: &str,
-        actor_id: &str,
-        new_terms: Value,
-        message_key: &str,
-        new_expires_tick: Option<Tick>,
-    ) -> Result<bool> {
-        use crate::agency::ProposalStatus;
-        if self.negotiations.applied_message_keys.contains(message_key) {
-            return Ok(false);
-        }
+    /// The open proposal `actor_id` is a party to, or why its message cannot be taken.
+    fn open_proposal_of(&mut self, proposal_id: &str, actor_id: &str) -> Result<crate::agency::ProposalRecord> {
         let now = self.tick;
-        let (other_party, expired) = {
-            let p = self
-                .negotiations
-                .proposals
-                .get(proposal_id)
-                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?;
-            if p.status.is_terminal() {
-                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already {}", p.status.as_str())));
-            }
-            if actor_id != p.proposer_id && actor_id != p.counterparty_id {
-                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
-            }
-            let other = if actor_id == p.proposer_id { p.counterparty_id.clone() } else { p.proposer_id.clone() };
-            let exp = p.expires_tick.map_or(false, |e| now >= e);
-            (other, exp)
-        };
-        if expired {
-            self.expire_proposal(proposal_id);
+        let p = self.negotiations.proposals.get(proposal_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?.clone();
+        if p.status.is_terminal() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already {}", p.status.as_str())));
+        }
+        if actor_id != p.proposer_id && actor_id != p.counterparty_id {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
+        }
+        if p.commit_intent_id.is_none() && p.expires_tick.map_or(false, |e| now >= e) {
+            self.end_proposal(proposal_id, crate::agency::ProposalStatus::Expired, &p.proposer_id, "EXPIRED");
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} has expired")));
         }
+        Ok(p)
+    }
+
+    /// A party puts other terms: a new revision, authorised by the party that put it and by no one else.
+    fn counter_offer(&mut self, proposal_id: &str, actor_id: &str, new_terms: Value, message_key: &str, new_expires_tick: Option<Tick>) -> Result<bool> {
+        use crate::agency::ProposalStatus;
+        let p = self.open_proposal_of(proposal_id, actor_id)?;
+        if p.status == ProposalStatus::Accepted {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already accepted")));
+        }
+        if p.revision >= p.max_revisions {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} allows no more revisions")));
+        }
+        let other_party = if actor_id == p.proposer_id { p.counterparty_id.clone() } else { p.proposer_id.clone() };
         self.negotiations.applied_message_keys.insert(message_key.into());
         if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
-            p.terms = new_terms.clone();
+            p.terms = new_terms;
             p.status = ProposalStatus::Countered;
             p.revision += 1;
             p.proposer_authorized = actor_id == p.proposer_id;
@@ -793,51 +1099,17 @@ impl AnimusKernel {
             }
         }
         self.record_event(&other_party, event::PROPOSAL_COUNTERED, proposal_id, actor_id);
-        self.carry_observation(Observation {
-            recipient: other_party,
-            subject: proposal_id.into(),
-            predicate: "proposal_countered".into(),
-            value: new_terms,
-            tick: now,
-            source: format!("proposal:{actor_id}"),
-            confidence: 1000,
-            expiry_tick: None,
-            evidence: Value::map([("proposal_id", proposal_id.into()), ("by", actor_id.into())]),
-        });
+        self.tell_of_offer(proposal_id, &other_party, actor_id);
         Ok(true)
     }
 
-    /// Accepts an active proposal as `actor_id`, enforcing required capabilities and expiry (AN-07.T1, T2, T3).
-    pub fn accept_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str) -> Result<bool> {
+    /// A party authorises the terms on the table. It must hold what the proposal requires of a party.
+    fn accept_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str) -> Result<bool> {
         use crate::agency::ProposalStatus;
-        if self.negotiations.applied_message_keys.contains(message_key) {
-            return Ok(false);
-        }
-        let now = self.tick;
-        let (req_caps, expired) = {
-            let p = self
-                .negotiations
-                .proposals
-                .get(proposal_id)
-                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?;
-            if p.status.is_terminal() {
-                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already {}", p.status.as_str())));
-            }
-            if actor_id != p.proposer_id && actor_id != p.counterparty_id {
-                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
-            }
-            (p.required_capabilities.clone(), p.expires_tick.map_or(false, |e| now >= e))
-        };
-        if expired {
-            self.expire_proposal(proposal_id);
-            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} has expired")));
-        }
+        let p = self.open_proposal_of(proposal_id, actor_id)?;
         let agent = self.agent(actor_id)?;
-        if let Some(missing) = req_caps.iter().find(|c| !agent.capabilities.contains(*c)) {
-            return Err(NexusError::new(
-                ErrorCode::NotAuthorised,
-                format!("{actor_id} lacks required capability {missing} to authorize {proposal_id}"),
-            ));
+        if let Some(missing) = p.required_capabilities.iter().find(|c| !agent.capabilities.contains(*c)) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} lacks required capability {missing} to authorize {proposal_id}")));
         }
         self.negotiations.applied_message_keys.insert(message_key.into());
         if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
@@ -855,119 +1127,30 @@ impl AnimusKernel {
         Ok(true)
     }
 
-    /// Rejects an active proposal and immediately releases any associated reservations (AN-07.T1, T2).
-    pub fn reject_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str, reason: &str) -> Result<bool> {
-        use crate::agency::ProposalStatus;
-        if self.negotiations.applied_message_keys.contains(message_key) {
-            return Ok(false);
-        }
-        {
-            let p = self
-                .negotiations
-                .proposals
-                .get(proposal_id)
-                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?;
-            if p.status == ProposalStatus::Committed {
-                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already committed")));
-            }
-            if actor_id != p.proposer_id && actor_id != p.counterparty_id {
-                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
-            }
+    /// A party ends an open proposal. One whose commitment is with the world is the world's to end.
+    fn reject_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str, reason: &str) -> Result<bool> {
+        let p = self.open_proposal_of(proposal_id, actor_id)?;
+        if p.commit_intent_id.is_some() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} waits on the world")));
         }
         self.negotiations.applied_message_keys.insert(message_key.into());
-        self.release_reservations_for(proposal_id);
-        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
-            p.status = ProposalStatus::Rejected;
-            p.reservation_refs.clear();
-        }
-        self.record_event(actor_id, event::PROPOSAL_REJECTED, proposal_id, reason);
+        self.end_proposal(proposal_id, crate::agency::ProposalStatus::Rejected, actor_id, reason);
         Ok(true)
     }
 
-    /// Commits an accepted, mutually authorized proposal into a single idempotent commitment (AN-07.T2, T3).
-    pub fn commit_offer(&mut self, proposal_id: &str, message_key: &str) -> Result<Option<String>> {
-        use crate::agency::ProposalStatus;
-        let now = self.tick;
-        let p = self
-            .negotiations
-            .proposals
-            .get(proposal_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?
-            .clone();
-        if p.status == ProposalStatus::Committed || self.negotiations.applied_message_keys.contains(message_key) {
-            return Ok(p.commitment_id);
-        }
-        if p.status.is_terminal() {
-            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is {}", p.status.as_str())));
-        }
-        if p.expires_tick.map_or(false, |e| now >= e) {
-            self.expire_proposal(proposal_id);
-            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} has expired")));
-        }
-        if p.status != ProposalStatus::Accepted || !p.proposer_authorized || !p.counterparty_authorized {
-            return Err(NexusError::new(
-                ErrorCode::NotAuthorised,
-                format!("proposal {proposal_id} lacks required mutual authorization"),
-            ));
-        }
-        // Re-verify both parties hold required capabilities before commitment becomes effective.
-        for party in [&p.proposer_id, &p.counterparty_id] {
-            let a = self.agent(party)?;
-            if let Some(missing) = p.required_capabilities.iter().find(|c| !a.capabilities.contains(*c)) {
-                return Err(NexusError::new(
-                    ErrorCode::NotAuthorised,
-                    format!("{party} lacks required capability {missing} to commit {proposal_id}"),
-                ));
-            }
-        }
-        self.negotiations.applied_message_keys.insert(message_key.into());
-        self.negotiations.next_commitment_seq += 1;
-        let cid = format!("commitment.{}", self.negotiations.next_commitment_seq);
-        self.negotiations.commitments.insert(
-            cid.clone(),
-            Value::map([
-                ("commitment_id", cid.as_str().into()),
-                ("proposal_id", proposal_id.into()),
-                ("proposer_id", p.proposer_id.as_str().into()),
-                ("counterparty_id", p.counterparty_id.as_str().into()),
-                ("terms", p.terms.clone()),
-                ("committed_tick", now.into()),
-            ]),
-        );
-        self.release_reservations_for(proposal_id);
-        if let Some(prop) = self.negotiations.proposals.get_mut(proposal_id) {
-            prop.status = ProposalStatus::Committed;
-            prop.commitment_id = Some(cid.clone());
-            prop.reservation_refs.clear();
-        }
-        self.record_event(&p.proposer_id, event::PROPOSAL_COMMITTED, &cid, proposal_id);
-        Ok(Some(cid))
-    }
-
-    fn expire_proposal(&mut self, proposal_id: &str) {
-        use crate::agency::ProposalStatus;
-        self.release_reservations_for(proposal_id);
-        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
-            if !p.status.is_terminal() {
-                p.status = ProposalStatus::Expired;
-                p.reservation_refs.clear();
-                let proposer = p.proposer_id.clone();
-                self.record_event(&proposer, event::PROPOSAL_EXPIRED, proposal_id, "EXPIRED");
-            }
-        }
-    }
-
+    /// Proposals nobody settled by their expiry lapse. One whose commitment is with the world does not lapse
+    /// under it: the world's outcome decides.
     pub(crate) fn expire_due_proposals(&mut self) {
         let now = self.tick;
-        let due: Vec<String> = self
+        let due: Vec<(String, String)> = self
             .negotiations
             .proposals
             .values()
-            .filter(|p| !p.status.is_terminal() && p.expires_tick.map_or(false, |e| now >= e))
-            .map(|p| p.proposal_id.clone())
+            .filter(|p| !p.status.is_terminal() && p.commit_intent_id.is_none() && p.expires_tick.map_or(false, |e| now >= e))
+            .map(|p| (p.proposal_id.clone(), p.proposer_id.clone()))
             .collect();
-        for id in due {
-            self.expire_proposal(&id);
+        for (id, proposer) in due {
+            self.end_proposal(&id, crate::agency::ProposalStatus::Expired, &proposer, "EXPIRED");
         }
     }
 
@@ -3230,7 +3413,7 @@ impl AnimusKernel {
         }
 
         // Groups hand out work, expire overdue proposals, and choose each agent's level of detail before anyone decides.
-        self.expire_due_proposals();
+        self.run_negotiations();
         self.run_collectives();
         self.run_autonomous_collectives();
         self.apply_fidelity();
@@ -3669,7 +3852,8 @@ impl AnimusKernel {
     /// result through `apply_outcome`, or the kernel reconciles it after its deadline.
     pub fn take_dispatched(&mut self) -> Vec<ActionIntent> {
         let mut out = Vec::new();
-        for i in self.intents.values_mut().filter(|i| i.status == IntentStatus::Dispatched) {
+        // A negotiation message is the kernel's own to carry out, in its tick (AN-07): no executor is handed one.
+        for i in self.intents.values_mut().filter(|i| i.status == IntentStatus::Dispatched && !negotiation::is_message(&i.action_type)) {
             i.status = IntentStatus::Running;
             out.push(i.clone());
         }
@@ -3689,6 +3873,11 @@ impl AnimusKernel {
             let id = intent.intent_id.clone();
             self.observation_proposals.push(intent);
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode forbids mutating intent {id}")));
+        }
+        // An intent already in the journal is not taken again (spec 7.2: "Do not reuse an identifier within a
+        // simulation instance"): a second delivery of it changes nothing.
+        if self.intents.contains_key(&intent.intent_id) {
+            return Ok(intent.intent_id);
         }
         self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch)?;
         let id = intent.intent_id.clone();
@@ -3753,10 +3942,18 @@ impl AnimusKernel {
         intent.status = outcome.status;
         let agent_id = intent.agent_id.clone();
         let intent_parameters = intent.parameters.clone();
+        let intent_action = intent.action_type.clone();
         // An intent that carries out a step of a shared plan reports to the collective, not to the actor's own
         // plan (A5.3: "Propagate outcomes upward only through permitted reports"): committed, the assignment is
         // fulfilled; ended any other way, it failed and the collective's configured response follows.
         let assigned = if outcome.status.is_terminal() { self.assignment_of_intent(&outcome.intent_id) } else { None };
+        // A negotiation message, and the world action a proposal's commitment is, are not steps of the actor's own
+        // plan either: the first is closed here, the second settles its proposal.
+        let settles = self.negotiations.proposals.values().any(|p| p.commit_intent_id.as_deref() == Some(outcome.intent_id.as_str()));
+        let own_step = assigned.is_none() && !settles && !negotiation::is_message(&intent_action);
+        if settles && outcome.status.is_terminal() {
+            self.settle_from_outcome(&outcome);
+        }
         if let Some(assignment_id) = assigned.as_deref() {
             let reason = if outcome.reason_code.is_empty() { outcome.status.as_str() } else { outcome.reason_code.as_str() };
             self.report_assignment_outcome(assignment_id, outcome.status == IntentStatus::Committed, reason)?;
@@ -3788,7 +3985,7 @@ impl AnimusKernel {
             }
         }
         if outcome.status == IntentStatus::Committed {
-            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| assigned.is_none()) {
+            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
                 plan.advance();
             }
             // A committed outcome of an intent an activity holds (A4.2: `active_intent_ids`) is a committed effect of
@@ -3812,7 +4009,7 @@ impl AnimusKernel {
                 }
             }
         } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) {
-            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| assigned.is_none()) {
+            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
                 plan.valid = false;
             }
         }
@@ -4651,7 +4848,8 @@ impl nexus::Provider for AnimusKernel {
                 }
             }
         } else if let Some(agent) = intent.actor_ref.clone() {
-            if self.actions.iter().any(|a| a.id == intent.action_type) {
+            let message = negotiation::is_message(&intent.action_type);
+            if message || self.actions.iter().any(|a| a.id == intent.action_type) {
                 let kernel_intent = ActionIntent {
                     intent_id: intent.operation_id.clone(),
                     agent_id: agent,
@@ -4660,7 +4858,8 @@ impl nexus::Provider for AnimusKernel {
                     requested_tick: intent.effective_tick.unwrap_or(self.tick),
                     deadline_tick: None,
                     expected_revisions: BTreeMap::new(),
-                    idempotency_key: hash.clone(),
+                    // A message's identity is its operation id (NEXUS 9): two actors may well say the same thing.
+                    idempotency_key: if message { intent.operation_id.clone() } else { hash.clone() },
                     execution_epoch: intent.execution_epoch.unwrap_or(0),
                     status: IntentStatus::Dispatched,
                     executor_id: crate::life::DEFAULT_EXECUTOR.into(),
@@ -4672,7 +4871,7 @@ impl nexus::Provider for AnimusKernel {
                 r.message = format!("intent {} taken into the journal", intent.operation_id);
             } else {
                 r.code = Some(ErrorCode::Unsupported);
-                r.message = format!("animus takes agent.create and its own actions; not {}", intent.action_type);
+                r.message = format!("animus takes agent.create, the negotiation messages and its own actions; not {}", intent.action_type);
             }
         } else {
             r.code = Some(ErrorCode::Unsupported);

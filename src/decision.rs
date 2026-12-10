@@ -73,6 +73,13 @@ pub enum DecisionRequest {
     /// of its own is of a higher priority class than the assignment. `Decline` declines it. A compulsory
     /// assignment is never put: there is nothing to choose.
     Assignment { agent_id: String, tick: Tick, assignment: Value, candidates: Vec<String> },
+    /// How the actor answers a proposal whose terms it has perceived and not yet authorised (BA-CAR-001 AN-07:
+    /// "Keep each party's decision independent"). `proposal` is the proposal as data
+    /// (`ProposalRecord::to_value`). Each candidate is an answer the actor may give, as a map: `answer` is
+    /// `proposal.accept`, `proposal.counter` (with the `terms` it would put) or `proposal.reject` (with a
+    /// `reason`). The first is the reference rule's, on the actor's own preferences. `Decline` gives no answer
+    /// this tick: the proposal stays open and is put again.
+    Proposal { agent_id: String, tick: Tick, proposal: Value, candidates: Vec<Value> },
 }
 
 /// The two answers to [`DecisionRequest::Assignment`].
@@ -107,6 +114,7 @@ impl DecisionRequest {
             DecisionRequest::NextAction { candidates, .. } => candidates.len(),
             DecisionRequest::Narrative { .. } => 0,
             DecisionRequest::Assignment { candidates, .. } => candidates.len(),
+            DecisionRequest::Proposal { candidates, .. } => candidates.len(),
         }
     }
 
@@ -116,7 +124,8 @@ impl DecisionRequest {
             DecisionRequest::SelectGoal { agent_id, .. }
             | DecisionRequest::NextAction { agent_id, .. }
             | DecisionRequest::Narrative { agent_id, .. }
-            | DecisionRequest::Assignment { agent_id, .. } => agent_id,
+            | DecisionRequest::Assignment { agent_id, .. }
+            | DecisionRequest::Proposal { agent_id, .. } => agent_id,
         }
     }
 
@@ -176,6 +185,13 @@ impl DecisionRequest {
                 ("tick", (*tick).into()),
                 ("assignment", assignment.clone()),
                 ("candidates", Value::List(candidates.iter().map(|c| c.as_str().into()).collect())),
+            ]),
+            DecisionRequest::Proposal { agent_id, tick, proposal, candidates } => Value::map([
+                ("kind", "proposal".into()),
+                ("agent_id", agent_id.as_str().into()),
+                ("tick", (*tick).into()),
+                ("proposal", proposal.clone()),
+                ("candidates", Value::List(candidates.clone())),
             ]),
         }
     }

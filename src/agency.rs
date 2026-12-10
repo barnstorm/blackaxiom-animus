@@ -783,6 +783,13 @@ pub struct ProposalRecord {
     pub expires_tick: Option<Tick>,
     pub idempotency_key: String,
     pub commitment_id: Option<String>,
+    /// The world action the commitment is, when the proposal names one: the commitment is then effective only
+    /// when that action's outcome is committed (`vocabulary::negotiation::COMMIT_ACTION`).
+    pub commit_action: Option<String>,
+    /// The proposer's intent that carries the commit action to the world, once both parties have authorised.
+    pub commit_intent_id: Option<String>,
+    /// The revision at which a party that objects rejects instead of revising.
+    pub max_revisions: u64,
 }
 
 impl ProposalRecord {
@@ -810,6 +817,9 @@ impl ProposalRecord {
             expires_tick: None,
             idempotency_key: idempotency_key.into(),
             commitment_id: None,
+            commit_action: None,
+            commit_intent_id: None,
+            max_revisions: crate::vocabulary::negotiation::DEFAULT_MAX_REVISIONS,
         }
     }
 
@@ -830,6 +840,9 @@ impl ProposalRecord {
             ("expires_tick", self.expires_tick.map_or(Value::Null, Value::from)),
             ("idempotency_key", self.idempotency_key.as_str().into()),
             ("commitment_id", self.commitment_id.as_deref().map_or(Value::Null, Value::from)),
+            ("commit_action", self.commit_action.as_deref().map_or(Value::Null, Value::from)),
+            ("commit_intent_id", self.commit_intent_id.as_deref().map_or(Value::Null, Value::from)),
+            ("max_revisions", (self.max_revisions as i64).into()),
         ])
     }
 
@@ -855,6 +868,9 @@ impl ProposalRecord {
             expires_tick: v.get("expires_tick").and_then(Value::as_int),
             idempotency_key: v.get("idempotency_key").and_then(Value::as_str).unwrap_or("").to_string(),
             commitment_id: v.get("commitment_id").and_then(Value::as_str).map(str::to_string),
+            commit_action: v.get("commit_action").and_then(Value::as_str).map(str::to_string),
+            commit_intent_id: v.get("commit_intent_id").and_then(Value::as_str).map(str::to_string),
+            max_revisions: v.get("max_revisions").and_then(Value::as_int).map_or(crate::vocabulary::negotiation::DEFAULT_MAX_REVISIONS, |n| n.max(1) as u64),
         })
     }
 }
@@ -866,6 +882,8 @@ pub struct NegotiationLedger {
     pub applied_message_keys: BTreeSet<String>,
     pub commitments: BTreeMap<String, Value>,
     pub next_commitment_seq: u64,
+    /// The number of the last proposal id issued (`proposal.<n>`); ids are never reused (spec 7.2).
+    pub next_proposal_seq: u64,
 }
 
 impl NegotiationLedger {
@@ -879,16 +897,17 @@ impl NegotiationLedger {
             ("applied_message_keys", Value::List(self.applied_message_keys.iter().map(|s| s.as_str().into()).collect())),
             ("commitments", Value::Map(self.commitments.clone())),
             ("next_commitment_seq", (self.next_commitment_seq as i64).into()),
+            ("next_proposal_seq", (self.next_proposal_seq as i64).into()),
         ])
     }
 
     pub fn from_value(v: &Value) -> Self {
+        let proposals: BTreeMap<String, ProposalRecord> =
+            v.get("proposals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, pv)| Some((k.clone(), ProposalRecord::from_value(pv)?))).collect()).unwrap_or_default();
+        // Proposal ids are never reused (spec 7.2): the counter is not below the number of any `proposal.N` held.
+        let highest = proposals.keys().filter_map(|id| id.strip_prefix("proposal.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
         NegotiationLedger {
-            proposals: v
-                .get("proposals")
-                .and_then(Value::as_map)
-                .map(|m| m.iter().filter_map(|(k, pv)| Some((k.clone(), ProposalRecord::from_value(pv)?))).collect())
-                .unwrap_or_default(),
+            proposals,
             applied_message_keys: v
                 .get("applied_message_keys")
                 .and_then(Value::as_list)
@@ -896,6 +915,7 @@ impl NegotiationLedger {
                 .unwrap_or_default(),
             commitments: v.get("commitments").and_then(Value::as_map).cloned().unwrap_or_default(),
             next_commitment_seq: v.get("next_commitment_seq").and_then(Value::as_int).unwrap_or(0) as u64,
+            next_proposal_seq: (v.get("next_proposal_seq").and_then(Value::as_int).unwrap_or(0).max(0) as u64).max(highest),
         }
     }
 }

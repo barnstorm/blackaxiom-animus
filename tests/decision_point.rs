@@ -79,7 +79,7 @@ fn an_v033_a_host_callback_answers_the_choice_and_the_kernel_steps_with_it() {
     k.set_decision_point(|req: &DecisionRequest| match req {
         DecisionRequest::SelectGoal { candidates, .. } => DecisionAnswer::Choose(candidates.len() - 1),
         DecisionRequest::NextAction { .. } => DecisionAnswer::Choose(0),
-        DecisionRequest::Narrative { .. } | DecisionRequest::Assignment { .. } => DecisionAnswer::Decline,
+        DecisionRequest::Narrative { .. } | DecisionRequest::Assignment { .. } | DecisionRequest::Proposal { .. } => DecisionAnswer::Decline,
     });
     k.step(1, 100).unwrap();
     assert_eq!(k.agents["agent:a"].current_goal.as_deref(), Some("goal:guard"));
@@ -98,7 +98,7 @@ fn a_declined_action_sends_nothing_and_taking_the_point_away_restores_the_refere
         match req {
             DecisionRequest::SelectGoal { .. } => DecisionAnswer::Choose(0),
             DecisionRequest::NextAction { .. } => DecisionAnswer::Decline,
-            DecisionRequest::Narrative { .. } | DecisionRequest::Assignment { .. } => DecisionAnswer::Decline,
+            DecisionRequest::Narrative { .. } | DecisionRequest::Assignment { .. } | DecisionRequest::Proposal { .. } => DecisionAnswer::Decline,
         }
     });
     k.step(1, 100).unwrap();

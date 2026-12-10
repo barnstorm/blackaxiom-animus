@@ -137,6 +137,38 @@ deadline, the actor's lease epoch), kept in `active_reservations` with the world
 - What is held, both capacity maps, the id counter and the temporal constraints are in the snapshot
   (`tests/reservations.rs`).
 
+**Negotiation** (BA-CAR-001 AN-07; `vocabulary::negotiation`). Two actors settle terms by messages, and each
+message is an actor's intent the kernel itself carries out in its tick:
+
+| Action | Parameters |
+|---|---|
+| `proposal.propose` | `counterparty`, `terms` (a map); optionally `expires_tick`, `reservations`, `capabilities`, `commit_action`, `max_revisions` |
+| `proposal.counter` | `proposal_id`, `revision` (the one it answers), `terms` |
+| `proposal.accept` | `proposal_id`, `revision` |
+| `proposal.reject` | `proposal_id`; optionally `revision`, `reason` |
+
+- A message enters through `submit_intent`, or the contract's `submit` (its operation id is its identity), and is
+  closed with an outcome: `committed`, or `rejected` with why. `take_dispatched` never hands one to an executor.
+  The same message twice, under one id or as a retry with the same idempotency key, is done once; an answer that
+  names a revision no longer on the table is refused (`STALE_REVISION`).
+- What one party put reaches the other as an observation: it comes to believe `<proposal>.proposal_offer`, a map
+  of `revision`, `by` and `terms`.
+- The party whose authorisation is awaited answers for itself once it has perceived the terms. The reference rule
+  reads its own preferences: an integer term lies between `offer.<term>.min` and `offer.<term>.max`. Terms within
+  its limits it accepts; terms outside them it revises to its own nearest limit while the proposal may still be
+  revised (`max_revisions`, 8 unless named), and then rejects; without a capability the proposal requires it
+  rejects. A decision point is put the choice first (`DecisionRequest::Proposal`, the rule's answer first); no
+  answer leaves the proposal open.
+- The reservations a proposal names are held from the offer until it is rejected, expires or is committed.
+- A commitment needs both parties' authorisation of the same revision, each holding the required capabilities.
+  A proposal that names a `commit_action` is then put to the world: that action goes out as the proposer's own
+  intent (`proposal_id`, `counterparty`, `terms`), and the commitment is effective only when its outcome is
+  committed; any other outcome rejects the proposal with the outcome's reason.
+- The opening terms are the proposer's to formulate (its host, or its decision provider): the kernel has no rule
+  for them.
+- The ledger (`negotiations`: proposals, message keys, commitments, counters) is in the hashed state and the
+  snapshot (`tests/negotiation.rs`).
+
 **Work on offer** (spec 14.3). `affordance_perception()` returns three sensor rules. An event that describes an
 opportunity (a payload with `offer` and `available`, usually `action` and `place`) tells whoever may perceive it
 that the offer is `available`, what it `offers`, and where it is `at`. An action parameter can then be aimed with

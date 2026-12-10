@@ -105,6 +105,56 @@ pub mod collective {
     pub const ASSIGNMENT_ESCALATED: &str = "assignment_escalated";
 }
 
+/// The names of a negotiation between two actors (BA-CAR-001 AN-07). A proposal and each answer to it is an
+/// actor's intent of one of the four action types below, which the kernel itself carries out in its tick against
+/// the proposal ledger; what one party put reaches the other as an observation.
+pub mod negotiation {
+    /// An actor offers terms to another. Parameters: [`COUNTERPARTY`], [`TERMS`], and optionally
+    /// [`EXPIRES_TICK`], [`RESERVATIONS`], [`CAPABILITIES`], [`COMMIT_ACTION`] and [`MAX_REVISIONS`].
+    pub const PROPOSE: &str = "proposal.propose";
+    /// A party puts other terms. Parameters: [`PROPOSAL_ID`], [`REVISION`] (the revision it answers), [`TERMS`].
+    pub const COUNTER: &str = "proposal.counter";
+    /// A party authorises the terms on the table. Parameters: [`PROPOSAL_ID`], [`REVISION`].
+    pub const ACCEPT: &str = "proposal.accept";
+    /// A party ends the proposal. Parameters: [`PROPOSAL_ID`], and optionally [`REVISION`] and [`REASON`].
+    pub const REJECT: &str = "proposal.reject";
+    /// The four message actions.
+    pub const MESSAGES: [&str; 4] = [PROPOSE, COUNTER, ACCEPT, REJECT];
+    /// Whether `action_type` is one of the messages the kernel carries out itself.
+    pub fn is_message(action_type: &str) -> bool {
+        MESSAGES.contains(&action_type)
+    }
+
+    pub const PROPOSAL_ID: &str = "proposal_id";
+    pub const COUNTERPARTY: &str = "counterparty";
+    /// A map of the proposal's terms. The reference rule reads the integer ones.
+    pub const TERMS: &str = "terms";
+    pub const REVISION: &str = "revision";
+    /// The tick at which a proposal nobody has settled lapses.
+    pub const EXPIRES_TICK: &str = "expires_tick";
+    /// The resources the proposal holds reserved while it is open (a list of names).
+    pub const RESERVATIONS: &str = "reservations";
+    /// The capabilities each party must hold to authorise it (a list of names).
+    pub const CAPABILITIES: &str = "capabilities";
+    /// The world action the commitment is: named, the commitment is effective only when that action's outcome
+    /// is committed. It is issued as the proposer's own intent, with [`PROPOSAL_ID`], [`COUNTERPARTY`] and
+    /// [`TERMS`] as its parameters.
+    pub const COMMIT_ACTION: &str = "commit_action";
+    /// How many revisions the proposal may reach; at the last, a party that objects rejects.
+    pub const MAX_REVISIONS: &str = "max_revisions";
+    pub const REASON: &str = "reason";
+
+    /// What a party believes of the terms last put to it: `<proposal>.proposal_offer` is a map of `revision`,
+    /// `by` (who put them) and `terms`. A party answers the revision it has perceived, and no other.
+    pub const OFFER: &str = "proposal_offer";
+
+    /// The reference rule's reading of an actor's preferences: `offer.<term>.min` and `offer.<term>.max` bound
+    /// what it authorises for the integer term `<term>`.
+    pub const PREFERENCE_PREFIX: &str = "offer.";
+    /// The revisions a proposal may reach when it names no limit.
+    pub const DEFAULT_MAX_REVISIONS: u64 = 8;
+}
+
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.
 pub fn assignment_event(status: AssignmentStatus) -> String {
     format!("assignment.{}", status.as_str())
@@ -254,6 +304,31 @@ pub fn builtin_vocabulary() -> Vocabulary {
         )]),
     );
     define(SymbolKind::Event, message::AGENT_CREATED, Value::map([("fields", Value::List(vec![field(message::AGENT_ID, "string")]))]));
+    // The four messages of a negotiation, each an actor's intent the kernel carries out itself (AN-07).
+    let optional_parameter = |name: &str, kind: &str| Value::map([("name", name.into()), ("type", kind.into()), ("optional", true.into())]);
+    define(
+        SymbolKind::Action,
+        negotiation::PROPOSE,
+        Value::map([(
+            "parameters",
+            Value::List(vec![
+                field(negotiation::COUNTERPARTY, "string"),
+                field(negotiation::TERMS, "map"),
+                optional_parameter(negotiation::EXPIRES_TICK, "int"),
+                optional_parameter(negotiation::RESERVATIONS, "list"),
+                optional_parameter(negotiation::CAPABILITIES, "list"),
+                optional_parameter(negotiation::COMMIT_ACTION, "string"),
+                optional_parameter(negotiation::MAX_REVISIONS, "int"),
+            ]),
+        )]),
+    );
+    define(SymbolKind::Action, negotiation::COUNTER, Value::map([("parameters", Value::List(vec![field(negotiation::PROPOSAL_ID, "string"), field(negotiation::REVISION, "int"), field(negotiation::TERMS, "map")]))]));
+    define(SymbolKind::Action, negotiation::ACCEPT, Value::map([("parameters", Value::List(vec![field(negotiation::PROPOSAL_ID, "string"), field(negotiation::REVISION, "int")]))]));
+    define(
+        SymbolKind::Action,
+        negotiation::REJECT,
+        Value::map([("parameters", Value::List(vec![field(negotiation::PROPOSAL_ID, "string"), optional_parameter(negotiation::REVISION, "int"), optional_parameter(negotiation::REASON, "string")]))]),
+    );
 
     let (_, location) = split_fact(LOCATION_FACT).expect("subject.predicate");
     define(SymbolKind::Predicate, location, Value::map([("fact", LOCATION_FACT.into()), ("type", "string".into())]));
@@ -281,6 +356,8 @@ pub fn builtin_vocabulary() -> Vocabulary {
     }
     // The estimate of a route to a place, which only a query teaches.
     define(SymbolKind::Predicate, place::ROUTE, Value::map([("query", "route".into()), ("type", "map".into())]));
+    // The terms last put to a party of a proposal: the subject is the proposal.
+    define(SymbolKind::Predicate, negotiation::OFFER, Value::map([("report", "proposal".into()), ("type", "map".into())]));
     // What a collective's leader is told of an assignment handed up to it: the subject is the collective.
     define(SymbolKind::Predicate, collective::ASSIGNMENT_ESCALATED, Value::map([("report", "assignment".into()), ("type", "string".into())]));
     v
