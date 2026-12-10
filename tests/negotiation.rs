@@ -483,3 +483,83 @@ fn a_restored_kernel_goes_on_with_the_exchange_as_the_uninterrupted_one_does() {
     assert_eq!(r2.negotiations.proposals.len(), 1);
     assert_eq!(r2.negotiations.commitments.len(), 1);
 }
+
+/// AN-07.T1, the opening offer: "Two subjects with different preferences can propose". The seller's own goal (a stall
+/// on offer) is reached by an action `proposal.propose` bound to a buyer it believes in; it plans it and sends it as a
+/// step of its own plan, and the terms are the ones it prefers to open with (`offer.price.open`), not a host's. The
+/// buyer revises to its limit, the seller accepts, and the commitment is made. The step closes the seller's plan, and
+/// once the market reports the stall on offer it makes no second one.
+#[test]
+fn an_actor_opens_an_offer_from_its_own_plan_and_its_preferences() {
+    let mut k = AnimusKernel::new(KernelConfig::new("an07-open", 7));
+    k.start().unwrap();
+    let mut seller = AgentRecord::new("agent:seller", "trader");
+    seller.preferences.insert("offer.price.open".into(), 90);
+    seller.preferences.insert("offer.price.min".into(), 60);
+    let mut buyer = AgentRecord::new("agent:buyer", "trader");
+    buyer.preferences.insert("offer.price.max".into(), 70);
+    k.create_agent(seller).unwrap();
+    k.create_agent(buyer).unwrap();
+    k.goals.push(animus::motivation::GoalDef {
+        id: "goal:sell".into(),
+        priority_class: 1,
+        urgency: 100,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: animus::GoapState::from([("stall.offered".into(), true.into())]),
+        min_commitment_ticks: 0,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: animus::GoapState::new(),
+        terms: vec![],
+    });
+    k.profiles.insert("trader".into(), animus::motivation::ArchetypeProfile { id: "trader".into(), goals: vec!["goal:none".into()], actions: vec![] });
+    k.profile_overrides.insert("agent:seller".into(), "seller".into());
+    k.profiles.insert("seller".into(), animus::motivation::ArchetypeProfile { id: "seller".into(), goals: vec!["goal:sell".into()], actions: vec![negotiation::PROPOSE.into()] });
+    k.actions.push(animus::motivation::AgentActionDef {
+        id: negotiation::PROPOSE.into(),
+        preconditions: animus::GoapState::new(),
+        predicted_effects: animus::GoapState::from([("stall.offered".into(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: Default::default(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![animus::motivation::ActionParam { name: negotiation::COUNTERPARTY.into(), believed: "buys".into(), equals: Some(true.into()), rank_by: None, also: vec![] }],
+    });
+    k.push_observation(animus::beliefs::Observation { recipient: "agent:seller".into(), subject: "agent:buyer".into(), predicate: "buys".into(), value: true.into(), tick: 0, source: "market".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+    step_once(&mut k);
+    assert_eq!(journal(&k), vec![("agent:seller".to_string(), negotiation::PROPOSE.to_string(), IntentStatus::Dispatched)], "the seller sent its offer");
+    // The market says the stall is on offer, as a world reports the effect of an action.
+    k.push_observation(animus::beliefs::Observation { recipient: "agent:seller".into(), subject: "stall".into(), predicate: "offered".into(), value: true.into(), tick: 1, source: "market".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+    for _ in 0..5 {
+        step_once(&mut k);
+    }
+    assert_eq!(k.negotiations.proposals.len(), 1, "one offer");
+    let p = &k.negotiations.proposals["proposal.1"];
+    assert_eq!((p.proposer_id.as_str(), p.counterparty_id.as_str()), ("agent:seller", "agent:buyer"));
+    assert_eq!((status(&k, "proposal.1"), price(&k, "proposal.1")), (ProposalStatus::Committed, Some(70)));
+    assert_eq!(journal(&k), vec![did("agent:seller", negotiation::PROPOSE), did("agent:buyer", negotiation::COUNTER), did("agent:seller", negotiation::ACCEPT)]);
+    let opened = k.intents.values().find(|i| i.action_type == negotiation::PROPOSE).unwrap();
+    assert_eq!(opened.parameters, Value::map([(negotiation::COUNTERPARTY, "agent:buyer".into())]), "the seller's own step, bound to the buyer it believes in");
+    assert_eq!(logged(&k, event::PROPOSAL_PROPOSED).len(), 1);
+}
+
+/// AN-07.T2: "No commitment becomes effective without the required authorization." With a world, the world is the
+/// authority for a commitment: a proposal both parties accept that names no world action to confirm it is rejected
+/// (UNVALIDATED) and nothing is committed; alone, the kernel's ledger is the record.
+#[test]
+fn with_a_world_a_commitment_needs_the_worlds_action() {
+    let mut k = market(60, 80);
+    k.register_provider(Box::new(animus::world_provider::ReferenceGraphWorld::new("world"))).unwrap();
+    offer(&mut k, "offer:1", 70, &[]);
+    for _ in 0..3 {
+        step_once(&mut k);
+    }
+    assert_eq!(status(&k, "proposal.1"), ProposalStatus::Rejected);
+    assert!(k.negotiations.commitments.is_empty(), "nothing commits that the world did not confirm");
+    assert_eq!(logged(&k, event::PROPOSAL_REJECTED), vec![("agent:seller".to_string(), "proposal.1".to_string(), "UNVALIDATED".to_string())]);
+}

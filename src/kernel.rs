@@ -963,8 +963,21 @@ impl AnimusKernel {
         let params = &intent.parameters;
         let names = |k: &str| -> Vec<String> { params.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
         let counterparty = req_str(params, negotiation::COUNTERPARTY)?;
+        // An actor that opens an offer as a step of its own plan puts the terms it prefers to open with: each
+        // integer preference `offer.<term>.open` it holds (BA-CAR-001 AN-07.T1: "Two subjects with different
+        // preferences can propose"). Terms the message names are taken as named.
+        let opening = || -> Option<Value> {
+            let a = self.agents.get(&intent.agent_id)?;
+            let terms: BTreeMap<String, Value> = a
+                .preferences
+                .iter()
+                .filter_map(|(k, v)| k.strip_prefix(negotiation::PREFERENCE_PREFIX).and_then(|t| t.strip_suffix(".open")).map(|t| (t.to_string(), Value::Int(*v))))
+                .collect();
+            (!terms.is_empty()).then_some(Value::Map(terms))
+        };
         let terms = match params.get(negotiation::TERMS) {
             Some(t @ Value::Map(_)) => t.clone(),
+            None => opening().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a proposal puts terms, or its proposer prefers some to open with"))?,
             _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "a proposal puts terms")),
         };
         if counterparty == intent.agent_id {
@@ -1141,7 +1154,12 @@ impl AnimusKernel {
                 return;
             }
         }
+        // With a world, a commitment is the world's to validate (correction: "Validate all final commitments through
+        // the authoritative provider"): a proposal that names no world action for it cannot become effective, and is
+        // rejected. Alone, the kernel's ledger is the record (AGENTS.md rule 1).
+        let world_present = !self.providers.is_empty() || !self.contract_families.is_empty();
         match p.commit_action.as_deref() {
+            None if world_present => self.end_proposal(proposal_id, ProposalStatus::Rejected, &p.proposer_id, "UNVALIDATED"),
             None => self.commit_proposal(proposal_id, None, &[]),
             Some(action) => {
                 let parameters = Value::map([(negotiation::PROPOSAL_ID, proposal_id.into()), (negotiation::COUNTERPARTY, p.counterparty_id.as_str().into()), (negotiation::TERMS, p.terms.clone())]);
@@ -4759,7 +4777,8 @@ impl AnimusKernel {
         // A negotiation message, and the world action a proposal's commitment is, are not steps of the actor's own
         // plan either: the first is closed here, the second settles its proposal.
         let settles = self.negotiations.proposals.values().any(|p| p.commit_intent_id.as_deref() == Some(outcome.intent_id.as_str()));
-        let own_step = assigned.is_none() && !settles && !negotiation::is_message(&intent_action);
+        // A message the actor sent as a step of its own plan (an opening offer) is that plan's step.
+        let own_step = assigned.is_none() && !settles && (!negotiation::is_message(&intent_action) || self.intent_steps.contains_key(&outcome.intent_id));
         if settles && outcome.status.is_terminal() {
             self.settle_from_outcome(&outcome);
         }
