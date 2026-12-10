@@ -115,6 +115,10 @@ pub struct AgentRecord {
     /// agent; a snapshot from before holds none.
     pub ended_goals: BTreeSet<String>,
     pub current_goal: Option<String>,
+    /// The current goal, when it is uninterruptible and its plan stage proved that no plan reaches it: a failed goal,
+    /// which does not hold the actor against another (spec 9.2; see `motivation::held_goal`). Cleared when a plan for it
+    /// is made or another goal is taken up. Saved with the agent when set; a snapshot from before holds none.
+    pub failed_goal: Option<String>,
     pub goal_since_tick: Tick,
     pub fidelity: FidelityProfile,
     pub fidelity_pinned: bool,
@@ -143,6 +147,7 @@ impl AgentRecord {
             observer_policies: BTreeSet::new(),
             ended_goals: BTreeSet::new(),
             current_goal: None,
+            failed_goal: None,
             goal_since_tick: 0,
             fidelity: FidelityProfile::Individual,
             fidelity_pinned: false,
@@ -169,6 +174,9 @@ impl AgentRecord {
             }
             if !self.ended_goals.is_empty() {
                 m.insert("ended_goals".into(), Value::List(self.ended_goals.iter().map(|s| s.as_str().into()).collect()));
+            }
+            if let Some(g) = &self.failed_goal {
+                m.insert("failed_goal".into(), g.as_str().into());
             }
             if let Some(l) = lifecycle {
                 m.insert("lifecycle".into(), l.into());

@@ -243,9 +243,21 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
                 Some((executor, epoch)) => (*i).kernel.apply_outcome_from(outcome, &executor, epoch)?,
                 None => (*i).kernel.apply_outcome(outcome)?,
             };
+        } else if mtype == message::INTERRUPT {
+            // Urgent work (spec 15: "Interrupt: Request an execution safe point or cancellation"; addendum A4.5): the
+            // actor's interruptible activities in the conflict scope are suspended. What their executors are asked to
+            // stop leaves through `al_poll` as a `cancel` at the next step; an action that may not be interrupted runs
+            // to its outcome (spec 9.2).
+            let agent_id = nexus::message::req_str(&v, message::AGENT_ID)?;
+            let scope = nexus::message::req_str(&v, message::CONFLICT_SCOPE)?;
+            let cause = nexus::message::req_str(&v, message::CAUSE)?;
+            if !(*i).kernel.agents.contains_key(&agent_id) {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown actor {agent_id}")));
+            }
+            (*i).kernel.interrupt_for_urgent(&agent_id, &scope, &cause)?;
         } else {
             // Nothing is accepted and dropped.
-            return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, observation and outcome; not {mtype}")));
+            return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, observation, outcome and interrupt; not {mtype}")));
         }
         Ok(AL_OK)
     })) {

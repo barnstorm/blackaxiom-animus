@@ -11,7 +11,7 @@ use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::fidelity::{AggregateCohort, AggregationPolicy, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
-use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
+use crate::motivation::{held_goal, select_goal, select_goal_by_score, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
 use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
@@ -1559,7 +1559,11 @@ impl AnimusKernel {
     /// AN-V024): the activity is suspending; an intent of it that no executor has taken yet is cancelled (its
     /// reservations released, `intent.cancelled` with reason `SUSPENDED`), and the executor of one already under way is
     /// asked to stop it (`take_cancellations`) and its outcome is waited for (A4.3: "A suspension or abandonment must
-    /// not imply that outstanding effects did not occur"). With nothing
+    /// not imply that outstanding effects did not occur"). An action under way that may not be interrupted (its
+    /// definition's `interruptible: false`) is not asked to stop: it runs to its outcome, which counts, and the activity
+    /// waits for it (spec 9.2: "A critical interruption must cancel or suspend only actions that permit interruption";
+    /// A4.5 step 1: "Check the interruption policy and the active action's safe boundary"); `interruption.deferred`
+    /// (`UNINTERRUPTIBLE`) names it. One no executor has taken has not begun, and is withdrawn as any other. With nothing
     /// outstanding the activity is suspended at once; otherwise when the last outcome comes. Confirmed progress is
     /// kept, so resuming never repeats committed work. Every activity is checked before any is changed.
     pub fn interrupt_for_urgent(&mut self, subject_id: &str, conflict_scope: &str, cause: &str) -> Result<Vec<String>> {
@@ -1572,6 +1576,10 @@ impl AnimusKernel {
             act.transition(ActivityStatus::Suspending)?;
             act.interruption_cause = Some(cause.into());
             for intent_id in act.active_intent_ids.clone() {
+                if self.runs_to_outcome(&intent_id) {
+                    self.record_event(subject_id, event::INTERRUPTION_DEFERRED, &intent_id, "UNINTERRUPTIBLE");
+                    continue;
+                }
                 self.withdraw_intent(&intent_id, "SUSPENDED");
             }
             let act = self.activities.get_mut(id).expect("listed above");
@@ -1581,6 +1589,16 @@ impl AnimusKernel {
             }
         }
         Ok(ids)
+    }
+
+    /// Whether `intent_id` is an action under way (an executor has taken it, and it has no outcome yet) whose definition,
+    /// in its actor's profile, may not be interrupted (spec 9.2, 10.1).
+    fn runs_to_outcome(&self, intent_id: &str) -> bool {
+        let Some(intent) = self.intents.get(intent_id) else { return false };
+        if intent.status == IntentStatus::Dispatched || intent.status.is_terminal() {
+            return false;
+        }
+        self.profile_for(&intent.agent_id).1.iter().find(|a| a.id == intent.action_type).map_or(false, |a| !a.interruptible)
     }
 
     /// Resumes a suspended activity from its preserved `confirmed_units` (A4.5, AN-V024).
@@ -1786,15 +1804,27 @@ impl AnimusKernel {
         }
         let now = self.tick;
         let member = assignment.recipient_id.as_str();
-        let own = {
-            let (goals, _) = self.profile_for(member);
+        // A member held by a goal that may not be interrupted declines what it may decline, whatever the order's
+        // priority (spec 9.2; ORACLE 13: "An emergency priority shall not override an uninterruptible transaction").
+        let (own, held) = {
+            let (mut goals, _) = self.profile_for(member);
+            if let Some(a) = self.agents.get(member) {
+                goals.retain(|g| !a.ended_goals.contains(&g.id));
+            }
             let empty = BeliefStore::default();
             let bs = self.beliefs.get(member).unwrap_or(&empty);
-            self.agents.get(member).and_then(|a| select_goal(a, bs, &goals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class)).unwrap_or(i64::MIN)
+            let own = self.agents.get(member).and_then(|a| select_goal(a, bs, &goals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class)).unwrap_or(i64::MIN);
+            (own, self.agents.get(member).map_or(false, |a| held_goal(a, bs, &goals).is_some()))
         };
-        let accepts = own <= assignment.priority_class;
+        let accepts = !held && own <= assignment.priority_class;
         let Some(point) = self.decision_point.as_mut() else {
-            return if accepts { (true, "ACCEPTED") } else { (false, "HIGHER_PRIORITY") };
+            return if accepts {
+                (true, "ACCEPTED")
+            } else if held {
+                (false, "UNINTERRUPTIBLE")
+            } else {
+                (false, "HIGHER_PRIORITY")
+            };
         };
         use crate::decision::{ASSIGNMENT_ACCEPT, ASSIGNMENT_DECLINE};
         let candidates: Vec<String> = if accepts { vec![ASSIGNMENT_ACCEPT.into(), ASSIGNMENT_DECLINE.into()] } else { vec![ASSIGNMENT_DECLINE.into(), ASSIGNMENT_ACCEPT.into()] };
@@ -1998,6 +2028,7 @@ impl AnimusKernel {
             // Build synthetic subject record with union of active members' capabilities for planning.
             let mut synth = AgentRecord::new(&cid, "collective");
             synth.current_goal = col.active_goal.clone();
+            synth.failed_goal = col.failed_goal.clone();
             for m in &col.members {
                 if let Some(a) = self.agents.get(m).filter(|a| a.lifecycle == AgentLifecycle::Active) {
                     for cap in &a.capabilities {
@@ -2030,6 +2061,16 @@ impl AnimusKernel {
             let goal_provider = goal_provider.to_string();
             let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(&synth, &bs)).collect();
             let reference = select_goal(&synth, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+            // A goal that may not be interrupted holds the collective as it holds an actor (spec 9.2; A5: "the same ...
+            // decision ... interfaces as an individual agent"): no stage is put the choice of another.
+            let held = held_goal(&synth, &bs, &goals).cloned();
+            if let Some(goal) = &held {
+                if let Some(instead) = select_goal_by_score(&synth, &bs, &goals, now, self.cfg.goal_hysteresis).filter(|g| g.id != goal.id) {
+                    let instead = instead.id.clone();
+                    self.record_event(&cid, event::GOAL_HELD, &goal.id, "UNINTERRUPTIBLE");
+                    self.detail_last_event(Value::map([("instead_of", instead.as_str().into())]));
+                }
+            }
             let request = crate::decision::GoalRequest {
                 agent_id: cid.clone(),
                 tick: now,
@@ -2039,7 +2080,7 @@ impl AnimusKernel {
                 relationships: bs.relationships.clone(),
                 beliefs: bs.clone(),
             };
-            let first: Option<GoalDef> = match self.goal_stage(profile.as_ref(), &request) {
+            let first: Option<GoalDef> = if held.is_some() { None } else { match self.goal_stage(profile.as_ref(), &request) {
                 Ok(GoalResult::Selected(id)) => {
                     let found = goals.iter().find(|g| g.id == id).cloned();
                     if found.is_none() {
@@ -2062,9 +2103,10 @@ impl AnimusKernel {
                     self.reject_goal(&cid, profile.as_ref(), reason);
                     None
                 }
-            };
+            } };
             let mut goal_reason = if goal_provider == REFERENCE_PROVIDER { "UTILITY" } else { "PROVIDER" };
             let chosen = match (first, self.decision_point.as_mut()) {
+                _ if held.is_some() => held.clone(),
                 (None, _) => None,
                 (Some(g), None) => Some(g),
                 (Some(g), Some(point)) => {
@@ -2095,6 +2137,7 @@ impl AnimusKernel {
             if col.active_goal.as_deref() != Some(goal.id.as_str()) {
                 if let Some(c) = self.collectives.get_mut(&cid) {
                     c.active_goal = Some(goal.id.clone());
+                    c.failed_goal = None;
                     c.revision += 1;
                 }
                 let named = profile.as_ref().map(|_| goal_provider.as_str());
@@ -2143,6 +2186,7 @@ impl AnimusKernel {
                                 None => Some(plan),
                                 Some(reason) => {
                                     self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), outcome.work);
+                                    self.note_goal_failure(&cid, &goal, Some(reason));
                                     None
                                 }
                             }
@@ -2151,6 +2195,7 @@ impl AnimusKernel {
                             let verdict = crate::motivation::PlanVerdict::of(&Ok(Err(o)));
                             let reason = if request.temporal.is_some() && verdict == crate::motivation::PlanVerdict::ProvenInfeasible { "INFEASIBLE_TEMPORAL" } else { verdict.reason_code() };
                             self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), outcome.work);
+                            self.note_goal_failure(&cid, &goal, Some(reason));
                             None
                         }
                     },
@@ -2185,6 +2230,7 @@ impl AnimusKernel {
                     self.plans.insert(cid.clone(), plan);
                     let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
                     self.record_stage_event(&cid, event::PLAN_GENERATED, &goal.id, reason, named.as_deref(), None);
+                    self.note_goal_failure(&cid, &goal, Some("PLANNED"));
                 }
             }
 
@@ -4145,14 +4191,23 @@ impl AnimusKernel {
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
             let mut awaiting_outcome = self.intents.values().any(|i| i.agent_id == aid && !i.status.is_terminal());
-            // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
-            // took is its intent this turn. It goes on choosing its own goal and revising its own plan below.
-            if !awaiting_outcome && self.work_assignment(&aid) {
-                awaiting_outcome = true;
-            }
             let (mut goals, actions) = self.profile_for(&aid);
             // A goal the world ended for this actor is not its candidate again until the world sets it afresh.
             goals.retain(|g| !self.agents[&aid].ended_goals.contains(&g.id));
+            // The goal that holds the actor until its boundary, when its current goal may not be interrupted (spec 9.2;
+            // `motivation::held_goal`).
+            let held: Option<GoalDef> = {
+                let empty = BeliefStore::default();
+                held_goal(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals).cloned()
+            };
+            // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
+            // took is its intent this turn. It goes on choosing its own goal and revising its own plan below. While a
+            // goal holds the actor, the work waits for the goal's boundary (spec 9.2: "An uninterruptible operation must
+            // finish or reach a declared safe boundary before the next conflicting action begins"; A5.2: "The kernel
+            // must not bypass a recipient's execution constraints").
+            if !awaiting_outcome && held.is_none() && self.work_assignment(&aid) {
+                awaiting_outcome = true;
+            }
             if goals.is_empty() {
                 continue;
             }
@@ -4191,7 +4246,18 @@ impl AnimusKernel {
             // point (D1: it stays in front of both stages).
             let (goal_provider, goal_budget) = profile.as_ref().and_then(|p| p.goal.as_ref()).map_or((REFERENCE_PROVIDER, u64::MAX), |s| (s.provider.as_str(), s.budget));
             let mut goal_reason = "UTILITY";
-            let chosen_goal: Option<GoalDef> = {
+            let chosen_goal: Option<GoalDef> = if let Some(goal) = held.clone() {
+                // A held goal is the goal, and no stage is put the choice of another (addendum A6.4: "Give applicable
+                // hard constraints and interruption rules precedence over scores"): `goal.held` names the goal that the
+                // scores would have taken instead, when there is one.
+                let empty = BeliefStore::default();
+                let instead = select_goal_by_score(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, now, self.cfg.goal_hysteresis).filter(|g| g.id != goal.id).map(|g| g.id.clone());
+                if let Some(instead) = instead {
+                    self.record_event(&aid, event::GOAL_HELD, &goal.id, "UNINTERRUPTIBLE");
+                    self.detail_last_event(Value::map([("instead_of", instead.as_str().into())]));
+                }
+                Some(goal)
+            } else {
                 let a = &self.agents[&aid];
                 let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
                 let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(a, &bs)).collect();
@@ -4285,6 +4351,10 @@ impl AnimusKernel {
             // cancelled first. Standalone, the kernel's own record is the goal and nothing is put anywhere.
             let previous = self.agents.get(&aid).and_then(|a| a.current_goal.clone());
             if previous.as_deref() != Some(goal.id.as_str()) {
+                // A goal taken up has not failed (yet).
+                if let Some(a) = self.agents.get_mut(&aid) {
+                    a.failed_goal = None;
+                }
                 if let Some(pid) = goals_world.as_deref() {
                     if let Some(old) = previous.as_deref().filter(|old| *old != goal.id.as_str()) {
                         self.offer_goal(pid, &aid, false, old, now);
@@ -4358,8 +4428,12 @@ impl AnimusKernel {
                                         self.plans.insert(aid.clone(), plan);
                                         let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
                                         self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                                        self.note_goal_failure(&aid, &goal, Some("PLANNED"));
                                     }
-                                    None => self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "DEADLINE_EXCEEDED", named, work),
+                                    None => {
+                                        self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "DEADLINE_EXCEEDED", named, work);
+                                        self.note_goal_failure(&aid, &goal, Some("DEADLINE_EXCEEDED"));
+                                    }
                                     Some(reason) => self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work),
                                 }
                             }
@@ -4372,6 +4446,7 @@ impl AnimusKernel {
                                     verdict.reason_code()
                                 };
                                 self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work);
+                                self.note_goal_failure(&aid, &goal, Some(reason));
                             }
                         }
                     }
@@ -4422,6 +4497,31 @@ impl AnimusKernel {
             }
         }
         Ok(())
+    }
+
+    /// What the plan stage said of `goal` for `subject` (an actor or a collective) bears on whether the goal holds it
+    /// (`motivation::held_goal`): an uninterruptible goal the search proved no plan reaches (`PROVEN_INFEASIBLE`, and
+    /// within its window `INFEASIBLE_TEMPORAL` or `DEADLINE_EXCEEDED`) has failed, and holds the subject no longer; a
+    /// plan made for it (`PLANNED`) clears that. A search that ran out of budget proves nothing (spec 10.2: "Do not
+    /// report that a goal is impossible unless the search proves that result"), nor does a provider's rejected result.
+    fn note_goal_failure(&mut self, subject: &str, goal: &GoalDef, verdict: Option<&str>) {
+        let failed = match verdict {
+            Some("PROVEN_INFEASIBLE" | "INFEASIBLE_TEMPORAL" | "DEADLINE_EXCEEDED") => !goal.interruptible,
+            Some("PLANNED") => false,
+            _ => return,
+        };
+        let slot = match self.agents.get_mut(subject) {
+            Some(a) => &mut a.failed_goal,
+            None => match self.collectives.get_mut(subject) {
+                Some(c) => &mut c.failed_goal,
+                None => return,
+            },
+        };
+        if failed {
+            *slot = Some(goal.id.clone());
+        } else if slot.as_deref() == Some(goal.id.as_str()) {
+            *slot = None;
+        }
     }
 
     /// Issues the intent for a step an actor is to do now (spec 11.1): its own plan's, or the step of a shared plan
@@ -5478,6 +5578,7 @@ impl Restored {
                 a.world_entity = av.get("world_entity").map(nexus::RecordRef::from_value).transpose()?;
                 a.location = av.get("location").and_then(Value::as_str).map(str::to_string);
                 a.current_goal = av.get("current_goal").and_then(Value::as_str).map(str::to_string);
+                a.failed_goal = av.get("failed_goal").and_then(Value::as_str).map(str::to_string);
                 a.next_decision_tick = av.get("next_decision_tick").and_then(Value::as_int).unwrap_or(0);
                 if let Some(f) = av.get("fidelity").and_then(Value::as_str).and_then(FidelityProfile::parse) {
                     a.fidelity = f;

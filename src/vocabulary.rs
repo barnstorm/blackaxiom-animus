@@ -68,9 +68,11 @@ kernel_events! {
     ROUTINE_OCCURRENCE_CREATED = "routine.occurrence_created", "routine occurrence";
     INTENT_TIMEOUT = "intent.timeout", "intent";
     INTENT_CANCELLED = "intent.cancelled", "intent";
+    INTERRUPTION_DEFERRED = "interruption.deferred", "intent";
     OBSERVATION_BACKLOG = "observation.backlog", "the number of committed events carried";
     DECISION_RECORD_DROPPED = "decision.record_dropped", "decision job";
     GOAL_SELECTED = "goal.selected", "goal";
+    GOAL_HELD = "goal.held", "goal";
     GOAL_REJECTED = "goal.rejected", "decision profile";
     PLAN_GENERATED = "plan.generated", "goal";
     PLAN_GROUNDED = "plan.grounded", "action";
@@ -263,6 +265,15 @@ pub mod message {
     /// through the execution coordinator"), with `intent_id` and `reason`. Handed out once; the executor answers with
     /// the intent's `outcome`.
     pub const CANCEL: &str = "cancel";
+    /// Inbound: urgent work that interrupts an actor's activities in a conflict scope (spec 15: "Interrupt: Request an
+    /// execution safe point or cancellation"; addendum A4.5), with `agent_id`, `conflict_scope` and `cause`. Each
+    /// interruptible activity of the actor in the scope is suspended: an intent no executor has taken is withdrawn, the
+    /// executor of an interruptible one under way is handed a `cancel`, and an uninterruptible one under way runs to its
+    /// outcome (spec 9.2). Refused (`AL_INVALID_STATE`), with nothing changed, when an activity in the scope cannot be
+    /// interrupted.
+    pub const INTERRUPT: &str = "interrupt";
+    pub const CONFLICT_SCOPE: &str = "conflict_scope";
+    pub const CAUSE: &str = "cause";
     pub const EXECUTOR_ID: &str = "executor_id";
     pub const EXECUTION_EPOCH: &str = "execution_epoch";
     pub const AGENT_ID: &str = "agent_id";

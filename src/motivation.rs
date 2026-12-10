@@ -164,8 +164,39 @@ impl GoalDef {
     }
 }
 
-/// Selects the highest-priority eligible goal, applying hysteresis and minimum commitment duration (spec 9.2).
+impl GoalDef {
+    /// The goal's completion predicate (spec 9.2): the subject believes every fact of its desired state, with the value
+    /// it names. A goal with no desired state is met at once (the planner finds it already met).
+    pub fn met(&self, beliefs: &BeliefStore) -> bool {
+        self.desired_state.iter().all(|(k, want)| {
+            k.rsplit_once('.').and_then(|(s, p)| beliefs.beliefs.get(&(s.to_string(), p.to_string()))).map_or(false, |b| b.value != Value::Unknown && &b.value == want)
+        })
+    }
+}
+
+/// The goal that holds `agent` against every other (spec 9.2: a goal's interruption policy; "An uninterruptible
+/// operation must finish or reach a declared safe boundary before the next conflicting action begins"; ORACLE 13: "An
+/// emergency priority shall not override an uninterruptible transaction"): its current goal, when that goal is not
+/// interruptible and has not reached its boundary. The boundary is the first of: the goal is met (its completion
+/// predicate), it is no longer eligible, it is no longer among `goals` (the subject's profile, less what the world
+/// ended), or it failed (`agent.failed_goal`: its plan stage proved that no plan reaches it). An interruptible goal
+/// holds nobody; a goal of a higher priority class or a higher utility does not replace a held one.
+pub fn held_goal<'a>(agent: &AgentRecord, beliefs: &BeliefStore, goals: &'a [GoalDef]) -> Option<&'a GoalDef> {
+    let current = agent.current_goal.as_deref()?;
+    let goal = goals.iter().find(|g| g.id == current)?;
+    let reached = goal.interruptible || agent.failed_goal.as_deref() == Some(current) || !goal.eligible(agent, beliefs) || goal.met(beliefs);
+    (!reached).then_some(goal)
+}
+
+/// Selects the goal (spec 9.2): the goal that holds the agent ([`held_goal`]), and otherwise
+/// [`select_goal_by_score`].
 pub fn select_goal<'a>(agent: &AgentRecord, beliefs: &BeliefStore, goals: &'a [GoalDef], tick: Tick, hysteresis: i64) -> Option<&'a GoalDef> {
+    held_goal(agent, beliefs, goals).or_else(|| select_goal_by_score(agent, beliefs, goals, tick, hysteresis))
+}
+
+/// Selects the highest-priority eligible goal, applying hysteresis and minimum commitment duration (spec 9.2), with no
+/// regard to the current goal's interruption policy: what a held goal holds off.
+pub fn select_goal_by_score<'a>(agent: &AgentRecord, beliefs: &BeliefStore, goals: &'a [GoalDef], tick: Tick, hysteresis: i64) -> Option<&'a GoalDef> {
     let eligible: Vec<&GoalDef> = goals.iter().filter(|g| g.eligible(agent, beliefs)).collect();
     if eligible.is_empty() {
         return None;

@@ -462,6 +462,10 @@ pub struct CollectiveAgent {
     pub failure_policy: CollectiveFailurePolicy,
     /// Currently selected collective goal (A5.1).
     pub active_goal: Option<String>,
+    /// The active goal, when it is uninterruptible and its plan stage proved that no plan reaches it: a failed goal,
+    /// which does not hold the collective against another (spec 9.2; see `motivation::held_goal`). Cleared when a plan
+    /// for it is made or another goal is taken up.
+    pub failed_goal: Option<String>,
     /// Shared plan tasks with per-step assignment progress (A5.3).
     pub shared_plan: Vec<SharedPlanTask>,
     /// Whether assignments are compulsory (requires explicit domain authority, A5.2).
@@ -491,6 +495,7 @@ impl CollectiveAgent {
             assignment_scope: String::new(),
             failure_policy: CollectiveFailurePolicy::Replan,
             active_goal: None,
+            failed_goal: None,
             shared_plan: Vec::new(),
             compulsory: false,
             priority_class: 0,
@@ -526,6 +531,9 @@ impl CollectiveAgent {
         }
         if let Some(ref g) = self.active_goal {
             m.insert("active_goal".into(), g.as_str().into());
+        }
+        if let Some(ref g) = self.failed_goal {
+            m.insert("failed_goal".into(), g.as_str().into());
         }
         if !self.shared_plan.is_empty() {
             m.insert("shared_plan".into(), Value::List(self.shared_plan.iter().map(SharedPlanTask::to_value).collect()));
@@ -566,6 +574,7 @@ impl CollectiveAgent {
                 .and_then(CollectiveFailurePolicy::parse)
                 .unwrap_or(CollectiveFailurePolicy::Replan),
             active_goal: v.get("active_goal").and_then(Value::as_str).map(str::to_string),
+            failed_goal: v.get("failed_goal").and_then(Value::as_str).map(str::to_string),
             shared_plan: v
                 .get("shared_plan")
                 .and_then(Value::as_list)

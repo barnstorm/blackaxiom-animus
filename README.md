@@ -17,7 +17,7 @@ cargo run --release --bin animus -- bench 1000
 
 - **Core Kernel & Lifecycle (`animus::kernel`, `animus::types`)**: Instance lifecycle (`CREATED`, `READY`, `RUNNING`, `PAUSED`, `DRAINING`, `STOPPED`, `FAILED`), 10-step update cycle, authority map rejecting overlapping ownership (`V-004`), `Observation` read-only mode (`V-003`), external clock & strict watermark enforcement (`V-018`), bounded queue backpressure (`V-021`), provider failure isolation (`V-017`), event-gap resynchronization (`V-016`), read-only `KernelInspector`, and `HostAdapter` portability (`V-019`).
 - **Perception, Beliefs & Inference (`animus::beliefs`)**: Strict separation of authoritative world state from agent beliefs (`V-005`), confidence corroboration & conflict reconciliation, expiry/decay, bounded episodic memory, and cycle-safe `InferenceRule` evaluation.
-- **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates with threshold-crossing calculation, utility `GoalDef` selection with hysteresis & minimum commitment, GOAP planning via the kernel's own reference planner, `animus::reference::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
+- **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates with threshold-crossing calculation, utility `GoalDef` selection with hysteresis & minimum commitment and an uninterruptible goal held to its boundary, GOAP planning via the kernel's own reference planner, `animus::reference::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
 - **Reliable Execution & World Provider (`animus::world_provider`, `animus::kernel`)**: `WorldProvider` contract + standalone `ReferenceGraphWorld` with atomic reservations (`V-008`), durable operation journal, idempotent terminal outcomes (`V-009`), timeout reconciliation (`V-010`), and two-phase `TradeCoordinator` with compensation (`V-022`).
 - **Variable Fidelity (`animus::fidelity`)**: `FidelityManager` with hysteresis, pins, 9-step safe transitions (`V-011`), monotonic epoch fencing through NEXUS's `Lease` in a `LeaseManager` (`V-012`), and conserved-quantity `AggregateCohort` contraction/expansion (`V-013`).
 - **Addendum 01 (`animus::agency`, `animus::modules`)**: Persistent `ActivityInstance` with confirmed progress, urgent interrupt/resume without repeating work, recurring `RoutineDef` with idempotent occurrence keys, and both as content (A4.1, A4.4): the actor package's `activities` section (`ActivityDefinition`: the archetypes permitted to carry it out, the capabilities it requires, the goals it serves, the progress units that complete it, its conflict scope, whether it can be interrupted) and `routines` section (`RoutineSpec`: for every actor of an archetype or one named actor, the activity, its interval, first tick, and the units, overlap and scope it overrides), loaded with the rest, validated against the package's goals, archetypes, actors and activities, the required capabilities checked as shared names, and instantiated as one routine per actor named; with definitions loaded an activity must name one its subject may carry out, and an instance cites its definition's goals, `CollectiveAgent` & `AssignmentRecord` with unauthorized/cyclic delegation rejection, bounded idempotent `AdaptationEngine`, `CalibrationFixture` exact-invariant + tolerance checks, `KernelModuleLoader` with cycle rejection, and same-tick provisional `prepare`/`commit`/`abort`.
@@ -225,7 +225,7 @@ Tests: `tests/provisional.rs`, `tests/addendum_01.rs`.
 
 ## Messages through the C ABI (`src/abi.rs`)
 
-`al_receive` takes three kinds of message, told apart by `type`; anything else is `AL_UNSUPPORTED`.
+`al_receive` takes four kinds of message, told apart by `type`; anything else is `AL_UNSUPPORTED`.
 
 - `agent.create`: creates an actor; `al_poll` then returns `agent.created`.
 - `observation`: one observation for one recipient (`recipient`, `subject`, `predicate`, `value`, and optionally
@@ -235,14 +235,47 @@ Tests: `tests/provisional.rs`, `tests/addendum_01.rs`.
   `completion_tick` and `reason_code`; optionally `effects`, `event_refs`). With `executor_id` and
   `execution_epoch` the reporter is checked against the actor's lease, and one that does not hold it is
   `AL_CONFLICT`. An unknown intent is `AL_NOT_FOUND`. The same outcome again changes nothing.
+- `interrupt`: urgent work (`agent_id`, `conflict_scope`, `cause`; specification 15, addendum A4.5). The actor's
+  activities in the scope are suspended: an intent of theirs that no executor has taken is withdrawn, the executor of
+  an interruptible one under way is asked to stop it, and an action under way whose definition is not interruptible
+  runs to its outcome (see "Interruption" below). An activity in the scope that cannot be interrupted refuses the
+  whole message with `AL_INVALID_STATE` and nothing changed; a missing field is `AL_INVALID_ARGUMENT`, an unknown
+  actor `AL_NOT_FOUND`.
 
 `al_step` puts each intent it dispatched on the outbound queue once, as an `intent` message in the fields of the
-intent envelope (specification 11.1) with its `executor_id`; `al_poll` returns them in order.
+intent envelope (specification 11.1) with its `executor_id`, and each stop asked of an executor once, as a `cancel`
+message (`intent_id`, `reason`); `al_poll` returns them in order.
 
 The ABI has no message that carries content: a host that uses only the C ABI cannot give the kernel goals or
 actions.
 
 Tests: `tests/abi.rs`.
+
+## Interruption (`src/motivation.rs`, `src/kernel.rs`)
+
+A goal's and an action's `interruptible` (specification 9.2: "A critical interruption must cancel or suspend only
+actions that permit interruption. An uninterruptible operation must finish or reach a declared safe boundary before
+the next conflicting action begins"). Both default to `true`, which behaves as before.
+
+- **A goal** that is not interruptible holds its subject, an actor or a collective, from the moment it is taken up
+  until its boundary: it is met (the subject believes its desired state), it is no longer eligible, it is no longer
+  among the subject's goals (the world ended it, or the profile no longer offers it), or it failed (its plan stage
+  proved that no plan reaches it: `PROVEN_INFEASIBLE`, or within its window `INFEASIBLE_TEMPORAL` or
+  `DEADLINE_EXCEEDED`; a spent search budget proves nothing). While it holds, no goal of a higher priority class or a
+  higher utility replaces it: the goal stage is not run, so neither its provider nor the decision point is put the
+  choice (addendum A6.4: "Give applicable hard constraints and interruption rules precedence over scores"), and
+  `goal.held` (`UNINTERRUPTIBLE`, with `instead_of` in its detail) names the goal the scores would have taken. The
+  decision point still chooses the next action. An assignment the member may decline is declined (`UNINTERRUPTIBLE`)
+  whatever its priority, and the step of one it accepted (a compulsory one) waits for the boundary. The failure is
+  kept on the subject's record (`AgentRecord::failed_goal`, `CollectiveAgent::failed_goal`), saved with it, and
+  cleared when a plan for the goal is made or another goal is taken up. `motivation::held_goal` is the rule;
+  `select_goal` applies it before `select_goal_by_score`.
+- **An action** that is not interruptible, once an executor has taken it, is not asked to stop by urgent work
+  (`interrupt_for_urgent`, the `interrupt` message): it runs to its outcome, which counts as the activity's progress,
+  and the activity waits for it, suspending; `interruption.deferred` (`UNINTERRUPTIBLE`) names it. One no executor has
+  taken has not begun and is withdrawn as any other. Nothing else the actor would send goes out while it runs.
+
+Tests: `tests/interruptible.rs`.
 
 ## Shared vocabulary (`src/vocabulary.rs`)
 
