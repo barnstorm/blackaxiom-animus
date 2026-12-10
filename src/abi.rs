@@ -1,8 +1,9 @@
 //! Native C ABI implementing `include/animus_sdk.h` (spec 16, V-020).
 //! Panics never cross the boundary; buffers are allocated by the library and freed with `al_buffer_free`.
 
+use crate::beliefs::Observation;
 use crate::kernel::{AnimusKernel, KernelConfig};
-use crate::types::AgentRecord;
+use crate::types::{ActionOutcome, AgentRecord};
 use crate::vocabulary::message;
 use nexus::{json, ErrorCode, NexusError, Result, Value};
 use std::collections::VecDeque;
@@ -68,7 +69,9 @@ fn err_status(e: &NexusError) -> AlStatus {
         ErrorCode::InvalidSchema => AL_INVALID_ARGUMENT,
         ErrorCode::InvalidTransition => AL_INVALID_STATE,
         ErrorCode::Unsupported | ErrorCode::MissingCapability => AL_UNSUPPORTED,
-        ErrorCode::DuplicateConflict | ErrorCode::RevisionConflict => AL_CONFLICT,
+        // A report from an executor that does not hold the actor's lease conflicts with the one that does (spec
+        // 12.2: "Reject stale executor commands with an old epoch").
+        ErrorCode::DuplicateConflict | ErrorCode::RevisionConflict | ErrorCode::NotAuthorised => AL_CONFLICT,
         ErrorCode::UnknownReference => AL_NOT_FOUND,
         ErrorCode::WorkLimitReached => AL_BUDGET_EXHAUSTED,
         _ => AL_INTERNAL_ERROR,
@@ -172,8 +175,20 @@ pub unsafe extern "C" fn al_step(i: *mut AlInstance, target_tick: i64, work_budg
     if i.is_null() {
         return AL_INVALID_ARGUMENT;
     }
-    match catch_unwind(AssertUnwindSafe(|| (*i).kernel.step(target_tick, work_budget as usize))) {
-        Ok(Ok(_)) => AL_OK,
+    match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        (*i).kernel.step(target_tick, work_budget as usize)?;
+        // What the step dispatched leaves as executor intents (spec 16: "`al_poll` returns outbound provider
+        // queries, commands, executor intents, and notifications"), each handed out once.
+        for intent in (*i).kernel.take_dispatched() {
+            let mut m = intent.to_value();
+            if let Value::Map(fields) = &mut m {
+                fields.insert(message::TYPE.into(), message::INTENT.into());
+            }
+            (*i).outbox.push_back(json::encode(&m));
+        }
+        Ok(())
+    })) {
+        Ok(Ok(())) => AL_OK,
         Ok(Err(e)) => err_status(&e),
         Err(_) => AL_INTERNAL_ERROR,
     }
@@ -188,9 +203,9 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
         Ok(b) => b,
         Err(c) => return c,
     };
-    match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<AlStatus> {
         let v = json::parse_bytes(bytes)?;
-        let mtype = nexus::message::req_str(&v, "type")?;
+        let mtype = nexus::message::req_str(&v, message::TYPE)?;
         if mtype == message::AGENT_CREATE {
             let id = nexus::message::req_str(&v, message::AGENT_ID)?;
             let arch = v.get(message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
@@ -202,11 +217,34 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
                 .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
             (*i).kernel.create_agent(record)?;
-            (*i).outbox.push_back(json::encode(&Value::map([("type", message::AGENT_CREATED.into()), (message::AGENT_ID, id.as_str().into())])));
+            (*i).outbox.push_back(json::encode(&Value::map([(message::TYPE, message::AGENT_CREATED.into()), (message::AGENT_ID, id.as_str().into())])));
+        } else if mtype == message::OBSERVATION {
+            // An inbound event (spec 16): one observation for one recipient, queued for the next step.
+            let obs = Observation::from_value(&v).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "an observation names its recipient, subject and predicate"))?;
+            let kernel = &mut (*i).kernel;
+            if !kernel.agents.contains_key(&obs.recipient) && !kernel.collectives.contains_key(&obs.recipient) {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown recipient {}", obs.recipient)));
+            }
+            // A full queue is the one refusal the header has its own status for.
+            if let Err(e) = kernel.push_observation(obs) {
+                return if e.code == ErrorCode::WorkLimitReached { Ok(AL_BACKPRESSURE) } else { Err(e) };
+            }
+        } else if mtype == message::OUTCOME {
+            // The response to an executor intent (spec 16). An executor that says who it is is checked against
+            // the actor's lease; one that does not is taken as the executor the intent went to.
+            let outcome = ActionOutcome::from_value(&v)?;
+            match (v.get(message::EXECUTOR_ID).and_then(Value::as_str), v.get(message::EXECUTION_EPOCH).and_then(Value::as_int)) {
+                (Some(executor), Some(epoch)) if epoch >= 0 => (*i).kernel.apply_outcome_from(outcome, executor, epoch as u64)?,
+                (None, None) => (*i).kernel.apply_outcome(outcome)?,
+                _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "an outcome names its executor and its epoch together")),
+            };
+        } else {
+            // Nothing is accepted and dropped.
+            return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, observation and outcome; not {mtype}")));
         }
-        Ok(())
+        Ok(AL_OK)
     })) {
-        Ok(Ok(())) => AL_OK,
+        Ok(Ok(status)) => status,
         Ok(Err(e)) => err_status(&e),
         Err(_) => AL_INTERNAL_ERROR,
     }

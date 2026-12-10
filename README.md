@@ -199,6 +199,27 @@ Tests: `tests/life.rs`.
 
 Tests: `tests/journal.rs`.
 
+## Messages through the C ABI (`src/abi.rs`)
+
+`al_receive` takes three kinds of message, told apart by `type`; anything else is `AL_UNSUPPORTED`.
+
+- `agent.create`: creates an actor; `al_poll` then returns `agent.created`.
+- `observation`: one observation for one recipient (`recipient`, `subject`, `predicate`, `value`, and optionally
+  `tick`, `source`, `confidence`, `expiry_tick`, `evidence`). It is a belief after the next step. A full queue
+  answers `AL_BACKPRESSURE` and a recipient the kernel does not hold `AL_NOT_FOUND`.
+- `outcome`: an executor's report on an intent (`intent_id`, `outcome_id`, `status`; a terminal one also
+  `completion_tick` and `reason_code`; optionally `effects`, `event_refs`). With `executor_id` and
+  `execution_epoch` the reporter is checked against the actor's lease, and one that does not hold it is
+  `AL_CONFLICT`. An unknown intent is `AL_NOT_FOUND`. The same outcome again changes nothing.
+
+`al_step` puts each intent it dispatched on the outbound queue once, as an `intent` message in the fields of the
+intent envelope (specification 11.1) with its `executor_id`; `al_poll` returns them in order.
+
+The ABI has no message that carries content: a host that uses only the C ABI cannot give the kernel goals or
+actions.
+
+Tests: `tests/abi.rs`.
+
 ## Shared vocabulary (`src/vocabulary.rs`)
 
 The names ANIMUS shares with the world, the narrative and the host are symbols in a `nexus::Vocabulary` (NEXUS

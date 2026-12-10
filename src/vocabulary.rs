@@ -238,9 +238,25 @@ pub mod world {
 }
 
 /// The messages of the C ABI (spec 16): what `al_receive` accepts and what `al_poll` then returns.
+///
+/// `agent.create` and `agent.created` are an action and an event of the shared vocabulary. The other three are
+/// the kinds of message the specification itself names: an inbound event is an `observation`, an executor is
+/// handed an `intent` (the envelope of spec 11.1, as the journal writes it) and answers with an `outcome` (spec
+/// 11.2). They name the form of a message, not something that exists or happens in a game, and are no symbols.
 pub mod message {
+    /// The field of every message that says which kind it is.
+    pub const TYPE: &str = "type";
     pub const AGENT_CREATE: &str = "agent.create";
     pub const AGENT_CREATED: &str = "agent.created";
+    /// Inbound: one observation for one recipient, in the fields `Observation::to_value` writes.
+    pub const OBSERVATION: &str = "observation";
+    /// Outbound: an intent for its executor, in the fields `ActionIntent::to_value` writes. Handed out once.
+    pub const INTENT: &str = "intent";
+    /// Inbound: an executor's report on an intent, in the fields `ActionOutcome::to_value` writes, with the
+    /// reporter's `executor_id` and `execution_epoch` when it says who it is.
+    pub const OUTCOME: &str = "outcome";
+    pub const EXECUTOR_ID: &str = "executor_id";
+    pub const EXECUTION_EPOCH: &str = "execution_epoch";
     pub const AGENT_ID: &str = "agent_id";
     pub const ARCHETYPE: &str = "archetype";
     pub const OBSERVER_POLICIES: &str = "observer_policies";
@@ -256,8 +272,9 @@ fn field(name: &str, kind: &str) -> Value {
 /// Every name the kernel itself defines and that content, a host or another part may use, owned by
 /// [`VOCABULARY_OWNER`] at [`VOCABULARY_VERSION`].
 ///
-/// - `event`: the types the kernel logs, and the one message `al_poll` returns.
-/// - `action`: the one message `al_receive` acts on.
+/// - `event`: the types the kernel logs, and `agent.created`, which `al_poll` returns.
+/// - `action`: `agent.create`, which `al_receive` acts on, and the four messages of a negotiation. (The C ABI's
+///   `observation`, `intent` and `outcome` are kinds of message, not symbols: see [`message`].)
 /// - `predicate`: where the agent is; what the kernel's own sensors teach (the reference `open` sensor, the three
 ///   an opportunity is described by, and the five a place is described by); and the estimate of a route to a
 ///   place, which a query teaches. A predicate taught by a sensor and by a query has one definition saying both.

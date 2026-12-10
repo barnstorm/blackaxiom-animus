@@ -1,6 +1,7 @@
 //! Core ANIMUS data types: deployment modes, lifecycle states, agents, intents, outcomes, and fidelity (spec 2-5, 7, 11, 12).
 
-use nexus::{RecordRef, Tick, Value};
+use nexus::message::{req_int, req_str};
+use nexus::{ErrorCode, NexusError, RecordRef, Result, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -315,4 +316,42 @@ pub struct ActionOutcome {
     pub effects: Value,
     pub event_refs: Vec<String>,
     pub reason_code: String,
+}
+
+impl ActionOutcome {
+    /// The outcome as a message carries it (spec 11.2: "A terminal outcome must include the intent identifier,
+    /// status, completion tick, actual effects or committed event references, consumed resources, and reason
+    /// code"). What an executor consumed is among the effects it reports.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("intent_id", self.intent_id.as_str().into()),
+            ("outcome_id", self.outcome_id.as_str().into()),
+            ("status", self.status.as_str().into()),
+            ("completion_tick", self.completion_tick.into()),
+            ("effects", self.effects.clone()),
+            ("event_refs", Value::List(self.event_refs.iter().map(|s| s.as_str().into()).collect())),
+            ("reason_code", self.reason_code.as_str().into()),
+        ])
+    }
+
+    /// Reads an outcome. The intent, the outcome's own id and a known status are required of every one; a
+    /// terminal one must also say when it completed and why. Effects and event references may be left out.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let status_name = req_str(v, "status")?;
+        let status = IntentStatus::parse(&status_name).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("unknown intent status {status_name:?}")))?;
+        let (completion_tick, reason_code) = if status.is_terminal() {
+            (req_int(v, "completion_tick")?, req_str(v, "reason_code")?)
+        } else {
+            (v.get("completion_tick").and_then(Value::as_int).unwrap_or(0), v.get("reason_code").and_then(Value::as_str).unwrap_or("").to_string())
+        };
+        Ok(ActionOutcome {
+            intent_id: req_str(v, "intent_id")?,
+            outcome_id: req_str(v, "outcome_id")?,
+            status,
+            completion_tick,
+            effects: v.get("effects").cloned().unwrap_or(Value::Null),
+            event_refs: v.get("event_refs").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            reason_code,
+        })
+    }
 }
