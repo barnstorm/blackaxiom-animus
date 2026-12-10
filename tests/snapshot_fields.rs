@@ -12,7 +12,12 @@
 //! goal_refs, commitment_refs, active_intent_ids, reservation_refs and interruption_cause; ActionIntent
 //! expected_revisions and reservations; the content block (package id, version and hash); the configuration hash;
 //! and the guards on next_intent_seq and next_assignment_seq. nexus_receipts came in with schema 1, late
-//! (tests/snapshot.rs). fidelity.transitions is history, not state (spec 12.2 step 9 publishes each transition as a
+//! (tests/snapshot.rs). Added under schema 2 without a version change, each written only when it is set, so a save
+//! made before them loads with none: the reservations block (active_reservations as NEXUS 13 states each one, with
+//! the world that granted it; resource_capacities; scope_capacities; next_reservation_seq, guarded like the other
+//! counters) and the temporal block (goal_temporal_constraints, agent_goal_temporal_constraints), both in the
+//! hashed state (tests/reservations.rs runs a restored kernel on beside the saved one); and a shared plan step's
+//! intent_id (tests/collective_lifecycle.rs). fidelity.transitions is history, not state (spec 12.2 step 9 publishes each transition as a
 //! kernel event, and nothing reads the list back): its count left the hashed state, so a restored kernel's state hash
 //! equals the saved one after a transition. Still not carried, by ruling or by class: the decision journal (spec 19
 //! diagnostics; its place in a snapshot is Bill's ruling, task 563); InstanceState (the lifecycle of this instance:
@@ -21,7 +26,8 @@
 
 use animus::beliefs::Observation;
 use animus::content::AgentPackage;
-use animus::kernel::{AnimusKernel, KernelConfig};
+use animus::kernel::{AnimusKernel, HeldReservation, KernelConfig};
+use animus::motivation::TemporalConstraint;
 use animus::types::{ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, FidelityProfile, IntentStatus};
 use animus::world_provider::{ProviderInfo, WorldProvider, WorldSnapshot};
 use animus::{ActivityStatus, AdaptationRule, AggregateCohort, AssignmentRecord, AssignmentStatus, CollectiveAgent, CollectiveDef, DEFAULT_EXECUTOR};
@@ -310,6 +316,20 @@ fn fixture() -> AnimusKernel {
     k.step(4, 100).unwrap();
     assert_eq!((k.deferred_events(), k.deferred_observations()), (1, 1), "work is carried: {} events, {} observations", k.deferred_events(), k.deferred_observations());
     assert_eq!(k.assignments.len(), 7, "three revoked, three new, one by hand");
+    // Reservations (spec 17): limits of the kernel's own, one held for the intent an executor has, the temporal
+    // constraints of a goal and of one agent's goal.
+    k.resource_capacities.insert("market.food".into(), 3);
+    k.scope_capacities.insert("harvest".into(), 2);
+    k.active_reservations.insert(
+        "fields/res.6".into(),
+        HeldReservation {
+            reservation: nexus::Reservation { reservation_id: "fields/res.6".into(), intent_id: "intent:hand".into(), owner: "agent:5".into(), resource: "market.food".into(), quantity: 1, expiry_tick: Some(30), lease_epoch: 2 },
+            provider: Some("prov:a".into()),
+        },
+    );
+    k.next_reservation_seq = 7;
+    k.set_goal_temporal("acquire_food", TemporalConstraint { earliest_tick: Some(2), deadline_tick: Some(90) });
+    k.set_agent_goal_temporal("agent:1", "acquire_food", TemporalConstraint { earliest_tick: None, deadline_tick: Some(70) });
     // A cooldown, the counter past every id it holds, and observation demand.
     k.collective_cooldowns.insert(("guild:1".into(), "field:2".into()), 9);
     k.next_assignment_seq = 8;
@@ -346,6 +366,12 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     assert_eq!(r.intents, k.intents, "intents: expected_revisions and reservations included");
     assert_eq!(r.fidelity.leases.current("agent:5"), k.fidelity.leases.current("agent:5"), "execution epochs");
     assert_eq!(r.fidelity.cohorts, k.fidelity.cohorts, "the cohort ledger");
+    assert_eq!(r.active_reservations, k.active_reservations, "reservations, each with its intent, owner, quantity, expiry, lease epoch and granting world");
+    assert_eq!(r.active_reservations.len(), 1);
+    assert_eq!(r.next_reservation_seq, 7, "the counter its reservation ids come from");
+    assert_eq!((&r.resource_capacities, &r.scope_capacities), (&k.resource_capacities, &k.scope_capacities));
+    assert_eq!((&r.goal_temporal_constraints, &r.agent_goal_temporal_constraints), (&k.goal_temporal_constraints, &k.agent_goal_temporal_constraints));
+    assert_eq!((r.goal_temporal_constraints.len(), r.agent_goal_temporal_constraints.len()), (1, 1));
     assert_eq!(r.adaptation.estimates, k.adaptation.estimates);
     assert_eq!(r.adaptation.applied_keys, k.adaptation.applied_keys);
     assert_eq!(r.assignments, k.assignments);

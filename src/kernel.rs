@@ -289,6 +289,29 @@ fn may_see(ev: &nexus::Event, agent_id: &str, agent: &AgentRecord) -> bool {
 /// composition profile): no provider of the kernel's own, so the put is returned as an intent for B3.
 pub const CONTRACT_WORLD: &str = "contract:world";
 
+/// One reservation the kernel holds for an intent or a proposal: the request as NEXUS 13 states it ("Include
+/// reservation ID, intent, owner, quantity, expiry, and lease epoch") and who granted it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldReservation {
+    pub reservation: nexus::Reservation,
+    /// The world that granted it; `None` when the kernel's own capacities did.
+    pub provider: Option<String>,
+}
+
+impl HeldReservation {
+    pub fn to_value(&self) -> Value {
+        let mut v = self.reservation.to_value();
+        if let (Some(p), Value::Map(m)) = (&self.provider, &mut v) {
+            m.insert("provider".into(), p.as_str().into());
+        }
+        v
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        Some(HeldReservation { reservation: nexus::Reservation::from_value(v).ok()?, provider: v.get("provider").and_then(Value::as_str).map(str::to_string) })
+    }
+}
+
 /// Default ticks before an agent retries an action that failed on the same targets.
 pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
 
@@ -377,7 +400,7 @@ struct CycleState {
     agent_goal_temporal_constraints: BTreeMap<(String, String), crate::motivation::TemporalConstraint>,
     resource_capacities: BTreeMap<String, usize>,
     scope_capacities: BTreeMap<String, usize>,
-    active_reservations: BTreeMap<String, Vec<(String, String)>>,
+    active_reservations: BTreeMap<String, HeldReservation>,
     next_reservation_seq: u64,
     negotiations: crate::agency::NegotiationLedger,
 }
@@ -583,13 +606,15 @@ pub struct AnimusKernel {
     pub goal_temporal_constraints: BTreeMap<String, crate::motivation::TemporalConstraint>,
     /// Optional per-agent overrides of goal temporal constraints (AN-06).
     pub agent_goal_temporal_constraints: BTreeMap<(String, String), crate::motivation::TemporalConstraint>,
-    /// Shared resource concurrency capacities (`resource_key -> max concurrent holders`, AN-06.T3).
+    /// Shared resource concurrency capacities (`resource_key -> max concurrent holders`, AN-06.T3): the limit
+    /// when the kernel runs alone. A world that takes reservations is the authority instead (NEXUS 13).
     pub resource_capacities: BTreeMap<String, usize>,
     /// Execution conflict-scope concurrency capacities (`conflict_scope -> max concurrent active activities`, AN-06.T3).
     pub scope_capacities: BTreeMap<String, usize>,
-    /// Active reservations held per resource key: `resource_key -> Vec<(owner_ref, reservation_id)>`.
-    pub active_reservations: BTreeMap<String, Vec<(String, String)>>,
-    next_reservation_seq: u64,
+    /// The reservations held for open intents and proposals, by reservation id.
+    pub active_reservations: BTreeMap<String, HeldReservation>,
+    /// The number the next reservation id takes (`<instance>/res.<n>`); ids are never reused (spec 7.2).
+    pub next_reservation_seq: u64,
     /// Persistent counterparty negotiation ledger (AN-07).
     pub negotiations: crate::agency::NegotiationLedger,
 }
@@ -697,7 +722,7 @@ impl AnimusKernel {
         let _ = self.agent(&proposal.proposer_id)?;
         let _ = self.agent(&proposal.counterparty_id)?;
         if !proposal.required_reservations.is_empty() {
-            let refs = self.acquire_reservations(&proposal.proposal_id, &proposal.required_reservations, &Value::Null)?;
+            let refs = self.acquire_reservations(&proposal.proposal_id, &proposal.proposer_id, &proposal.required_reservations, &Value::Null, proposal.expires_tick)?;
             proposal.reservation_refs = refs;
         }
         let id = proposal.proposal_id.clone();
@@ -1005,9 +1030,24 @@ impl AnimusKernel {
         self.record_event(agent_id, event::TEMPORAL_CHANGED, agent_id, "DELAY_REPORTED");
     }
 
-    /// Atomically acquires required resource reservations in stable sorted order (spec 11.3, AN-06.T3).
-    /// Rolls back all reservations in the bundle if any resource exceeds its configured capacity.
-    pub(crate) fn acquire_reservations(&mut self, owner_ref: &str, resources: &[String], params: &Value) -> Result<Vec<String>> {
+    /// The world reservations are asked of (NEXUS 13: "Reserve resources at their authoritative owner"): the first
+    /// registered provider, in id order, that takes them. `None`: the kernel's own capacities decide.
+    fn reservation_world(&self) -> Option<String> {
+        self.providers.iter().find(|(id, p)| !self.failed_providers.contains(*id) && p.takes_reservations()).map(|(id, _)| id.clone())
+    }
+
+    /// The reservations held on `resource`.
+    pub fn reservations_on(&self, resource: &str) -> Vec<&HeldReservation> {
+        self.active_reservations.values().filter(|h| h.reservation.resource == resource).collect()
+    }
+
+    /// Acquires the reservations `owner_ref` (an intent or a proposal) requires, for `agent`, as one bundle in stable
+    /// resource order (spec 11.3; NEXUS 13: "Use stable resource order or an atomic bundle. Include reservation
+    /// ID, intent, owner, quantity, expiry, and lease epoch"). With a world that takes reservations registered,
+    /// each is asked of that world through the provider contract, and what was granted is given back when a later
+    /// one of the bundle is refused. Alone, the kernel's own capacities are checked for the whole bundle before
+    /// any is held. Returns the reservation ids, in the order acquired.
+    pub(crate) fn acquire_reservations(&mut self, owner_ref: &str, agent: &str, resources: &[String], params: &Value, expiry_tick: Option<Tick>) -> Result<Vec<String>> {
         let mut resolved: Vec<String> = resources
             .iter()
             .map(|r| {
@@ -1025,34 +1065,61 @@ impl AnimusKernel {
         resolved.sort();
         resolved.dedup();
 
-        // Check all capacities before committing any reservation (atomic bundle, spec 11.3).
-        for res in &resolved {
-            if let Some(&cap) = self.resource_capacities.get(res) {
-                let held = self.active_reservations.get(res).map_or(0, Vec::len);
-                if held >= cap {
-                    return Err(NexusError::new(
-                        ErrorCode::WorkLimitReached,
-                        format!("resource {res} is at capacity {cap}"),
-                    ));
+        let world = self.reservation_world();
+        if world.is_none() {
+            // Check all capacities before holding any reservation (atomic bundle, spec 11.3).
+            for res in &resolved {
+                if let Some(&cap) = self.resource_capacities.get(res) {
+                    let held = self.reservations_on(res).len();
+                    if held >= cap {
+                        return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("resource {res} is at capacity {cap}")));
+                    }
                 }
             }
         }
-        let mut ids = Vec::with_capacity(resolved.len());
+        let lease_epoch = self.fidelity.leases.current(agent).map_or(1, |l| l.epoch);
+        let mut ids: Vec<String> = Vec::with_capacity(resolved.len());
         for res in resolved {
-            let rid = format!("res.{}", self.next_reservation_seq);
+            let rid = format!("{}/res.{}", self.cfg.instance_id, self.next_reservation_seq);
             self.next_reservation_seq += 1;
-            self.active_reservations.entry(res).or_default().push((owner_ref.to_string(), rid.clone()));
+            let reservation = nexus::Reservation { reservation_id: rid.clone(), intent_id: owner_ref.to_string(), owner: agent.to_string(), resource: res, quantity: 1, expiry_tick, lease_epoch };
+            if let Some(pid) = world.as_deref() {
+                let granted = match self.ask_provider(pid).and_then(|p| p.acquire_reservation(&reservation)) {
+                    Ok(receipt) if !matches!(receipt.status, Status::Rejected | Status::Failed) => Ok(()),
+                    Ok(receipt) => Err(NexusError::new(receipt.code.unwrap_or(ErrorCode::InsufficientResource), receipt.message)),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = granted {
+                    // The bundle is all or nothing: what the world granted of it goes back.
+                    for id in ids {
+                        self.release_reservation(&id);
+                    }
+                    return Err(e);
+                }
+            }
+            self.active_reservations.insert(rid.clone(), HeldReservation { reservation, provider: world.clone() });
             ids.push(rid);
         }
         Ok(ids)
     }
 
-    /// Releases all reservations held by `owner_ref` (intent, activity, or proposal).
-    pub fn release_reservations_for(&mut self, owner_ref: &str) {
-        for holders in self.active_reservations.values_mut() {
-            holders.retain(|(owner, _)| owner != owner_ref);
+    /// Gives one reservation back: to the world that granted it, under the lease epoch that acquired it, and out
+    /// of the kernel's record.
+    fn release_reservation(&mut self, reservation_id: &str) {
+        let Some(held) = self.active_reservations.remove(reservation_id) else { return };
+        if let Some(pid) = held.provider.as_deref() {
+            if let Ok(provider) = self.ask_provider(pid) {
+                let _ = provider.release_reservation(reservation_id, held.reservation.lease_epoch);
+            }
         }
-        self.active_reservations.retain(|_, v| !v.is_empty());
+    }
+
+    /// Releases all reservations held for `owner_ref` (an intent or a proposal).
+    pub fn release_reservations_for(&mut self, owner_ref: &str) {
+        let ids: Vec<String> = self.active_reservations.iter().filter(|(_, h)| h.reservation.intent_id == owner_ref).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.release_reservation(&id);
+        }
     }
 
     // ---------------------------------------------------------------- Addendum 01: Activities & Routines (A4)
@@ -1656,6 +1723,12 @@ impl AnimusKernel {
         }
         if let Some((id, state)) = self.provisional_backup.take() {
             if id == tx_id {
+                // What the aborted cycle acquired from a world goes back to it: the kernel's record of it is about
+                // to be undone, and the world's would otherwise outlive it.
+                let acquired: Vec<String> = self.active_reservations.keys().filter(|id| !state.active_reservations.contains_key(*id)).cloned().collect();
+                for id in acquired {
+                    self.release_reservation(&id);
+                }
                 state.restore(self);
             }
         }
@@ -3431,9 +3504,11 @@ impl AnimusKernel {
         let epoch = self.fidelity.leases.current(aid).map_or(1, |l| l.epoch);
         let seq = self.next_intent_seq;
         let intent_id = format!("intent.{seq}");
-        // Spec 10.1, 11.3, AN-06.T3: acquire required reservations in stable order before dispatching.
+        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
+        // Spec 10.1, 11.3, AN-06.T3: acquire required reservations in stable order before dispatching. Each lasts
+        // as long as the intent may.
         let reservations = if let Some(req_res) = action_def.as_ref().map(|a| &a.required_reservations).filter(|r| !r.is_empty()) {
-            match self.acquire_reservations(&intent_id, req_res, &parameters) {
+            match self.acquire_reservations(&intent_id, aid, req_res, &parameters, deadline_tick) {
                 Ok(ids) => ids,
                 Err(_) => {
                     self.record_event(aid, event::RESERVATION_CONFLICT, &action_id, "RESOURCE_BUSY");
@@ -3444,7 +3519,6 @@ impl AnimusKernel {
             Vec::new()
         };
         self.next_intent_seq += 1;
-        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
         let intent = ActionIntent {
             intent_id: intent_id.clone(),
             agent_id: aid.to_string(),
@@ -3796,6 +3870,33 @@ impl AnimusKernel {
             if !self.negotiations.is_empty() {
                 m.insert("negotiations".into(), self.negotiations.to_value());
             }
+            // Spec 17: "A kernel snapshot must contain ... reservations". What is held, the limits the kernel was
+            // given and the counter its reservation ids come from; and the temporal constraints plans are checked
+            // against (AN-06).
+            if !self.active_reservations.is_empty() || !self.resource_capacities.is_empty() || !self.scope_capacities.is_empty() || self.next_reservation_seq != 1 {
+                let capacities = |c: &BTreeMap<String, usize>| Value::Map(c.iter().map(|(k, n)| (k.clone(), Value::Int(*n as i64))).collect());
+                m.insert(
+                    "reservations".into(),
+                    Value::map([
+                        ("held", Value::List(self.active_reservations.values().map(HeldReservation::to_value).collect())),
+                        ("resource_capacities", capacities(&self.resource_capacities)),
+                        ("scope_capacities", capacities(&self.scope_capacities)),
+                        ("next_seq", (self.next_reservation_seq as i64).into()),
+                    ]),
+                );
+            }
+            if !self.goal_temporal_constraints.is_empty() || !self.agent_goal_temporal_constraints.is_empty() {
+                m.insert(
+                    "temporal".into(),
+                    Value::map([
+                        ("goals", Value::Map(self.goal_temporal_constraints.iter().map(|(g, c)| (g.clone(), c.to_value())).collect())),
+                        (
+                            "agents",
+                            Value::List(self.agent_goal_temporal_constraints.iter().map(|((a, g), c)| Value::map([("agent", a.as_str().into()), ("goal", g.as_str().into()), ("constraint", c.to_value())])).collect()),
+                        ),
+                    ]),
+                );
+            }
             if !self.adaptation.estimates.is_empty() || !self.adaptation.applied_keys.is_empty() {
                 m.insert(
                     "adaptation".into(),
@@ -4016,6 +4117,10 @@ struct Restored {
     collectives: BTreeMap<String, CollectiveAgent>,
     /// The negotiation ledger (AN-07).
     negotiations: crate::agency::NegotiationLedger,
+    /// What the kernel holds reserved, its capacities and its reservation counter (spec 17).
+    reservations: (BTreeMap<String, HeldReservation>, BTreeMap<String, usize>, BTreeMap<String, usize>, u64),
+    /// The temporal constraints, per goal and per agent and goal (AN-06).
+    temporal: (BTreeMap<String, crate::motivation::TemporalConstraint>, BTreeMap<(String, String), crate::motivation::TemporalConstraint>),
     /// The adaptation estimates and applied keys (A8); the rules are content and stay the kernel's own.
     adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>),
     /// The authority map (spec 17): scope -> owner.
@@ -4205,6 +4310,27 @@ impl Restored {
             .get("negotiations")
             .map(crate::agency::NegotiationLedger::from_value)
             .unwrap_or_default();
+        let reserved = st.get("reservations").unwrap_or(&Value::Null);
+        let held: BTreeMap<String, HeldReservation> =
+            reserved.get("held").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(HeldReservation::from_value).map(|h| (h.reservation.reservation_id.clone(), h)).collect();
+        let capacities = |key: &str| -> BTreeMap<String, usize> {
+            reserved.get(key).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, n)| n.as_int().map(|n| (k.clone(), n.max(0) as usize))).collect()).unwrap_or_default()
+        };
+        // Reservation ids are never reused (spec 7.2): the counter is past every id the snapshot holds.
+        let highest = held.keys().filter_map(|id| id.rsplit_once("res.").and_then(|(_, n)| n.parse::<u64>().ok())).max();
+        let saved_seq = reserved.get("next_seq").and_then(Value::as_int).unwrap_or(1).max(1) as u64;
+        let reservations = (held, capacities("resource_capacities"), capacities("scope_capacities"), highest.map_or(saved_seq, |h| saved_seq.max(h.saturating_add(1))));
+        let timed = st.get("temporal").unwrap_or(&Value::Null);
+        let temporal = (
+            timed.get("goals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(g, c)| Some((g.clone(), crate::motivation::TemporalConstraint::from_value(c)?))).collect()).unwrap_or_default(),
+            timed
+                .get("agents")
+                .and_then(Value::as_list)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|e| Some(((e.get("agent")?.as_str()?.to_string(), e.get("goal")?.as_str()?.to_string()), crate::motivation::TemporalConstraint::from_value(e.get("constraint")?)?)))
+                .collect(),
+        );
         let mut estimates: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut applied_keys: BTreeSet<String> = BTreeSet::new();
         if let Some(ad) = st.get("adaptation") {
@@ -4269,6 +4395,8 @@ impl Restored {
             cohorts,
             collectives,
             negotiations,
+            reservations,
+            temporal,
             adaptation: (estimates, applied_keys),
             authority_map,
             profile_overrides,
@@ -4307,6 +4435,8 @@ impl Restored {
             cohorts,
             collectives,
             negotiations,
+            reservations,
+            temporal,
             adaptation,
             authority_map,
             profile_overrides,
@@ -4372,6 +4502,8 @@ impl Restored {
         }
         k.collectives = collectives;
         k.negotiations = negotiations;
+        (k.active_reservations, k.resource_capacities, k.scope_capacities, k.next_reservation_seq) = reservations;
+        (k.goal_temporal_constraints, k.agent_goal_temporal_constraints) = temporal;
         k.adaptation.estimates = adaptation.0;
         k.adaptation.applied_keys = adaptation.1;
         k.authority_map = authority_map;

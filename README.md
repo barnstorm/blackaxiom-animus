@@ -122,6 +122,21 @@ the reference planner over its active members' capabilities, and hands the plan 
 - The goal, the shared plan with each step's progress, the ledger and the cooldowns are in the snapshot: a
   restored kernel goes on as the uninterrupted one does (`tests/collective_lifecycle.rs`).
 
+**Reservations** (spec 11.3; NEXUS 13). An action's `required_reservations` are acquired as one bundle, in
+stable resource order, before its intent is dispatched, and released when the intent ends. Each is a
+`nexus::Reservation` (reservation id `<instance>/res.<n>`, intent, owner, quantity 1, expiry at the intent's
+deadline, the actor's lease epoch), kept in `active_reservations` with the world that granted it.
+
+- With a registered world that takes reservations (`WorldProvider::takes_reservations`), each is asked of that
+  world (`acquire_reservation`, `release_reservation`); what it granted of a bundle it then refuses goes back. A
+  world behind the NEXUS contract is given its `nexus::ReservationProvider` with `NexusWorld::with_reservations`;
+  the reference graph world is the authority when built `with_reservation_authority()` (a resource
+  `<location>.<resource>` is one unit of that stock).
+- Alone, the kernel's own `resource_capacities` are the limit, checked for the whole bundle before any is held.
+- A refused bundle is `reservation.conflict` and the intent is not issued.
+- What is held, both capacity maps, the id counter and the temporal constraints are in the snapshot
+  (`tests/reservations.rs`).
+
 **Work on offer** (spec 14.3). `affordance_perception()` returns three sensor rules. An event that describes an
 opportunity (a payload with `offer` and `available`, usually `action` and `place`) tells whoever may perceive it
 that the offer is `available`, what it `offers`, and where it is `at`. An action parameter can then be aimed with

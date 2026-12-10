@@ -22,6 +22,10 @@ pub struct NexusWorld {
     scopes: Vec<String>,
     /// The kinds of topology the provider advertises (spec 6.4): its `topology.` capabilities.
     topology: Vec<String>,
+    /// Whether the provider advertises `reservation.acquire` (NEXUS 13).
+    advertises_reservations: bool,
+    /// The provider's reservation contract, when the host handed it over (`with_reservations`).
+    reservations: Option<Rc<RefCell<dyn nexus::ReservationProvider>>>,
 }
 
 impl std::fmt::Debug for NexusWorld {
@@ -42,7 +46,17 @@ impl NexusWorld {
             supports_cancel: d.capabilities.contains(cap::ACTION_CANCEL),
             scopes: d.authority_scopes.clone(),
             topology: d.capabilities.iter().filter(|c| c.starts_with("topology.")).cloned().collect(),
+            advertises_reservations: d.capabilities.contains(cap::RESERVATION_ACQUIRE),
+            reservations: None,
         }
+    }
+
+    /// Hands the adapter the world's reservation contract (NEXUS 13, `nexus::ReservationProvider`; it is a
+    /// contract of its own, which `nexus::Provider` does not carry). The kernel then asks this world for the
+    /// reservations its actors' actions require, when the world advertises `reservation.acquire`.
+    pub fn with_reservations(mut self, reservations: Rc<RefCell<dyn nexus::ReservationProvider>>) -> Self {
+        self.reservations = Some(reservations);
+        self
     }
 
     pub fn provider_id(&self) -> &str {
@@ -133,6 +147,24 @@ impl WorldProvider for NexusWorld {
             return Err(NexusError::new(ErrorCode::Unsupported, "cancel not supported"));
         }
         self.provider.borrow_mut().cancel(command_id, reason)
+    }
+
+    fn takes_reservations(&self) -> bool {
+        self.advertises_reservations && self.reservations.is_some()
+    }
+
+    fn acquire_reservation(&mut self, req: &nexus::Reservation) -> Result<Receipt> {
+        match &self.reservations {
+            Some(r) => r.borrow_mut().acquire_reservation(req.clone()),
+            None => Err(NexusError::new(ErrorCode::Unsupported, "this world takes no reservations")),
+        }
+    }
+
+    fn release_reservation(&mut self, reservation_id: &str, lease_epoch: u64) -> Result<Receipt> {
+        match &self.reservations {
+            Some(r) => r.borrow_mut().release_reservation(reservation_id, lease_epoch),
+            None => Err(NexusError::new(ErrorCode::Unsupported, "this world takes no reservations")),
+        }
     }
 
     fn boxed_clone(&self) -> Box<dyn WorldProvider> {

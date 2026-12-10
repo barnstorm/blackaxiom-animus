@@ -191,6 +191,23 @@ pub trait WorldProvider {
     fn cancel(&mut self, _command_id: &str, _reason: &str) -> Result<Receipt> {
         Err(NexusError::new(ErrorCode::Unsupported, "cancel not supported"))
     }
+    /// Whether this world is the authority reservations are asked of (NEXUS 13: "Reserve resources at their
+    /// authoritative owner"; the `reservation.acquire` capability). The kernel asks the first registered provider,
+    /// in id order, that says so for every reservation an action or a proposal requires; with none, the kernel's
+    /// own capacities decide.
+    fn takes_reservations(&self) -> bool {
+        false
+    }
+    /// Reserves `req.quantity` of `req.resource` for `req.owner` on behalf of `req.intent_id` (NEXUS 13: "Include
+    /// reservation ID, intent, owner, quantity, expiry, and lease epoch"). A receipt that is not `rejected` or
+    /// `failed` grants it; an error or such a receipt refuses it.
+    fn acquire_reservation(&mut self, _req: &nexus::Reservation) -> Result<Receipt> {
+        Err(NexusError::new(ErrorCode::Unsupported, "this world takes no reservations"))
+    }
+    /// Gives a reservation back, under the lease epoch that acquired it.
+    fn release_reservation(&mut self, _reservation_id: &str, _lease_epoch: u64) -> Result<Receipt> {
+        Err(NexusError::new(ErrorCode::Unsupported, "this world takes no reservations"))
+    }
     fn boxed_clone(&self) -> Box<dyn WorldProvider>;
 }
 
@@ -308,6 +325,9 @@ pub struct ReferenceGraphWorld {
     pub inject_gap_at: Option<u64>,
     /// Optional fault injection: fail all operations to test V-017 provider isolation.
     pub unavailable: bool,
+    /// Whether the kernel asks this world for the reservations its actors' actions require
+    /// (`with_reservation_authority`). Off, the world still reserves on its own `reserve` command.
+    pub reservation_authority: bool,
 }
 
 impl ReferenceGraphWorld {
@@ -328,7 +348,16 @@ impl ReferenceGraphWorld {
             next_seq: 1,
             inject_gap_at: None,
             unavailable: false,
+            reservation_authority: false,
         }
+    }
+
+    /// Makes this world the authority reservations are asked of (NEXUS 13): a required reservation named
+    /// `<location>.<resource>` is then one unit of that stock, reserved and released by the world's own `reserve`
+    /// and `release` commands.
+    pub fn with_reservation_authority(mut self) -> Self {
+        self.reservation_authority = true;
+        self
     }
 
     pub fn add_location(&mut self, loc: &str) {
@@ -765,6 +794,28 @@ impl WorldProvider for ReferenceGraphWorld {
         r.message = reason.into();
         self.receipts.insert(command_id.into(), r.clone());
         Ok(r)
+    }
+
+    fn takes_reservations(&self) -> bool {
+        self.reservation_authority
+    }
+
+    /// One reservation as the world's own `reserve` command: the resource `<location>.<resource>`, the quantity
+    /// as the amount, under the reservation's id.
+    fn acquire_reservation(&mut self, req: &nexus::Reservation) -> Result<Receipt> {
+        let (location, resource) = req.resource.split_once('.').ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{} is not <location>.<resource>", req.resource)))?;
+        let params = Value::map([
+            ("reservation_id", req.reservation_id.as_str().into()),
+            ("location", location.into()),
+            ("resource", resource.into()),
+            ("amount", req.quantity.into()),
+            ("owner", req.owner.as_str().into()),
+        ]);
+        self.submit(&req.reservation_id, command::RESERVE, &params)
+    }
+
+    fn release_reservation(&mut self, reservation_id: &str, _lease_epoch: u64) -> Result<Receipt> {
+        self.submit(&format!("{reservation_id}:release"), command::RELEASE, &Value::map([("reservation_id", reservation_id.into())]))
     }
 
     fn boxed_clone(&self) -> Box<dyn WorldProvider> {

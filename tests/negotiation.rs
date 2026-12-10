@@ -96,7 +96,7 @@ fn rejection_and_expiry_release_reservations_and_require_authorization() {
     let mut p1 = ProposalRecord::new("prop.rej", "agent:a", "agent:c", Value::map([("slot", 1.into())]), 0, "k:rej:1");
     p1.required_reservations = vec!["dock.berth".into()];
     k.propose_offer(p1).unwrap();
-    assert_eq!(k.active_reservations.get("dock.berth").map(Vec::len), Some(1));
+    assert_eq!(k.reservations_on("dock.berth").len(), 1);
 
     // A competing proposal for dock.berth is refused while p1 holds it.
     let mut p_block = ProposalRecord::new("prop.block", "agent:c", "agent:a", Value::map([("slot", 2.into())]), 0, "k:blk:1");
@@ -105,20 +105,20 @@ fn rejection_and_expiry_release_reservations_and_require_authorization() {
 
     // Rejecting p1 releases dock.berth.
     k.reject_offer("prop.rej", "agent:c", "k:rej:2", "DECLINED").unwrap();
-    assert!(k.active_reservations.get("dock.berth").is_none(), "rejection releases reservations");
+    assert!(k.reservations_on("dock.berth").is_empty(), "rejection releases reservations");
 
     // Proposal 2 reserves dock.berth with expires_tick = 2; expiry releases it.
     let mut p2 = ProposalRecord::new("prop.exp", "agent:a", "agent:c", Value::map([("slot", 3.into())]), 0, "k:exp:1");
     p2.required_reservations = vec!["dock.berth".into()];
     p2.expires_tick = Some(2);
     k.propose_offer(p2).unwrap();
-    assert_eq!(k.active_reservations.get("dock.berth").map(Vec::len), Some(1));
+    assert_eq!(k.reservations_on("dock.berth").len(), 1);
 
     step_once(&mut k); // tick 1
     assert_eq!(k.negotiations.proposals["prop.exp"].status, ProposalStatus::Proposed);
     step_once(&mut k); // tick 2 -> expires!
     assert_eq!(k.negotiations.proposals["prop.exp"].status, ProposalStatus::Expired);
-    assert!(k.active_reservations.get("dock.berth").is_none(), "expiry releases reservations");
+    assert!(k.reservations_on("dock.berth").is_empty(), "expiry releases reservations");
 
     // Authorization check: agent:b lacks "trade_auth"; cannot accept or commit without required authorization.
     let mut p3 = ProposalRecord::new("prop.auth", "agent:a", "agent:b", Value::map([("scope", "dock".into())]), 2, "k:auth:1");
