@@ -504,7 +504,7 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
         reward: 300,
         deadline_tick: 20,
     }];
-    let assigned = assign_tasks(&tasks, &k.agents, &BTreeMap::new(), k.tick());
+    let assigned = assign_tasks(&tasks, &k.agents, &BTreeMap::new(), &k.open_intent_counts(), k.tick());
     assert_eq!(assigned.len(), 1);
     assert_eq!(assigned[0].agent_id, "agent:1");
 

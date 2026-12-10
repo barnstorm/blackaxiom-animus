@@ -182,6 +182,23 @@ further beliefs:
 
 Tests: `tests/life.rs`.
 
+## The operation journal's limit and retention (`src/kernel.rs`)
+
+- `KernelConfig::max_outstanding_requests` counts the intents whose outcome is not yet known. An intent that has
+  closed stays in the journal and does not count against it. At the limit no new intent is issued, and nothing is
+  reserved for one.
+- Nothing is removed from the journal unless the host sets a retention rule: `journal_retention_ticks: Some(n)`
+  keeps a closed intent, the id of the outcome that closed it and the receipt it was submitted under for `n` ticks
+  after it closed, then removes them. Inside the window a repeated outcome or submission is recognised; past it a
+  repeated submission is new work and a repeated outcome names an unknown intent and is refused. An open intent
+  is never removed. Intent ids are not reused whatever was removed. A host that replays operations after a restore
+  sets `n` no shorter than the span it may replay.
+- `open_intent_counts()` says how many intents each actor has open; the reference task module
+  (`assign_tasks`) scores them as the actor's existing obligations. `registered_executors()` lists the executors
+  the host registered.
+
+Tests: `tests/journal.rs`.
+
 ## Shared vocabulary (`src/vocabulary.rs`)
 
 The names ANIMUS shares with the world, the narrative and the host are symbols in a `nexus::Vocabulary` (NEXUS

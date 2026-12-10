@@ -22,7 +22,9 @@
 //! equals the saved one after a transition. Still not carried, by ruling or by class: the decision journal (spec 19
 //! diagnostics; its place in a snapshot is Bill's ruling, task 563); InstanceState (the lifecycle of this instance:
 //! a loaded kernel is started again by its host); external_authorized_tick (the external clock's grant, which the
-//! host gives again); AgentRecord.active_intents (never written anywhere).
+//! host gives again). AgentRecord.active_intents, which nothing wrote, is gone: an actor's open intents are the
+//! journal's (`open_intent_counts`). journal_closed (the tick each closed intent was closed at and by which outcome,
+//! kept beside the hashed state) came in with the retention rule (tests/journal.rs).
 
 use animus::beliefs::Observation;
 use animus::content::AgentPackage;
@@ -357,7 +359,7 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
 
     // Field by field.
     assert_eq!(r.tick(), k.tick());
-    assert_eq!(r.agents, k.agents, "agent records, every field but the one never written");
+    assert_eq!(r.agents, k.agents, "agent records, every field");
     assert_eq!(r.beliefs, k.beliefs, "beliefs, memory and relationship summaries");
     assert_eq!(r.plans, k.plans);
     assert_eq!(r.activities, k.activities, "activities: goal_refs, commitment_refs, active_intent_ids, reservation_refs and interruption_cause included");

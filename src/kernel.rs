@@ -40,6 +40,15 @@ pub struct KernelConfig {
     /// `rejected` receipt), the agent does not choose that same grounded action (the same action on the same
     /// targets) again for this many ticks. 0 disables it.
     pub failure_cooldown_ticks: Tick,
+    /// The retention rule for closed journal records (spec 18: "Do not remove persistent records to make room
+    /// unless an explicit retention rule permits removal"). `None`, the default: nothing is ever removed. `Some(n)`:
+    /// an intent, the id of the outcome that closed it and the receipt it was submitted under are kept for `n`
+    /// ticks after it closed, so a repeated outcome or submission inside that window is still recognised, and are
+    /// then removed; a receipt final when it was given (an actor created, a refusal) is kept `n` ticks from then.
+    /// An open intent is never removed. A host that replays operations after a restore sets `n` no shorter than
+    /// the span it may replay: past the window a repeated submission is new work and a repeated outcome is
+    /// refused as naming an unknown intent.
+    pub journal_retention_ticks: Option<Tick>,
 }
 
 impl KernelConfig {
@@ -57,6 +66,7 @@ impl KernelConfig {
             min_fidelity_residence_ticks: 0,
             goal_hysteresis: 50,
             failure_cooldown_ticks: DEFAULT_FAILURE_COOLDOWN,
+            journal_retention_ticks: None,
         }
     }
 }
@@ -365,6 +375,7 @@ struct CycleState {
     intents: BTreeMap<String, ActionIntent>,
     observation_proposals: Vec<ActionIntent>,
     applied_outcomes: BTreeSet<String>,
+    journal_closed: BTreeMap<String, (Tick, String)>,
     observation_queue: VecDeque<Observation>,
     deferred_events: VecDeque<DeferredEvent>,
     deferred_observations: VecDeque<Observation>,
@@ -410,7 +421,7 @@ macro_rules! cycle_fields {
         $apply!($source, $target:
             tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
             intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
-            observation_proposals, applied_outcomes, observation_queue, deferred_events, deferred_observations,
+            observation_proposals, applied_outcomes, journal_closed, observation_queue, deferred_events, deferred_observations,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
             contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
@@ -523,6 +534,7 @@ pub struct AnimusKernel {
     pub observation_proposals: Vec<ActionIntent>,
     /// Deduplication set of applied terminal outcome IDs (V-009).
     applied_outcomes: BTreeSet<String>,
+    journal_closed: BTreeMap<String, (Tick, String)>,
     /// Bounded observation inbox for backpressure testing (V-021).
     observation_queue: VecDeque<Observation>,
     /// Committed world events the kernel read and did not perceive, because the observation queue had no room for
@@ -666,6 +678,7 @@ impl AnimusKernel {
             intents: BTreeMap::new(),
             observation_proposals: Vec::new(),
             applied_outcomes: BTreeSet::new(),
+            journal_closed: BTreeMap::new(),
             observation_queue: VecDeque::new(),
             deferred_events: VecDeque::new(),
             deferred_observations: VecDeque::new(),
@@ -944,7 +957,7 @@ impl AnimusKernel {
             self.observation_proposals.push(proposed);
             return None;
         }
-        if self.intents.len() >= self.cfg.max_outstanding_requests {
+        if self.outstanding() >= self.cfg.max_outstanding_requests {
             return None;
         }
         self.next_intent_seq += 1;
@@ -2151,7 +2164,10 @@ impl AnimusKernel {
             ("min_fidelity_residence_ticks", self.cfg.min_fidelity_residence_ticks.into()),
             ("goal_hysteresis", self.cfg.goal_hysteresis.into()),
             ("failure_cooldown_ticks", self.cfg.failure_cooldown_ticks.into()),
-        ])
+        ]
+        .into_iter()
+        // Written only when the host set one, so a configuration without it hashes as it did.
+        .chain(self.cfg.journal_retention_ticks.map(|n| ("journal_retention_ticks", Value::from(n)))))
     }
 
     /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
@@ -2216,6 +2232,53 @@ impl AnimusKernel {
 
     pub fn register_executor(&mut self, executor_id: &str) {
         self.executors.insert(executor_id.into());
+    }
+
+    /// The executors a host registered (spec 5: "Register providers and executors"), in id order. The kernel
+    /// keeps the list for whoever reads it; a lease is granted to the executor a hand-over or a fidelity profile
+    /// names, registered or not.
+    pub fn registered_executors(&self) -> Vec<&str> {
+        self.executors.iter().map(String::as_str).collect()
+    }
+
+    /// How many intents each actor has open, for those that have any (spec 14.2: a candidate's existing
+    /// obligations).
+    pub fn open_intent_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for i in self.intents.values().filter(|i| !i.status.is_terminal()) {
+            *counts.entry(i.agent_id.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The requests outstanding (spec 18): the intents whose outcome is not yet known.
+    fn outstanding(&self) -> usize {
+        self.intents.values().filter(|i| !i.status.is_terminal()).count()
+    }
+
+    /// Applies the retention rule, when the host set one: closed records older than it are removed, each intent
+    /// with the outcome id that closed it, its plan step and basis, and the receipt it was submitted under.
+    fn prune_journal(&mut self) {
+        let Some(keep) = self.cfg.journal_retention_ticks else { return };
+        let now = self.tick;
+        // A closed intent with no record of when it closed (one from a snapshot written before there was a rule)
+        // is kept the whole window from here.
+        let unrecorded: Vec<String> = self.intents.iter().filter(|(id, i)| i.status.is_terminal() && !self.journal_closed.contains_key(*id)).map(|(id, _)| id.clone()).collect();
+        for id in unrecorded {
+            self.journal_closed.insert(id, (now, String::new()));
+        }
+        let old: Vec<String> = self.journal_closed.iter().filter(|(_, (closed, _))| closed.saturating_add(keep.max(0)) < now).map(|(id, _)| id.clone()).collect();
+        for id in old {
+            let Some((_, outcome_id)) = self.journal_closed.remove(&id) else { continue };
+            if self.intents.get(&id).map_or(false, |i| !i.status.is_terminal()) {
+                continue;
+            }
+            self.intents.remove(&id);
+            self.applied_outcomes.remove(&outcome_id);
+            self.nexus_receipts.remove(&id);
+            self.intent_steps.remove(&id);
+            self.intent_basis.remove(&id);
+        }
     }
 
     pub fn start(&mut self) -> Result<()> {
@@ -3222,6 +3285,7 @@ impl AnimusKernel {
 
     fn step_one_tick(&mut self) -> Result<()> {
         let now = self.tick;
+        self.prune_journal();
 
         // What did not fit the observation queue last tick is perceived first, in order, before anything newer
         // (spec 13: deferred work is carried forward).
@@ -3685,6 +3749,10 @@ impl AnimusKernel {
         let action_def = actions.iter().find(|a| a.id == action_id).cloned();
         let temporal = self.temporal_constraint_for(aid, goal_id);
         let epoch = self.fidelity.leases.current(aid).map_or(1, |l| l.epoch);
+        // The limit on outstanding requests holds new work back before anything is reserved for it (spec 18).
+        if self.cfg.deployment_mode != DeploymentMode::Observation && self.outstanding() >= self.cfg.max_outstanding_requests {
+            return None;
+        }
         let seq = self.next_intent_seq;
         let intent_id = format!("intent.{seq}");
         let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
@@ -3722,7 +3790,7 @@ impl AnimusKernel {
             self.observation_proposals.push(intent);
             return None;
         }
-        if self.intents.len() >= self.cfg.max_outstanding_requests {
+        if self.outstanding() >= self.cfg.max_outstanding_requests {
             return None;
         }
         let mut dispatched = intent;
@@ -3932,14 +4000,23 @@ impl AnimusKernel {
     }
 
     fn apply_outcome_unchecked(&mut self, outcome: ActionOutcome) -> Result<bool> {
-        if !self.applied_outcomes.insert(outcome.outcome_id.clone()) {
+        if self.applied_outcomes.contains(&outcome.outcome_id) {
             return Ok(false);
         }
+        // An outcome for an intent the journal does not hold (one never issued, or one closed and removed under
+        // the retention rule) is refused, and leaves no record of itself behind.
+        if !self.intents.contains_key(&outcome.intent_id) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)));
+        }
+        self.applied_outcomes.insert(outcome.outcome_id.clone());
         let intent = self
             .intents
             .get_mut(&outcome.intent_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)))?;
         intent.status = outcome.status;
+        if outcome.status.is_terminal() && self.cfg.journal_retention_ticks.is_some() {
+            self.journal_closed.insert(outcome.intent_id.clone(), (self.tick, outcome.outcome_id.clone()));
+        }
         let agent_id = intent.agent_id.clone();
         let intent_parameters = intent.parameters.clone();
         let intent_action = intent.action_type.clone();
@@ -4150,6 +4227,11 @@ impl AnimusKernel {
             // The transaction the kernel is in (addendum A11, A12: provisional transaction status). The decision state
             // itself is the kernel's own and is saved as it stands.
             ("provisional_tx", Value::Map(self.provisional_tx.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            // When each closed intent was closed, and by which outcome: what the retention rule goes by (spec 18).
+            (
+                "journal_closed",
+                Value::List(self.journal_closed.iter().map(|(id, (tick, outcome))| Value::map([("intent", id.as_str().into()), ("tick", (*tick).into()), ("outcome", outcome.as_str().into())])).collect()),
+            ),
             // What the update cycle has pending (spec 17; V-015): the scheduler's queue with its cancellation tokens and
             // its next token, the observations perceived and not yet delivered (in the composition profile, those the
             // kernel perceived at B4 of the saved tick), and the activity id counter. Kept beside the hashed state, so
@@ -4328,6 +4410,7 @@ struct Restored {
     /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
     provider_cursors: Option<BTreeMap<String, u64>>,
     applied_outcomes: BTreeSet<String>,
+    journal_closed: BTreeMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
     failure_cooldowns: BTreeMap<(String, String), Tick>,
     intent_steps: BTreeMap<String, String>,
@@ -4351,6 +4434,10 @@ impl Restored {
         let st = req(body, "state")?;
         let tick = req_int(st, "tick")?;
         // Additions to schema 1; a snapshot without them restores them empty.
+        let journal_closed = list_of(body, "journal_closed")
+            .iter()
+            .filter_map(|c| Some((c.get("intent")?.as_str()?.to_string(), (c.get("tick")?.as_int()?, c.get("outcome")?.as_str()?.to_string()))))
+            .collect();
         let provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
         let failure_cooldowns = list_of(body, "failure_cooldowns")
             .iter()
@@ -4605,6 +4692,7 @@ impl Restored {
             intents,
             provider_cursors,
             applied_outcomes,
+            journal_closed,
             provisional_tx,
             failure_cooldowns,
             intent_steps,
@@ -4645,6 +4733,7 @@ impl Restored {
             intents,
             provider_cursors,
             applied_outcomes,
+            journal_closed,
             provisional_tx,
             failure_cooldowns,
             intent_steps,
@@ -4686,6 +4775,7 @@ impl Restored {
         k.next_sched_token = next_sched_token;
         k.next_activity_seq = next_activity_seq;
         k.applied_outcomes = applied_outcomes;
+        k.journal_closed = journal_closed;
         if let Some(cursors) = provider_cursors {
             k.provider_cursors = cursors;
         }
@@ -4882,6 +4972,10 @@ impl nexus::Provider for AnimusKernel {
             r.code = Some(ErrorCode::Unsupported);
             r.message = format!("animus takes agent.create and an actor's own actions; not {}", intent.action_type);
         }
+        // A submission answered for good at once (an actor created, a refusal) is a closed record from now.
+        if r.status != Status::Accepted && self.cfg.journal_retention_ticks.is_some() {
+            self.journal_closed.insert(intent.operation_id.clone(), (self.tick, String::new()));
+        }
         self.nexus_receipts.insert(intent.operation_id.clone(), (hash, r.clone()));
         Ok(r)
     }
@@ -4903,6 +4997,9 @@ impl nexus::Provider for AnimusKernel {
         if let Some(i) = self.intents.get_mut(operation_id) {
             if !i.status.is_terminal() {
                 i.status = IntentStatus::Cancelled;
+                if self.cfg.journal_retention_ticks.is_some() {
+                    self.journal_closed.insert(operation_id.to_string(), (self.tick, String::new()));
+                }
             }
         }
         let (_, r) = self
