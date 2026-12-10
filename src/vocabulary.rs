@@ -67,6 +67,8 @@ kernel_events! {
     ACTIVITY_RESUMED = "activity.resumed", "activity";
     ROUTINE_OCCURRENCE_CREATED = "routine.occurrence_created", "routine occurrence";
     INTENT_TIMEOUT = "intent.timeout", "intent";
+    INTENT_CANCELLED = "intent.cancelled", "intent";
+    OBSERVATION_BACKLOG = "observation.backlog", "the number of committed events carried";
     GOAL_SELECTED = "goal.selected", "goal";
     GOAL_REJECTED = "goal.rejected", "decision profile";
     PLAN_GENERATED = "plan.generated", "goal";

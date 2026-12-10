@@ -349,6 +349,8 @@ fn fixture() -> AnimusKernel {
     let offer = animus::agency::ProposalRecord::new("proposal.1", "agent:1", "agent:3", Value::map([("give", "food".into())]), 4, "fixture/proposal.1");
     k.negotiations.proposals.insert("proposal.1".into(), offer);
     k.negotiations.next_proposal_seq = 1;
+    // A host's word waiting in its lane, offered while the transaction is prepared.
+    tell(&mut k, "agent:3", "well", "dry", true.into());
     k
 }
 

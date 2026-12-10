@@ -135,8 +135,9 @@ fn a_history_gap_from_the_world_resynchronizes_the_scope() {
     DecisionCollector::commit_decisions(&mut k, "tx:1").unwrap();
     assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), &Value::Bool(true));
     assert_eq!(k.beliefs["agent:b"].beliefs.get(&("bridge".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["tiny:world".to_string()]));
-    // agent:a was told at setup that the market is open; each plans on what it holds.
-    k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
+    // agent:a learned from the world that the market is open (the world's word, which a resynchronization may correct;
+    // a belief from elsewhere it may not, V-005); each plans on what it holds.
+    k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "tiny:world".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
     k.plans.insert("agent:a".into(), plan_on("market:1.open"));
     k.plans.insert("agent:b".into(), plan_on("bridge.open"));
     for a in k.agents.values_mut() {
@@ -243,7 +244,8 @@ fn a_history_gap_answered_to_a_kernel_with_its_own_world_resynchronizes_too() {
     k.create_agent(AgentRecord::new("agent:a", "trader")).unwrap();
     k.register_nexus_provider(Box::new(world), Observer::unrestricted("animus")).unwrap();
     assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("tiny:world")).and_then(Value::as_int), Some(1), "the kernel starts after the world's frontier, from the snapshot");
-    k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
+    // What the world told agent:a of the market (the world's word, which a resynchronization corrects).
+    k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "tiny:world".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
     k.plans.insert("agent:a".into(), ActivePlan { goal_id: "goal:go".into(), steps: vec!["go?to=market:1".into()], next_step: 0, cost: 1, dependencies: ["market:1.open".to_string()].into(), valid: true });
 
     // The world commits a second event and keeps only its history from there.

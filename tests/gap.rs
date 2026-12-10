@@ -264,13 +264,13 @@ fn an_observation_the_kernel_itself_makes_that_does_not_fit_is_carried_and_saved
     let answer = k.ask_location("provider:world", "agent:a", "place:forge").unwrap();
     assert!(answer.get("affordances").is_some());
     assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
-    assert_eq!(k.deferred_observations(), 2, "the place's offers and capacity wait for the queue");
+    assert_eq!(k.deferred_observations(), 1, "what the queue of one has no room for waits (the host's observation waits in its own lane)");
     assert_eq!(k.inspect().oldest_deferred_age, Some(0));
 
     // Saved with the snapshot, and delivered after a restore.
     let mut r = AnimusKernel::new(cfg("tell"));
     r.restore_snapshot(&k.export_snapshot()).unwrap();
-    assert_eq!(r.deferred_observations(), 2, "carried observations are saved with the snapshot");
+    assert_eq!(r.deferred_observations(), 1, "carried observations are saved with the snapshot");
     r.start().unwrap();
     r.step(1, 100).unwrap();
     assert_eq!(held(&r, "agent:a", "well.dry"), Value::Bool(true));
@@ -321,13 +321,33 @@ fn a_gap_resynchronizes_the_affected_scope() {
         a.next_decision_tick = 99;
     }
 
-    // Sequence 3 is lost. The provider's snapshot at cursor 3 says the door is shut, where person:b is, and how
-    // deep the river is; it says nothing of the gate.
+    // agent:b has an intent out on its plan, not yet handed to an executor.
+    let waiting = k
+        .submit_intent(animus::types::ActionIntent {
+            intent_id: "intent.b".into(),
+            agent_id: "agent:b".into(),
+            action_type: "go".into(),
+            parameters: Value::map([("to", "gate.open".into())]),
+            requested_tick: 1,
+            deadline_tick: Some(50),
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: "gap/intent.b".into(),
+            execution_epoch: 1,
+            status: animus::types::IntentStatus::Dispatched,
+            executor_id: animus::DEFAULT_EXECUTOR.into(),
+            progress: 0,
+            reservations: vec![],
+        })
+        .unwrap();
+
+    // Sequence 3 is lost. The provider's snapshot at cursor 3 says the gate and the door are shut, where person:b is,
+    // and how deep the river is.
     feed.commit(2, "lantern", Value::map([("open", true.into())]), Some(vec!["agent:a"]));
     feed.commit(4, "bell", Value::map([("open", true.into())]), None);
     feed.snapshot_is(
         3,
         vec![
+            Fact::new("gate", "open", false.into(), 1, "r1", "world.gates"),
             Fact::new("door", "open", false.into(), 1, "r1", "world.doors"),
             Fact::new("person:b", animus::vocabulary::world::PLACE_ATTR, "place:yard".into(), 1, "r1", "world.people"),
             Fact::new("river", "deep", true.into(), 1, "r1", "world.waters"),
@@ -341,21 +361,27 @@ fn a_gap_resynchronizes_the_affected_scope() {
     assert!(sources_of(&k, "agent:a", "lantern.open").contains("provider:world"));
     assert_eq!(held(&k, "agent:b", "lantern.open"), Value::Unknown, "a witnessed event still reaches only its witnesses");
 
-    // The replacement snapshot reached the beliefs and the projection it concerns, and nobody else.
-    assert_eq!(held(&k, "agent:a", "door.open"), Value::Bool(false), "the snapshot's fact replaces the stale belief");
-    assert_eq!(sources_of(&k, "agent:a", "door.open"), BTreeSet::from(["snapshot:provider:world".to_string()]), "named as the snapshot's word");
+    // The replacement snapshot reached the beliefs this world gave, and the projection it concerns, and nothing else.
+    for id in ["agent:a", "agent:b", "agent:c"] {
+        assert_eq!(held(&k, id, "gate.open"), Value::Bool(false), "{id}: the snapshot's fact replaces what the world told it before the gap");
+        assert_eq!(sources_of(&k, id, "gate.open"), BTreeSet::from(["snapshot:provider:world".to_string()]), "named as the snapshot's word");
+    }
+    assert_eq!(held(&k, "agent:a", "door.open"), Value::Bool(true), "a belief from elsewhere is not overwritten by a fact the world never told it (V-005)");
+    assert_eq!(sources_of(&k, "agent:a", "door.open"), BTreeSet::from(["setup".to_string()]));
     assert_eq!(held(&k, "agent:b", "door.open"), Value::Unknown, "an actor with no belief about the door is taught nothing (V-005)");
     assert_eq!(held(&k, "agent:c", "river.deep"), Value::Unknown, "a fact reaches only the beliefs it concerns");
     assert_eq!(k.agents["agent:b"].location.as_deref(), Some("place:yard"), "the place the snapshot holds for the actor's individual is its projection");
-    assert_eq!(held(&k, "agent:b", "gate.open"), Value::Bool(true), "a belief the snapshot said nothing of stands");
+    assert_eq!(held(&k, "agent:a", "lantern.open"), Value::Bool(true), "a belief from an event the snapshot says nothing of stands");
 
-    // Operations that depend on affected facts are suspended: a plan resting on a belief whose source is the
-    // gapped provider is invalid and the actor wakes; a plan on nothing of that provider's stands.
-    assert!(!k.plans["agent:a"].valid, "a plan resting on a changed fact is invalid, as a changed fact does today");
-    assert!(!k.plans["agent:b"].valid, "a plan resting on a belief learned from the gapped provider is suspended though the value stands");
+    // Operations that depend on affected facts are suspended: a plan resting on a belief whose source is the gapped
+    // provider is invalid and the actor wakes, and its intent that no executor has yet is cancelled; a plan on nothing
+    // of that provider's stands.
+    assert!(!k.plans["agent:b"].valid, "a plan resting on a belief learned from the gapped provider is suspended");
     assert!(k.agents["agent:b"].next_decision_tick <= 2, "and the actor wakes");
-    assert!(k.plans["agent:c"].valid, "a plan resting on nothing of the gapped provider is not suspended");
-    assert_eq!(k.agents["agent:c"].next_decision_tick, 99, "and that actor is not woken");
+    assert_eq!(k.intents[&waiting].status, animus::types::IntentStatus::Cancelled, "its waiting intent is cancelled");
+    assert_eq!(k.filter_events(Some("agent:b"), Some(event::INTENT_CANCELLED)).len(), 1);
+    assert!(k.plans["agent:a"].valid, "a plan resting on a belief from elsewhere is not suspended (agent:a wakes for the lantern it saw)");
+    assert!(k.plans["agent:c"].valid, "a plan resting on nothing of the gapped provider is not suspended (agent:c wakes for the gate it is told of)");
 
     // One kernel event records the resynchronization, with the old and the new cursor.
     let resyncs: Vec<_> = k.filter_events(None, Some(event::PROVIDER_RESYNCHRONIZED)).into_iter().cloned().collect();
@@ -372,18 +398,23 @@ fn a_gap_resynchronizes_the_affected_scope() {
     assert_eq!(k.resync_count, 1, "and nothing was taken for a second gap");
 }
 
+/// The last note the actor received (its newest episode): what was delivered last, whatever the belief reconciled to.
+fn last_note(k: &AnimusKernel, agent: &str) -> i64 {
+    k.beliefs[agent].episodes.back().and_then(|e| e.value.as_int()).unwrap()
+}
+
 fn told(k: &mut AnimusKernel, agent: &str, note: i64, tick: i64) -> Result<()> {
     k.push_observation(Observation { recipient: agent.into(), subject: "counter".into(), predicate: "news".into(), value: note.into(), tick, source: "host".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null })
 }
 
-/// Spec 13: "Carry deferred work forward. Record backlog and oldest-event age. Apply aging or a fair queue to
-/// prevent starvation." Spec 6.3: "Detect missing sequences within each ordered stream." Work the kernel carries is
-/// older than anything offered to it afterwards, and is delivered first: while committed events or observations
-/// wait, an observation a host offers is refused with the queue's backpressure (V-021), as it is when the queue is
-/// full, and is taken once the backlog is gone. Before, the queue had room between ticks while events still
-/// waited, so the host's observation was delivered ahead of them.
+/// Spec 13: "Carry deferred work forward. Record backlog and oldest-event age. Apply aging or a fair queue to prevent
+/// starvation." Spec 6.3: "Detect missing sequences within each ordered stream." The host's observations and the world's
+/// carried work are two streams, each delivered in its own order, and neither holds the other back: an observation a host
+/// offers while committed events wait is taken into its lane and delivered at the next step, after the carried work of
+/// that pass, and the world's events go on being delivered beside it. Before, the host's observation was refused for as
+/// long as anything was carried, so a world that kept the kernel busy kept the host out for good (BA-CAR-001 AN-08.T2).
 #[test]
-fn a_host_observation_offered_while_work_is_carried_waits_its_turn() {
+fn a_host_observation_waits_in_its_own_lane_and_neither_stream_starves() {
     let mut cfg = KernelConfig::new("order", 1);
     cfg.max_queue_depth = 4;
     let mut k = AnimusKernel::new(cfg);
@@ -398,29 +429,32 @@ fn a_host_observation_offered_while_work_is_carried_waits_its_turn() {
     k.step(1, 10).unwrap();
     assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events()), (Value::Int(4), 6));
 
-    // Six events wait. The host's word is newer than all of them: it is not taken ahead of them.
-    assert_eq!(told(&mut k, "agent:a", 999, 1).unwrap_err().code, ErrorCode::WorkLimitReached);
-    assert_eq!(k.backpressure_rejections, 1);
+    // Six events wait. The host's word is taken all the same, and delivered at the next step after that pass's events.
+    told(&mut k, "agent:a", 999, 1).unwrap();
     k.step(2, 10).unwrap();
-    assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events()), (Value::Int(8), 2), "the tick delivered carried work alone");
-    assert_eq!(told(&mut k, "agent:a", 999, 2).unwrap_err().code, ErrorCode::WorkLimitReached);
+    assert_eq!((last_note(&k, "agent:a"), k.deferred_events()), (999, 2), "the host's word is delivered at the next step, after that pass's events");
+    told(&mut k, "agent:a", 1000, 2).unwrap();
     k.step(3, 10).unwrap();
-    assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events(), k.deferred_observations()), (Value::Int(10), 0, 0));
-    // Nothing waits: the host's observation is taken, and is the last thing the actor learns.
-    told(&mut k, "agent:a", 999, 3).unwrap();
-    k.step(4, 10).unwrap();
-    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(999));
+    assert_eq!((k.deferred_events(), k.deferred_observations()), (0, 0), "and the world's events went on all the same");
     let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
-    assert_eq!(notes, (1..=10).chain([999]).collect::<Vec<i64>>(), "in the order it happened");
-    assert_eq!(k.backpressure_rejections, 2);
+    assert_eq!(notes, (1..=8).chain([999, 9, 10, 1000]).collect::<Vec<i64>>(), "each stream in its own order");
+    assert_eq!(k.backpressure_rejections, 0);
+
+    // The lane holds max_queue_depth: the fifth offer before a step is refused with backpressure, and nothing taken is lost.
+    for n in 0..4 {
+        told(&mut k, "agent:a", 2000 + n, 3).unwrap();
+    }
+    assert_eq!(told(&mut k, "agent:a", 3000, 3).unwrap_err().code, ErrorCode::WorkLimitReached);
+    assert_eq!(k.backpressure_rejections, 1);
+    k.step(4, 10).unwrap();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    assert_eq!(notes[notes.len() - 4..], [2000, 2001, 2002, 2003]);
 }
 
-/// A carried event that needs the whole queue is not starved by a host that offers an observation every tick
-/// (spec 13: "Apply aging or a fair queue to prevent starvation"). Before, the host's observation took a place in
-/// the empty queue between ticks, the carried event no longer fitted, and it waited for as long as the host kept
-/// talking.
+/// A carried event that needs the whole queue is not starved by a host that offers an observation every tick, and the
+/// host is not starved by it either (spec 13: "Apply aging or a fair queue to prevent starvation").
 #[test]
-fn carried_work_is_not_starved_by_a_host_that_keeps_offering() {
+fn carried_work_and_a_host_that_keeps_offering_both_advance() {
     let mut cfg = KernelConfig::new("starve", 1);
     cfg.max_queue_depth = 2;
     let mut k = AnimusKernel::new(cfg);
@@ -436,27 +470,24 @@ fn carried_work_is_not_starved_by_a_host_that_keeps_offering() {
     k.start().unwrap();
     k.step(1, 10).unwrap();
     assert_eq!((held(&k, "agent:b", "counter.news"), k.deferred_events()), (Value::Int(1), 1));
-    let mut refused = 0;
     for tick in 2..=4 {
-        if told(&mut k, "agent:a", 100 + tick, tick - 1).is_err() {
-            refused += 1;
-        }
+        told(&mut k, "agent:a", 100 + tick, tick - 1).unwrap();
         k.step(tick, 10).unwrap();
+        assert_eq!(last_note(&k, "agent:a"), 100 + tick, "the host's word is delivered at the step after it");
         if tick == 2 {
             assert_eq!((held(&k, "agent:b", "counter.news"), k.deferred_events()), (Value::Int(2), 0), "the carried event was delivered at the next tick");
         }
     }
-    assert_eq!(refused, 1, "the host was held back once, while the event waited");
-    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(104));
+    assert_eq!(k.backpressure_rejections, 0, "the host was never held back");
     assert_eq!(held(&k, "agent:b", "counter.news"), Value::Int(2));
 }
 
-/// The queue's bound is on what is offered to the kernel (spec 18: "Reject new work when a hard limit is
-/// reached"). With a bound of 0 every observation a host offers is refused. What the kernel has already taken (a
-/// committed event of a world it reads) is not new work and is never refused: it is carried and delivered in
-/// order, one event's worth a tick, and nothing is lost.
+/// The lane's bound is on what is offered to the kernel (spec 18: "Reject new work when a hard limit is reached"). A
+/// bound of 0 counts as 1, as the delivery queue's does: one observation a host offers waits, a second before the next
+/// step is refused, and nothing is refused for good. What the kernel has already taken (a committed event of a world it
+/// reads) is not new work and is never refused: it is carried and delivered in order, one event's worth a tick.
 #[test]
-fn a_queue_bound_of_zero_refuses_what_a_host_offers_and_carries_the_kernels_own_in_order() {
+fn a_queue_bound_of_zero_takes_one_host_observation_a_step_and_carries_the_kernels_own_in_order() {
     let mut cfg = KernelConfig::new("zero", 1);
     cfg.max_queue_depth = 0;
     let mut k = AnimusKernel::new(cfg);
@@ -468,13 +499,216 @@ fn a_queue_bound_of_zero_refuses_what_a_host_offers_and_carries_the_kernels_own_
         feed.commit(i, "x", Value::map([("note", (i as i64).into())]), None);
     }
     k.start().unwrap();
-    assert_eq!(told(&mut k, "agent:a", 999, 0).unwrap_err().code, ErrorCode::WorkLimitReached);
     for tick in 1..=3 {
+        told(&mut k, "agent:a", 900 + tick, tick - 1).unwrap();
+        assert_eq!(told(&mut k, "agent:a", 999, tick - 1).unwrap_err().code, ErrorCode::WorkLimitReached, "a second before the step is refused");
         k.step(tick, 10).unwrap();
-        assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events()), (Value::Int(tick), 3 - tick as usize));
-        assert_eq!(told(&mut k, "agent:a", 999, tick).unwrap_err().code, ErrorCode::WorkLimitReached, "refused with nothing waiting too: the bound is 0");
+        assert_eq!((last_note(&k, "agent:a"), k.deferred_events()), (900 + tick, 3 - tick as usize));
     }
     let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
-    assert_eq!(notes, [1, 2, 3]);
-    assert_eq!(k.backpressure_rejections, 4, "the host's four offers, and nothing of the kernel's own");
+    assert_eq!(notes, [1, 901, 2, 902, 3, 903]);
+    assert_eq!(k.backpressure_rejections, 3, "one refusal a step, and nothing of the kernel's own");
+}
+
+/// Spec 15: "Do not discard committed outcomes"; addendum A11 discards a failed tick's provisional decision state, not
+/// what the kernel accepted from a host. An observation a host offers while a decision transaction is prepared, and
+/// that the kernel took, is still waiting after the world aborts the transaction. Before, the abort put the observation
+/// queue back as the cycle found it, and the accepted observation was gone (BA-CAR-001 AN-08.T2).
+#[test]
+fn an_observation_accepted_while_a_transaction_is_prepared_survives_its_abort() {
+    let mut k = AnimusKernel::new(KernelConfig::new("tx", 1));
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    k.start().unwrap();
+    told(&mut k, "agent:a", 1, 0).unwrap();
+    k.prepare_provisional("tx:1").unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(1), "the cycle delivered what waited before it");
+    told(&mut k, "agent:a", 2, 1).unwrap();
+    k.abort_provisional("tx:1").unwrap();
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Unknown, "the aborted cycle's delivery is undone");
+    k.step(1, 10).unwrap();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    assert_eq!(notes, [1, 2], "both observations the kernel took are delivered, in order");
+}
+
+/// Spec 18: "Set finite limits for agents, facts, queue entries ... Reject new work when a hard limit is reached"; spec
+/// 13: "Record backlog". The committed events the kernel has read and not perceived are bounded (`max_carried_events`):
+/// at the limit it reads no further, the events stay in the world's journal, and each refused read is reported. Nothing
+/// is lost, and every event is delivered in order. Before, a page of up to 256 events was read whatever was already
+/// carried, so carried work grew without bound (BA-CAR-001 AN-08.T2).
+#[test]
+fn carried_events_stop_at_their_limit_and_nothing_is_lost() {
+    let mut cfg = KernelConfig::new("bounded", 1);
+    cfg.max_queue_depth = 1;
+    cfg.max_carried_events = 3;
+    let mut k = AnimusKernel::new(cfg);
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    k.perception_rules = vec![news_rule()];
+    let feed = Feed::default();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    for i in 1..=12u64 {
+        feed.commit(i, "x", Value::map([("note", (i as i64).into())]), None);
+    }
+    k.start().unwrap();
+    for tick in 1..=12 {
+        k.step(tick, 10).unwrap();
+        assert!(k.deferred_events() <= 3, "tick {tick}: {} carried", k.deferred_events());
+    }
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    assert_eq!(notes, (1..=12).collect::<Vec<i64>>(), "every event, in order");
+    assert_eq!(cursor_of(&k), 12);
+
+    // On the composition path: the journal handed over at B4 is taken up to the limit; at the limit nothing is taken,
+    // the cursor stays, and the refusal is reported.
+    let mut cfg = KernelConfig::new("bounded:nexus", 1);
+    cfg.max_queue_depth = 1;
+    cfg.max_carried_events = 3;
+    let mut k = AnimusKernel::new(cfg);
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    k.perception_rules = vec![news_rule()];
+    k.start().unwrap();
+    let page: Vec<Event> = (1..=10).map(news_event).collect();
+    DecisionCollector::observe_events(&mut k, &page).unwrap();
+    assert_eq!(k.deferred_events(), 2, "three taken, one perceived");
+    DecisionCollector::observe_events(&mut k, &page).unwrap();
+    assert_eq!(k.deferred_events(), 3, "one more, to the limit");
+    DecisionCollector::observe_events(&mut k, &page).unwrap();
+    assert_eq!(k.deferred_events(), 3, "none past it");
+    assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("nexus")).and_then(Value::as_int), Some(4), "the cursor stays at the last event taken");
+    assert_eq!(k.filter_events(Some("edict:world"), Some(event::OBSERVATION_BACKLOG)).len(), 1, "the refusal is reported");
+}
+
+/// A world behind the NEXUS contract that holds facts, and whose journal can answer that the kernel's cursor is past
+/// its head (`STALE_CURSOR`) or that the history after it is gone.
+struct FactWorld {
+    facts: Vec<Fact>,
+    read: Option<ErrorCode>,
+    answers: bool,
+}
+
+impl Provider for FactWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        ServiceDescriptor::new("edict:world", "facts", "1")
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(Frontier { revision: Revision("r9".into()), cursor: 40, tick: 9 })
+    }
+    fn query_at(&self, _f: Option<&Frontier>, _q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+        if !self.answers {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "down"));
+        }
+        Ok(ProjectionPage { frontier: self.get_frontier("w")?, items: self.facts.iter().map(Fact::to_value).collect() })
+    }
+    fn read_events(&self, _scope: &str, _after: nexus::Cursor, through: Option<nexus::Cursor>, _f: &nexus::EventFilter, _o: &Observer, _l: usize) -> Result<EventPage> {
+        match self.read {
+            Some(code) => Err(NexusError::new(code, "the cursor does not continue")),
+            None => Ok(EventPage { events: vec![], next_cursor: through.unwrap_or(0), frontier: self.get_frontier("w")? }),
+        }
+    }
+}
+
+/// NEXUS §10: "Suspend dependent processing on an unresolved gap. Recover by replay or compatible snapshot and
+/// cursor"; spec 6.3. The kernel answers the composition's `resynchronize` itself: the world's facts at the frontier
+/// replace the beliefs that world gave its actors, a plan resting on them is suspended, and the journal is read on from
+/// the frontier's cursor; a world that cannot answer leaves the gap unresolved (an error). The same happens when, at
+/// B2, the world says the kernel's cursor is past its head (`STALE_CURSOR`), as when it says its history is gone. Before,
+/// the kernel took the contract's default, which acknowledged the gap and reconciled nothing, and a `STALE_CURSOR` at B2
+/// was dropped (BA-CAR-001 AN-08.T3).
+#[test]
+fn the_kernel_resynchronizes_from_the_world_behind_the_contract() {
+    let observer = Observer::unrestricted("animus");
+    let learned = |k: &mut AnimusKernel| {
+        for id in ["agent:a", "agent:b"] {
+            k.create_agent(AgentRecord::new(id, "watcher")).unwrap();
+        }
+        k.start().unwrap();
+        // agent:a learned the gate from the world's journal; agent:b believes it from a rumour.
+        k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "gate".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "edict:world".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
+        believe(k, "agent:b", "gate.open", true.into());
+        k.plans.insert("agent:a".into(), plan_on("gate.open"));
+        k.plans.insert("agent:b".into(), plan_on("gate.open"));
+    };
+    let shut = vec![Fact::new("gate", "open", false.into(), 9, "r9", "world.gates")];
+
+    let mut k = AnimusKernel::new(KernelConfig::new("resync", 1));
+    learned(&mut k);
+    let world = FactWorld { facts: shut.clone(), read: None, answers: true };
+    let frontier = world.get_frontier("w").unwrap();
+    DecisionCollector::resynchronize(&mut k, &world, &observer, &frontier).unwrap();
+    assert!(!k.plans["agent:a"].valid, "the plan resting on what the world told is suspended at once");
+    k.step(1, 10).unwrap();
+    assert_eq!(held(&k, "agent:a", "gate.open"), Value::Bool(false), "the world's fact replaces what it told the actor");
+    assert!(!k.plans["agent:a"].valid, "and the plan resting on it is suspended");
+    assert_eq!(held(&k, "agent:b", "gate.open"), Value::Bool(true), "a rumour is not corrected by what the actor may not see");
+    assert!(k.plans["agent:b"].valid);
+    assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("nexus")).and_then(Value::as_int), Some(40), "read on from the frontier");
+    assert_eq!(k.filter_events(Some("edict:world"), Some(event::PROVIDER_RESYNCHRONIZED)).len(), 1);
+
+    // A world that cannot answer leaves the gap unresolved.
+    let mut k = AnimusKernel::new(KernelConfig::new("resync:down", 1));
+    learned(&mut k);
+    let down = FactWorld { facts: shut.clone(), read: None, answers: false };
+    assert!(DecisionCollector::resynchronize(&mut k, &down, &observer, &frontier).is_err());
+    assert_eq!(held(&k, "agent:a", "gate.open"), Value::Bool(true));
+
+    // At B2: a cursor past the world's head, and a history that is gone, are both resynchronized.
+    for code in [ErrorCode::StaleCursor, ErrorCode::HistoryGap] {
+        let mut k = AnimusKernel::new(KernelConfig::new("resync:b2", 1));
+        learned(&mut k);
+        let world = FactWorld { facts: shut.clone(), read: Some(code), answers: true };
+        DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &world, &observer, 100).unwrap();
+        assert_eq!(held(&k, "agent:a", "gate.open"), Value::Bool(false), "{code:?}");
+        assert_eq!(k.resync_count, 1, "{code:?}");
+    }
+}
+
+/// BA-CAR-001 AN-08.T4: "Unrelated subjects and providers continue according to the failure-isolation contract" (spec
+/// 18: "Provider unavailable | Suspend affected operations; retain independent work"; V-017). While one world fails,
+/// an actor whose decisions rest on nothing of it goes on deciding and dispatching, and the other world's events still
+/// reach the actors.
+#[test]
+fn unrelated_subjects_decide_and_dispatch_while_a_provider_fails() {
+    use animus::motivation::{AgentActionDef, GoalDef};
+    let mut k = AnimusKernel::new(KernelConfig::new("isolation", 1));
+    let feed = Feed::default();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    let mut broken = animus::world_provider::ReferenceGraphWorld::new("w_bad");
+    broken.unavailable = true;
+    k.register_provider(Box::new(broken)).unwrap();
+    k.perception_rules = vec![news_rule()];
+    k.goals.push(GoalDef {
+        id: "goal:rest".into(),
+        priority_class: 1,
+        urgency: 100,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: BTreeMap::from([("agent:a.rested".to_string(), Value::Bool(true))]),
+        min_commitment_ticks: 0,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: BTreeMap::new(),
+        terms: vec![],
+    });
+    k.actions.push(AgentActionDef {
+        id: "action:rest".into(),
+        preconditions: BTreeMap::new(),
+        predicted_effects: BTreeMap::from([("agent:a.rested".to_string(), Value::Bool(true))]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    });
+    k.create_agent(AgentRecord::new("agent:a", "sleeper")).unwrap();
+    k.start().unwrap();
+    feed.commit(1, "x", Value::map([("note", 5.into())]), None);
+    k.step(1, 10).unwrap();
+    assert!(k.inspect().failed_providers.contains(&"w_bad".to_string()), "the failed world is isolated");
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(5), "the other world's events still arrive");
+    let sent = k.take_dispatched();
+    assert_eq!(sent.iter().map(|i| (i.agent_id.as_str(), i.action_type.as_str())).collect::<Vec<_>>(), [("agent:a", "action:rest")], "and the actor decides and dispatches");
 }

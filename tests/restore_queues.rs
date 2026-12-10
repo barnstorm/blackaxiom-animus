@@ -85,7 +85,7 @@ fn a_snapshot_from_before_the_queues_were_saved_loads_with_none() {
     .unwrap();
     let Value::Map(mut top) = k.export_snapshot() else { unreachable!() };
     let Value::Map(body) = top.get_mut("body").unwrap() else { unreachable!() };
-    for key in ["scheduled_events", "cancelled_tokens", "next_sched_token", "next_activity_seq", "observation_queue"] {
+    for key in ["scheduled_events", "cancelled_tokens", "next_sched_token", "next_activity_seq", "observation_queue", "host_inbox"] {
         body.remove(key);
     }
     top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());

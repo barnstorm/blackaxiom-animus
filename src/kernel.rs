@@ -33,10 +33,17 @@ pub struct KernelConfig {
     pub max_agents: usize,
     pub max_planning_expansions: u64,
     pub max_outstanding_requests: usize,
-    /// The bound on observations offered to the kernel and not yet delivered (spec 18). At the bound an offered
-    /// observation is refused. What the kernel has already taken (a committed event it reads, an observation it
-    /// makes itself) is carried instead and delivered in order; with a bound of 0 that is one event's worth a tick.
+    /// The bound on observations offered to the kernel and not yet delivered (spec 18), and the room the delivery
+    /// queue makes per pass. A host's observations wait in a lane of their own, this many at most (0 counts as 1): at
+    /// the bound an offered observation is refused with backpressure, and otherwise it is delivered at the next step,
+    /// beside the world's carried work and not behind all of it (spec 13: "Apply aging or a fair queue to prevent
+    /// starvation"). What the kernel has already taken (a committed event it reads, an observation it makes itself)
+    /// is carried instead and delivered in order.
     pub max_queue_depth: usize,
+    /// The hard limit on committed world events read and not yet perceived (spec 18: "Set finite limits for ... queue
+    /// entries"; spec 13: "Record backlog"). At the limit the kernel reads no further events from a world: they stay in
+    /// the world's journal, nothing is dropped, and each refused read is reported (`observation.backlog`).
+    pub max_carried_events: usize,
     pub min_fidelity_residence_ticks: Tick,
     pub goal_hysteresis: i64,
     /// Spec 9 (failure cooldowns) and 10.3: after an action fails, or the world refuses it at admission (a
@@ -70,6 +77,7 @@ impl KernelConfig {
             goal_hysteresis: 50,
             failure_cooldown_ticks: DEFAULT_FAILURE_COOLDOWN,
             journal_retention_ticks: None,
+            max_carried_events: 4096,
         }
     }
 }
@@ -382,6 +390,7 @@ struct CycleState {
     observation_queue: VecDeque<Observation>,
     deferred_events: VecDeque<DeferredEvent>,
     deferred_observations: VecDeque<Observation>,
+    host_inbox: VecDeque<Observation>,
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
     executed_scheduled: Vec<ScheduledEvent>,
@@ -424,7 +433,7 @@ macro_rules! cycle_fields {
         $apply!($source, $target:
             tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
             intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
-            observation_proposals, applied_outcomes, journal_closed, observation_queue, deferred_events, deferred_observations,
+            observation_proposals, applied_outcomes, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
             contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
@@ -527,6 +536,8 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("observation_queue", "snapshot:/observation_queue"),
     ("deferred_events", "snapshot:/deferred_events"),
     ("deferred_observations", "snapshot:/deferred_observations"),
+    ("host_inbox", "snapshot:/host_inbox"),
+    ("host_offered_in_tx", "snapshot:/provisional_before/offered"),
     ("scheduled_events", "snapshot:/scheduled_events"),
     ("cancelled_tokens", "snapshot:/cancelled_tokens"),
     ("executed_scheduled", "diagnostic"),
@@ -652,6 +663,13 @@ pub struct AnimusKernel {
     /// Observations the kernel itself made that did not fit the queue, in order; delivered at the next drain, ahead
     /// of anything newer (spec 13: deferred work is carried forward, nothing dropped).
     deferred_observations: VecDeque<Observation>,
+    /// The host's lane: observations offered through `push_observation` (or `al_receive`), in order, at most
+    /// `max_queue_depth` of them; delivered at the next step after the world's carried observations of that pass
+    /// (spec 13: a fair queue, so neither stream starves the other).
+    host_inbox: VecDeque<Observation>,
+    /// What a host offered while a decision transaction was prepared: an abort does not take back what the kernel
+    /// accepted (spec 15: "Do not discard committed outcomes"; BA-CAR-001 AN-08.T2), so these go back into the lane.
+    host_offered_in_tx: Vec<Observation>,
     /// Priority-ordered scheduled events with cancellation tokens (spec 13).
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
@@ -790,6 +808,8 @@ impl AnimusKernel {
             observation_queue: VecDeque::new(),
             deferred_events: VecDeque::new(),
             deferred_observations: VecDeque::new(),
+            host_inbox: VecDeque::new(),
+            host_offered_in_tx: Vec::new(),
             scheduled_events: BTreeMap::new(),
             cancelled_tokens: BTreeSet::new(),
             executed_scheduled: Vec::new(),
@@ -2019,6 +2039,7 @@ impl AnimusKernel {
             self.record_event(&instance, event::TRANSACTION_DISCARDED, &old, "UNDECIDED");
         }
         self.provisional_tx.insert(tx_id.into(), self.tick);
+        self.host_offered_in_tx.clear();
         self.provisional_backup = Some((tx_id.into(), Backup::Cycle(Box::new(CycleState::capture(self)))));
         Ok(())
     }
@@ -2029,6 +2050,7 @@ impl AnimusKernel {
         }
         if self.provisional_backup.as_ref().map_or(false, |(id, _)| id == tx_id) {
             self.provisional_backup = None;
+            self.host_offered_in_tx.clear();
         }
         Ok(())
     }
@@ -2058,6 +2080,7 @@ impl AnimusKernel {
                 for id in acquired {
                     self.release_reservation(&id);
                 }
+                let offered = std::mem::take(&mut self.host_offered_in_tx);
                 match backup {
                     Backup::Cycle(state) => state.restore(self),
                     Backup::Snapshot(body) => {
@@ -2065,6 +2088,8 @@ impl AnimusKernel {
                         self.restore_snapshot(&Value::map([("body", body), ("checksum", checksum.as_str().into())]))?;
                     }
                 }
+                // What the host offered during the transaction was accepted: it waits in the lane again.
+                self.host_inbox.extend(offered);
             }
         }
         Ok(())
@@ -2306,7 +2331,8 @@ impl AnimusKernel {
         ]
         .into_iter()
         // Written only when the host set one, so a configuration without it hashes as it did.
-        .chain(self.cfg.journal_retention_ticks.map(|n| ("journal_retention_ticks", Value::from(n)))))
+        .chain(self.cfg.journal_retention_ticks.map(|n| ("journal_retention_ticks", Value::from(n))))
+        .chain((self.cfg.max_carried_events != 4096).then(|| ("max_carried_events", Value::from(self.cfg.max_carried_events as i64)))))
     }
 
     /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
@@ -2496,12 +2522,20 @@ impl AnimusKernel {
     /// Record backlog and oldest-event age. Apply aging or a fair queue to prevent starvation."), so nothing
     /// offered meanwhile is put ahead of it or takes the room it waits for. The host offers again once the backlog
     /// (`deferred_events`, `deferred_observations`) is gone.
+    /// Offers a host's observation (spec 15 "Observe"). It waits in the host's lane, delivered at the next step after
+    /// the world's carried observations of that pass; at the lane's bound (`max_queue_depth`, 0 counting as 1) it is
+    /// refused with backpressure (spec 18: "Reject new work when a hard limit is reached"). The world's carried work
+    /// does not hold it back, and it does not hold that work back (spec 13: "Apply aging or a fair queue to prevent
+    /// starvation"). One accepted while a decision transaction is prepared survives the transaction's abort.
     pub fn push_observation(&mut self, obs: Observation) -> Result<()> {
-        if self.observation_queue.len() >= self.cfg.max_queue_depth || !self.deferred_events.is_empty() || !self.deferred_observations.is_empty() {
+        if self.host_inbox.len() >= self.cfg.max_queue_depth.max(1) {
             self.backpressure_rejections += 1;
             return Err(NexusError::new(ErrorCode::WorkLimitReached, "observation queue backpressure"));
         }
-        self.observation_queue.push_back(obs);
+        if !self.provisional_tx.is_empty() {
+            self.host_offered_in_tx.push(obs.clone());
+        }
+        self.host_inbox.push_back(obs);
         Ok(())
     }
 
@@ -2627,6 +2661,19 @@ impl AnimusKernel {
         } else {
             self.deferred_observations.push_back(obs);
         }
+    }
+
+    /// How many more committed events the kernel may take from `source` now (spec 18: a hard limit on queue entries).
+    /// `None` at the limit: the read is refused, reported once per refusal as `observation.backlog` with the number
+    /// carried, and the events stay in the world's journal.
+    fn carry_room(&mut self, source: &str) -> Option<usize> {
+        let carried = self.deferred_events.len();
+        let room = self.cfg.max_carried_events.saturating_sub(carried);
+        if room == 0 {
+            self.record_event(source, event::OBSERVATION_BACKLOG, &carried.to_string(), "CARRIED_LIMIT");
+            return None;
+        }
+        Some(room)
     }
 
     /// Moves carried observations back into the queue, in order, as long as it has room.
@@ -3316,9 +3363,19 @@ impl AnimusKernel {
         for ev in before {
             self.perceive_event(pid, ev, now);
         }
+        // The snapshot's word goes only to an actor this world told of the fact before (a source of its belief is the
+        // world or its snapshot): the world's facts reach an actor through what it may perceive (spec 8; V-005), and a
+        // gap does not widen that. An actor that believes the same thing from elsewhere is told nothing.
+        let snapshot_source = format!("snapshot:{pid}");
         for fact in &snap.facts {
             if fact.arguments.is_empty() {
-                let holders: Vec<String> = self.beliefs.iter().filter(|(_, bs)| bs.beliefs.contains_key(&(fact.subject.clone(), fact.predicate.clone()))).map(|(id, _)| id.clone()).collect();
+                let key = (fact.subject.clone(), fact.predicate.clone());
+                let holders: Vec<String> = self
+                    .beliefs
+                    .iter()
+                    .filter(|(_, bs)| bs.beliefs.get(&key).is_some_and(|b| b.sources.contains(pid) || b.sources.contains(&snapshot_source)))
+                    .map(|(id, _)| id.clone())
+                    .collect();
                 for recipient in holders {
                     self.carry_observation(Observation {
                         recipient,
@@ -3355,6 +3412,16 @@ impl AnimusKernel {
                 woken.push(agent_id.clone());
             }
         }
+        // The operations that depend on affected facts are suspended (spec 6.3): an intent of a woken actor that is still
+        // the kernel's own (dispatched and not yet handed to an executor) is cancelled, its reservations released, and
+        // the actor plans again from the reconciled beliefs; one an executor already has is the executor's, and its
+        // owner validates it at commit (spec 11.3).
+        let suspended: Vec<String> = self.intents.values().filter(|i| i.status == IntentStatus::Dispatched && woken.contains(&i.agent_id) && !negotiation::is_message(&i.action_type)).map(|i| i.intent_id.clone()).collect();
+        for id in suspended {
+            let agent = self.intents[&id].agent_id.clone();
+            let _ = self.apply_outcome_unchecked(ActionOutcome { intent_id: id.clone(), outcome_id: format!("{id}:resynchronized"), status: IntentStatus::Cancelled, completion_tick: now, effects: Value::Null, event_refs: vec![], reason_code: ErrorCode::HistoryGap.as_str().into() });
+            self.record_event(&agent, event::INTENT_CANCELLED, &id, ErrorCode::HistoryGap.as_str());
+        }
         for id in woken {
             if let Some(a) = self.agents.get_mut(&id) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
@@ -3362,6 +3429,25 @@ impl AnimusKernel {
         }
         self.record_event(pid, event::PROVIDER_RESYNCHRONIZED, &format!("{old_cursor}->{new_cursor}"), ErrorCode::HistoryGap.as_str());
         self.resync_count += 1;
+    }
+
+    /// Resynchronizes from a world behind the NEXUS contract at `frontier`: its facts there, as the kernel's observer
+    /// may read them, are the replacement snapshot (spec 6.3), and the journal is read on from the frontier's cursor.
+    fn resynchronize_with(&mut self, world: &dyn nexus::Provider, observer: &nexus::Observer, frontier: &nexus::Frontier, tick: Tick) -> Result<()> {
+        let page = world.query_at(Some(frontier), &nexus::SharedQuery::Facts { subject: None, predicate: None }.to_value(), observer)?;
+        let snapshot = WorldSnapshot {
+            revision: frontier.revision.0.clone(),
+            cursor: frontier.cursor,
+            watermark: frontier.tick,
+            facts: page.items.iter().filter_map(|i| nexus::Fact::from_value(i).ok()).collect(),
+        };
+        let source = world.describe().instance_id;
+        let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
+        // What was carried from before the gap is the old stream's: the snapshot replaces it.
+        self.deferred_events.clear();
+        self.provider_cursors.insert("nexus".into(), snapshot.cursor);
+        self.resynchronize(&source, cursor, snapshot.cursor, &[], &snapshot, tick);
+        Ok(())
     }
 
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
@@ -3441,7 +3527,9 @@ impl AnimusKernel {
         let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
         for pid in provider_ids {
             let cursor = self.provider_cursors.get(&pid).copied().unwrap_or(0);
-            let polled = self.providers.get(&pid).unwrap().poll_page(cursor, 256);
+            // At the limit on carried events nothing more is read: the world keeps the events, the cursor stays.
+            let Some(room) = self.carry_room(&pid) else { continue };
+            let polled = self.providers.get(&pid).unwrap().poll_page(cursor, room.min(256));
             match polled {
                 // A provider that keeps the cursor contract (NEXUS §10): the kernel resumes after the page's own next
                 // cursor and reads no gap into a sequence the observer may not read (I-16); the provider says itself
@@ -3504,9 +3592,15 @@ impl AnimusKernel {
         let beliefs_world = self.beliefs_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::BELIEFS).then(|| CONTRACT_WORLD.to_string()));
         let goals_world = self.goals_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::GOALS).then(|| CONTRACT_WORLD.to_string()));
         loop {
-            // Carried observations go back into the queue as it empties, behind what was already there.
+            // Carried observations go back into the queue as it empties, behind what was already there; then the
+            // host's lane (spec 13: a fair queue).
             if self.observation_queue.is_empty() {
                 self.admit_deferred();
+            }
+            if self.observation_queue.is_empty() {
+                if let Some(obs) = self.host_inbox.pop_front() {
+                    self.observation_queue.push_back(obs);
+                }
             }
             let Some(obs) = self.observation_queue.pop_front() else { break };
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
@@ -4428,6 +4522,7 @@ impl AnimusKernel {
             ("deferred_events", Value::List(self.deferred_events.iter().map(|d| nexus::Event::to_value(&d.event)).collect())),
             ("deferred_sources", Value::List(self.deferred_events.iter().map(|d| d.source.as_deref().map_or(Value::Null, Value::from)).collect())),
             ("deferred_observations", Value::List(self.deferred_observations.iter().map(Observation::to_value).collect())),
+            ("host_inbox", Value::List(self.host_inbox.iter().map(Observation::to_value).collect())),
             // What the kernel answered through the contract (NEXUS §9; spec 17: the durable operation journal): a replayed
             // operation id is answered from its receipt, and nothing is dispatched twice.
             (
@@ -4475,7 +4570,10 @@ impl AnimusKernel {
                         k.snapshot_body()
                     }
                 };
-                m.insert("provisional_before".into(), Value::map([("tx", tx.as_str().into()), ("body", before)]));
+                m.insert(
+                    "provisional_before".into(),
+                    Value::map([("tx", tx.as_str().into()), ("body", before), ("offered", Value::List(self.host_offered_in_tx.iter().map(Observation::to_value).collect()))]),
+                );
             }
         }
         body
@@ -4734,6 +4832,8 @@ struct Restored {
     observation_queue: VecDeque<Observation>,
     deferred_events: VecDeque<DeferredEvent>,
     deferred_observations: VecDeque<Observation>,
+    host_inbox: VecDeque<Observation>,
+    host_offered_in_tx: Vec<Observation>,
     life: crate::life::ParsedLife,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
     observation_proposals: Vec<ActionIntent>,
@@ -4803,6 +4903,8 @@ impl Restored {
             }
         }
         let deferred_observations: VecDeque<Observation> = list_of(body, "deferred_observations").iter().filter_map(Observation::from_value).collect();
+        let host_inbox: VecDeque<Observation> = list_of(body, "host_inbox").iter().filter_map(Observation::from_value).collect();
+        let host_offered_in_tx: Vec<Observation> = body.get("provisional_before").map(|p| list_of(p, "offered").iter().filter_map(Observation::from_value).collect()).unwrap_or_default();
         let applied_outcomes: BTreeSet<String> = list_of(body, "applied_outcomes").iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
         let provider_cursors = st
             .get("provider_cursors")
@@ -5004,6 +5106,8 @@ impl Restored {
             observation_queue,
             deferred_events,
             deferred_observations,
+            host_inbox,
+            host_offered_in_tx,
             life,
             nexus_receipts,
             observation_proposals,
@@ -5047,6 +5151,8 @@ impl Restored {
             observation_queue,
             deferred_events,
             deferred_observations,
+            host_inbox,
+            host_offered_in_tx,
             life,
             nexus_receipts,
             observation_proposals,
@@ -5058,6 +5164,8 @@ impl Restored {
         k.observation_queue = observation_queue;
         k.deferred_events = deferred_events;
         k.deferred_observations = deferred_observations;
+        k.host_inbox = host_inbox;
+        k.host_offered_in_tx = host_offered_in_tx;
         // What the kernel put to the world for an actor's beliefs and goals belongs to the state being replaced; the
         // replay resubmits each id, and the world answers from its receipts (NEXUS §9).
         k.belief_receipts.clear();
@@ -5377,32 +5485,25 @@ impl nexus::DecisionCollector for AnimusKernel {
                 self.perceive_deferred(deferred, tick);
             }
             let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
-            match world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, 256) {
-                Ok(page) => {
-                    self.perceive_bounded(page.events, tick, None);
-                    self.provider_cursors.insert("nexus".into(), page.next_cursor);
-                }
-                Err(e) if e.code == ErrorCode::HistoryGap => {
-                    // The world's history after the cursor is gone (NEXUS §10, §20): resynchronize the scope from the
-                    // world's facts at its frontier, as a detected gap is from a provider's snapshot (spec 6.3, 18).
-                    let snapshot = world.get_frontier(nexus::journal::WORLD).and_then(|f| {
-                        world
-                            .query_at(None, &nexus::SharedQuery::Facts { subject: None, predicate: None }.to_value(), observer)
-                            .map(|page| WorldSnapshot {
-                                revision: f.revision.0,
-                                cursor: f.cursor,
-                                watermark: f.tick,
-                                facts: page.items.iter().filter_map(|i| nexus::Fact::from_value(i).ok()).collect(),
-                            })
-                    });
-                    if let Ok(snapshot) = snapshot {
-                        let source = world.describe().instance_id;
-                        self.provider_cursors.insert("nexus".into(), snapshot.cursor);
-                        self.resynchronize(&source, cursor, snapshot.cursor, &[], &snapshot, tick);
+            let source = world.describe().instance_id;
+            if let Some(room) = self.carry_room(&source) {
+                match world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, room.min(256)) {
+                    Ok(page) => {
+                        self.perceive_bounded(page.events, tick, None);
+                        self.provider_cursors.insert("nexus".into(), page.next_cursor);
                     }
+                    // The world's history after the cursor is gone, or the cursor is past its head (NEXUS §8, §10, §20):
+                    // resynchronize the scope from the world's facts at its frontier, as a detected gap is from a
+                    // provider's snapshot (spec 6.3, 18). One the world cannot give leaves the cursor, and the kernel
+                    // asks again at the next collection.
+                    Err(e) if matches!(e.code, ErrorCode::HistoryGap | ErrorCode::StaleCursor) => {
+                        if let Ok(frontier) = world.get_frontier(nexus::journal::WORLD) {
+                            let _ = self.resynchronize_with(world, observer, &frontier, tick);
+                        }
+                    }
+                    // Any other read error leaves the cursor where it was; the world's next answer is read at the next collection.
+                    Err(_) => {}
                 }
-                // Any other read error leaves the cursor where it was; the world's next answer is read at the next collection.
-                Err(_) => {}
             }
         }
         // An actor with a world entity and no location of its own starts where the world holds its individual (AUTH-005):
@@ -5450,6 +5551,16 @@ impl nexus::DecisionCollector for AnimusKernel {
         self.commit_provisional(tx_id)
     }
 
+    /// Rebuilds what the kernel holds from the world after a gap in its journal (NEXUS §10: "Recover by replay or
+    /// compatible snapshot and cursor"; spec 6.3; BA-CAR-001 AN-08.T3): reads the world's facts at `frontier` through
+    /// `observer`, reconciles the beliefs the world gave its actors and the plans and intents resting on them, and
+    /// reads on from `frontier.cursor`. A world that cannot answer leaves the gap unresolved (an error), and the
+    /// composition asks again.
+    fn resynchronize(&mut self, world: &dyn nexus::Provider, observer: &nexus::Observer, frontier: &nexus::Frontier) -> Result<()> {
+        let tick = self.tick;
+        self.resynchronize_with(world, observer, frontier, tick)
+    }
+
     fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
         // A failed tick drops what the world queued (NEXUS §11): the puts made for it are forgotten, and no
         // receipt will name them. The next collection puts again under its own ids.
@@ -5471,7 +5582,11 @@ impl nexus::DecisionCollector for AnimusKernel {
             return Ok(());
         }
         let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
-        let fresh: Vec<nexus::Event> = events.iter().filter(|e| e.sequence > cursor).cloned().collect();
+        // At the limit on carried events nothing more is taken: the cursor stays and the next collection reads them
+        // from the world's journal.
+        let source = events.first().map(|e| e.source.clone()).unwrap_or_default();
+        let Some(room) = (if events.iter().any(|e| e.sequence > cursor) { self.carry_room(&source) } else { Some(0) }) else { return Ok(()) };
+        let fresh: Vec<nexus::Event> = events.iter().filter(|e| e.sequence > cursor).take(room).cloned().collect();
         if let Some(last) = fresh.iter().map(|e| e.sequence).max() {
             self.provider_cursors.insert("nexus".into(), last);
         }
