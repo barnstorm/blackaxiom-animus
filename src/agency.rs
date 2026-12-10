@@ -401,6 +401,9 @@ pub struct SharedPlanTask {
     pub assignment_id: Option<String>,
     pub status: AssignmentStatus,
     pub declined_by: BTreeSet<String>,
+    /// The intent the assignee issued for this step once it accepted the assignment (A5.3: "Store one plan
+    /// definition with separate progress records"): the intent's outcome is the assignment's.
+    pub intent_id: Option<String>,
 }
 
 impl SharedPlanTask {
@@ -413,6 +416,7 @@ impl SharedPlanTask {
             ("assignment_id", self.assignment_id.as_deref().map_or(Value::Null, Value::from)),
             ("status", self.status.as_str().into()),
             ("declined_by", Value::List(self.declined_by.iter().map(|s| s.as_str().into()).collect())),
+            ("intent_id", self.intent_id.as_deref().map_or(Value::Null, Value::from)),
         ])
     }
 
@@ -429,6 +433,7 @@ impl SharedPlanTask {
                 .and_then(Value::as_list)
                 .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
+            intent_id: v.get("intent_id").and_then(Value::as_str).map(str::to_string),
         })
     }
 }
@@ -461,7 +466,8 @@ pub struct CollectiveAgent {
     pub lease_ticks: Tick,
     /// When true, the kernel runs the autonomous goal-selection, planning, and assignment lifecycle for this collective.
     pub autonomous: bool,
-    /// When true, recipients automatically accept/decline by priority; when false, recipients respond explicitly.
+    /// When true, each recipient answers for itself when the assignment is proposed (its own priorities, or the
+    /// decision point when one is installed); when false, a host answers for it through `respond_assignment`.
     pub auto_accept: bool,
 }
 

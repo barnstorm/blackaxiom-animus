@@ -97,6 +97,14 @@ kernel_events! {
     PROPOSAL_COMMITTED = "proposal.committed", "proposal";
 }
 
+/// What a collective's leader is told (addendum A5.3: "Propagate outcomes upward only through permitted reports").
+pub mod collective {
+    /// An assignment of the collective that ended badly and that the collective's configured response hands up:
+    /// the leader comes to believe `<collective>.assignment_escalated = <the assignment's status>`, with the
+    /// assignment and the reason as evidence.
+    pub const ASSIGNMENT_ESCALATED: &str = "assignment_escalated";
+}
+
 /// The event type logged when an assignment enters `status` (A5.2): `assignment.<status>`.
 pub fn assignment_event(status: AssignmentStatus) -> String {
     format!("assignment.{}", status.as_str())
@@ -273,6 +281,8 @@ pub fn builtin_vocabulary() -> Vocabulary {
     }
     // The estimate of a route to a place, which only a query teaches.
     define(SymbolKind::Predicate, place::ROUTE, Value::map([("query", "route".into()), ("type", "map".into())]));
+    // What a collective's leader is told of an assignment handed up to it: the subject is the collective.
+    define(SymbolKind::Predicate, collective::ASSIGNMENT_ESCALATED, Value::map([("report", "assignment".into()), ("type", "string".into())]));
     v
 }
 

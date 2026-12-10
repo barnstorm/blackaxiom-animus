@@ -272,9 +272,11 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.of_kind(Action).count(), 1);
 
     // The facts the kernel itself supplies or teaches: where the agent is, the reference sensor's `open`, and
-    // the three an opportunity and the five a place are described by, and the route to a place.
+    // the three an opportunity and the five a place are described by, the route to a place, and what a
+    // collective's leader is told of an assignment handed up to it.
     let predicates: Vec<&str> = v.of_kind(Predicate).map(|s| s.id.as_str()).collect();
-    assert_eq!(predicates, ["access", "at", "available", "capacity", "hazard", "location", "offers", "open", "route", "within"]);
+    assert_eq!(predicates, ["access", "assignment_escalated", "at", "available", "capacity", "hazard", "location", "offers", "open", "route", "within"]);
+    assert_eq!(v.get(Predicate, "assignment_escalated").unwrap().definition.get("report").and_then(Value::as_str), Some("assignment"));
     assert_eq!(v.get(Predicate, "open").unwrap().definition.get("sensor").and_then(|s| s.get("id")).and_then(Value::as_str), Some("perception:reference_open"));
     // A place's hazard is taught by the reference world's sensor and by the kernel's own location query: one name, one definition saying both.
     let hazard = &v.get(Predicate, "hazard").unwrap().definition;
@@ -283,7 +285,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 43 + 1 + 10);
+    assert_eq!(v.len(), 43 + 1 + 11);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);

@@ -66,7 +66,18 @@ pub enum DecisionRequest {
     /// (`nexus::NarrativeRequest::to_value`). There are no candidates: `Choose` accepts it and `Decline` refuses
     /// it; with nobody answering it is refused (rule 3: the fixed default).
     Narrative { agent_id: String, tick: Tick, request: Value },
+    /// Whether the actor takes an assignment proposed to it (addendum A5.2: "The recipient must accept or decline
+    /// according to the applicable policy"). `assignment` is the assignment as data (id, issuer, recipient,
+    /// activity, scope, priority class, deadline, compulsory, status, cause). The candidates are
+    /// [`ASSIGNMENT_ACCEPT`] and [`ASSIGNMENT_DECLINE`], the reference answer first: the actor declines when a goal
+    /// of its own is of a higher priority class than the assignment. `Decline` declines it. A compulsory
+    /// assignment is never put: there is nothing to choose.
+    Assignment { agent_id: String, tick: Tick, assignment: Value, candidates: Vec<String> },
 }
+
+/// The two answers to [`DecisionRequest::Assignment`].
+pub const ASSIGNMENT_ACCEPT: &str = "accept";
+pub const ASSIGNMENT_DECLINE: &str = "decline";
 
 /// The answer: take candidate `i`, or do nothing this time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,13 +106,17 @@ impl DecisionRequest {
             DecisionRequest::SelectGoal { candidates, .. } => candidates.len(),
             DecisionRequest::NextAction { candidates, .. } => candidates.len(),
             DecisionRequest::Narrative { .. } => 0,
+            DecisionRequest::Assignment { candidates, .. } => candidates.len(),
         }
     }
 
     /// The actor the choice is for.
     pub fn agent_id(&self) -> &str {
         match self {
-            DecisionRequest::SelectGoal { agent_id, .. } | DecisionRequest::NextAction { agent_id, .. } | DecisionRequest::Narrative { agent_id, .. } => agent_id,
+            DecisionRequest::SelectGoal { agent_id, .. }
+            | DecisionRequest::NextAction { agent_id, .. }
+            | DecisionRequest::Narrative { agent_id, .. }
+            | DecisionRequest::Assignment { agent_id, .. } => agent_id,
         }
     }
 
@@ -154,6 +169,13 @@ impl DecisionRequest {
                 ("agent_id", agent_id.as_str().into()),
                 ("tick", (*tick).into()),
                 ("request", request.clone()),
+            ]),
+            DecisionRequest::Assignment { agent_id, tick, assignment, candidates } => Value::map([
+                ("kind", "assignment".into()),
+                ("agent_id", agent_id.as_str().into()),
+                ("tick", (*tick).into()),
+                ("assignment", assignment.clone()),
+                ("candidates", Value::List(candidates.iter().map(|c| c.as_str().into()).collect())),
             ]),
         }
     }

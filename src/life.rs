@@ -205,7 +205,7 @@ impl FidelityPolicy {
 // ----------------------------------------------------------------------------------------------- collectives
 
 /// A group that hands work to its members (A5): it gathers candidate targets from what it believes, ranks them
-/// with an ORACLE utility evaluator, and assigns members to the best. It reads beliefs only, never the world, so a
+/// with the kernel's own reference utility evaluator (`crate::reference`), and assigns members to the best. It reads beliefs only, never the world, so a
 /// wrong belief sends members somewhere the world then refuses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectiveDef {
@@ -293,7 +293,7 @@ impl CollectiveDef {
     }
 }
 
-fn assignment_value(a: &AssignmentRecord, target: Option<&String>) -> Value {
+pub(crate) fn assignment_value(a: &AssignmentRecord, target: Option<&String>) -> Value {
     Value::map([
         ("id", a.assignment_id.as_str().into()),
         ("issuer", a.issuer_id.as_str().into()),
@@ -644,7 +644,7 @@ impl AnimusKernel {
                 .iter()
                 .filter(|m| !busy.contains(*m))
                 .filter(|m| self.agents.get(*m).map_or(false, |a| def.required_capabilities.iter().all(|c| a.capabilities.contains(c))))
-                .map(|m| (self.agents[m].active_intents.len(), m.clone()))
+                .map(|m| (self.open_intents_of(m), m.clone()))
                 .collect();
             free.sort();
             let mut free: Vec<String> = free.into_iter().map(|(_, m)| m).collect();
@@ -672,19 +672,14 @@ impl AnimusKernel {
                         continue;
                     }
                     self.assignment_targets.insert(id.clone(), target.clone());
-                    // The member answers by its own priorities (A5.2): more important business declines.
-                    // What it would choose to do now, judged on its own beliefs, not only what it chose last tick.
-                    let own = {
-                        let (goals, _) = self.profile_for(&member);
-                        let bs = self.beliefs.get(&member).unwrap_or(&empty);
-                        self.agents.get(&member).and_then(|a| crate::motivation::select_goal(a, bs, &goals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class)).unwrap_or(i64::MIN)
-                    };
-                    if !def.compulsory && own > def.priority_class {
-                        let _ = self.update_assignment_status(&id, AssignmentStatus::Declined);
+                    // The member answers for itself (A5.2): by its own priorities, more important business declining,
+                    // judged on what it would choose to do now on its own beliefs; or by the decision point, when one
+                    // stands in front. One rule for every collective (`decide_assignment`).
+                    let proposed = self.assignments[&id].clone();
+                    let (accept, reason) = self.decide_assignment(&proposed);
+                    if self.respond_assignment(&id, accept, reason).is_err() || !accept {
                         continue;
                     }
-                    let _ = self.update_assignment_status(&id, AssignmentStatus::Accepted);
-                    let _ = self.update_assignment_status(&id, AssignmentStatus::Active);
                     let ranked_on: Vec<Value> = def
                         .score
                         .iter()

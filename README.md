@@ -17,7 +17,7 @@ cargo run --release --bin animus -- bench 1000
 
 - **Core Kernel & Lifecycle (`animus::kernel`, `animus::types`)**: Instance lifecycle (`CREATED`, `READY`, `RUNNING`, `PAUSED`, `DRAINING`, `STOPPED`, `FAILED`), 10-step update cycle, authority map rejecting overlapping ownership (`V-004`), `Observation` read-only mode (`V-003`), external clock & strict watermark enforcement (`V-018`), bounded queue backpressure (`V-021`), provider failure isolation (`V-017`), event-gap resynchronization (`V-016`), read-only `KernelInspector`, and `HostAdapter` portability (`V-019`).
 - **Perception, Beliefs & Inference (`animus::beliefs`)**: Strict separation of authoritative world state from agent beliefs (`V-005`), confidence corroboration & conflict reconciliation, expiry/decay, bounded episodic memory, and cycle-safe `InferenceRule` evaluation.
-- **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates with threshold-crossing calculation, utility `GoalDef` selection with hysteresis & minimum commitment, GOAP planning via `oracle::algorithms::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
+- **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates with threshold-crossing calculation, utility `GoalDef` selection with hysteresis & minimum commitment, GOAP planning via the kernel's own reference planner, `animus::reference::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
 - **Reliable Execution & World Provider (`animus::world_provider`, `animus::kernel`)**: `WorldProvider` contract + standalone `ReferenceGraphWorld` with atomic reservations (`V-008`), durable operation journal, idempotent terminal outcomes (`V-009`), timeout reconciliation (`V-010`), and two-phase `TradeCoordinator` with compensation (`V-022`).
 - **Variable Fidelity (`animus::fidelity`)**: `FidelityManager` with hysteresis, pins, 9-step safe transitions (`V-011`), monotonic epoch fencing through NEXUS's `Lease` in a `LeaseManager` (`V-012`), and conserved-quantity `AggregateCohort` contraction/expansion (`V-013`).
 - **Addendum 01 (`animus::agency`, `animus::modules`)**: Persistent `ActivityInstance` with confirmed progress, urgent interrupt/resume without repeating work, recurring `RoutineDef` with idempotent occurrence keys, and both as content (A4.1, A4.4): the actor package's `activities` section (`ActivityDefinition`: the archetypes permitted to carry it out, the capabilities it requires, the goals it serves, the progress units that complete it, its conflict scope, whether it can be interrupted) and `routines` section (`RoutineSpec`: for every actor of an archetype or one named actor, the activity, its interval, first tick, and the units, overlap and scope it overrides), loaded with the rest, validated against the package's goals, archetypes, actors and activities, the required capabilities checked as shared names, and instantiated as one routine per actor named; with definitions loaded an activity must name one its subject may carry out, and an instance cites its definition's goals, `CollectiveAgent` & `AssignmentRecord` with unauthorized/cyclic delegation rejection, bounded idempotent `AdaptationEngine`, `CalibrationFixture` exact-invariant + tolerance checks, `KernelModuleLoader` with cycle rejection, and same-tick provisional `prepare`/`commit`/`abort`.
@@ -87,13 +87,40 @@ agent package and are written only when present. See `blackaxiom-nexus/A_LIFE_RE
 - Members are the active agents with the group among their memberships.
 - A target is any subject the collective believes has the named predicate. It decides on the beliefs of
   `speaks_for`, or pools its members' beliefs when there is none. It never reads the world.
-- Targets are ranked with ORACLE's utility evaluator: each believed number about the target times its weight.
+- Targets are ranked with the kernel's own reference utility evaluator (`animus::reference`): each believed
+  number about the target times its weight.
 - An assigned member comes to believe `{target}.<assigns> = true`, and `false` when the assignment ends. The
   member's own goals and actions use that belief, so an order becomes an ordinary intent.
-- A member whose own best goal has a higher priority class declines, unless the assignment is compulsory.
+- The member answers for itself. A member whose own best goal has a higher priority class declines, unless the
+  assignment is compulsory; a decision point, when one is installed, is put the assignment first
+  (`DecisionRequest::Assignment`, the answers `accept` and `decline` with the rule's own first) and what it
+  answers stands. Each transition is logged as `assignment.<status>` with the reason.
 - An assignment ends when the member's intent on that target ends (fulfilled or failed) or its lease runs out
   (expired). The leader hears each ending as the belief `{target}.<assigns>_outcome`.
 - `assignments_value()` lists them; a snapshot keeps them.
+
+**A collective that decides for itself** (A5.1 to A5.3; `CollectiveAgent` with `autonomous`, registered with
+`register_collective`). Each tick it selects a goal with the reference utility rule from the observations
+addressed to it (and its leader's beliefs, when it names one; never a member's private beliefs), plans for it with
+the reference planner over its active members' capabilities, and hands the plan out a step at a time:
+
+- The next step goes to the eligible member with the fewest open intents, then by id, as an assignment in the
+  collective's `assignment_scope`. A scope the collective was not delegated is refused (`assignment.rejected`), as
+  is a delegation that would close a cycle.
+- The recipient answers for itself, by the rule above (`auto_accept`, the default), or a host answers for it
+  through `respond_assignment` (`auto_accept: false`).
+- At its next turn the member that accepted issues the step as its own intent, under its own lease and
+  reservations; the shared plan's record of the step names the intent. A decision point is put the step as the
+  member's next action and may decline it.
+- The intent's outcome is the assignment's: committed, the step is fulfilled and the next one is handed out;
+  ended any other way, the assignment failed. An assignment nobody answered or finished by its deadline expired.
+- A declined, failed or expired assignment brings the collective's `failure_policy`: `reassign` (the step goes to
+  another member, and is planned around when there is none), `replan` (the step is left out for one lease and the
+  plan is made again), `escalate` (the step is suspended, `collective.escalated` is logged and the leader comes to
+  believe `<collective>.assignment_escalated`), or `abort` (the collective gives the goal up and leaves it alone
+  for one lease).
+- The goal, the shared plan with each step's progress, the ledger and the cooldowns are in the snapshot: a
+  restored kernel goes on as the uninterrupted one does (`tests/collective_lifecycle.rs`).
 
 **Work on offer** (spec 14.3). `affordance_perception()` returns three sensor rules. An event that describes an
 opportunity (a payload with `offer` and `available`, usually `action` and `place`) tells whoever may perceive it

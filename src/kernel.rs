@@ -1234,14 +1234,54 @@ impl AnimusKernel {
     }
 
     pub fn update_assignment_status(&mut self, assignment_id: &str, next: AssignmentStatus) -> Result<()> {
+        self.set_assignment_status(assignment_id, next, "TRANSITION")
+    }
+
+    /// Moves an assignment to `next` when the schema permits the transition, and logs it with why (A5.2: "Use an
+    /// operation receipt for the acceptance and terminal disposition"): the event names the recipient, the
+    /// assignment and the reason.
+    fn set_assignment_status(&mut self, assignment_id: &str, next: AssignmentStatus, reason: &str) -> Result<()> {
         let a = self
             .assignments
             .get_mut(assignment_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
         a.transition(next)?;
         let subj = a.recipient_id.clone();
-        self.record_event(&subj, &assignment_event(next), assignment_id, "TRANSITION");
+        self.record_event(&subj, &assignment_event(next), assignment_id, reason);
         Ok(())
+    }
+
+    /// The recipient's own answer to an assignment proposed to it (A5.2: "The recipient must accept or decline
+    /// according to the applicable policy"), and why. A compulsory assignment is accepted and nobody is asked.
+    /// Otherwise the reference rule is the recipient's own priorities: it declines when the goal it would choose
+    /// now, on its own beliefs, is of a higher priority class than the assignment. A decision point stands in
+    /// front of the rule (D1) and is put the assignment with the two answers, the rule's first.
+    pub(crate) fn decide_assignment(&mut self, assignment: &AssignmentRecord) -> (bool, &'static str) {
+        if assignment.compulsory {
+            return (true, "COMPULSORY");
+        }
+        let now = self.tick;
+        let member = assignment.recipient_id.as_str();
+        let own = {
+            let (goals, _) = self.profile_for(member);
+            let empty = BeliefStore::default();
+            let bs = self.beliefs.get(member).unwrap_or(&empty);
+            self.agents.get(member).and_then(|a| select_goal(a, bs, &goals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class)).unwrap_or(i64::MIN)
+        };
+        let accepts = own <= assignment.priority_class;
+        let Some(point) = self.decision_point.as_mut() else {
+            return if accepts { (true, "ACCEPTED") } else { (false, "HIGHER_PRIORITY") };
+        };
+        use crate::decision::{ASSIGNMENT_ACCEPT, ASSIGNMENT_DECLINE};
+        let candidates: Vec<String> = if accepts { vec![ASSIGNMENT_ACCEPT.into(), ASSIGNMENT_DECLINE.into()] } else { vec![ASSIGNMENT_DECLINE.into(), ASSIGNMENT_ACCEPT.into()] };
+        let request = crate::decision::DecisionRequest::Assignment { agent_id: member.to_string(), tick: now, assignment: crate::life::assignment_value(assignment, None), candidates };
+        match point.decide(&request) {
+            crate::decision::DecisionAnswer::Choose(i) => match &request {
+                crate::decision::DecisionRequest::Assignment { candidates, .. } => (candidates.get(i).map_or(false, |c| c == ASSIGNMENT_ACCEPT), "HOST"),
+                _ => (false, "HOST"),
+            },
+            crate::decision::DecisionAnswer::Decline => (false, "HOST_DECLINED"),
+        }
     }
 
     /// Recipient accepts or declines a proposed assignment (A5.2). On decline, triggers the issuing collective's
@@ -1255,15 +1295,20 @@ impl AnimusKernel {
             (a.issuer_id.clone(), a.recipient_id.clone())
         };
         if accept {
-            self.update_assignment_status(assignment_id, AssignmentStatus::Accepted)?;
-            self.update_assignment_status(assignment_id, AssignmentStatus::Active)?;
+            self.set_assignment_status(assignment_id, AssignmentStatus::Accepted, reason)?;
+            self.set_assignment_status(assignment_id, AssignmentStatus::Active, reason)?;
             if let Some(col) = self.collectives.get_mut(&issuer_id) {
                 if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
                     task.status = AssignmentStatus::Active;
                 }
             }
+            // Work taken on is a decision event for the recipient (spec 13): its next turn is not put off.
+            let now = self.tick;
+            if let Some(a) = self.agents.get_mut(&recipient_id) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
         } else {
-            self.update_assignment_status(assignment_id, AssignmentStatus::Declined)?;
+            self.set_assignment_status(assignment_id, AssignmentStatus::Declined, reason)?;
             self.on_collective_task_failed(&issuer_id, assignment_id, &recipient_id, AssignmentStatus::Declined, reason);
         }
         Ok(())
@@ -1280,11 +1325,20 @@ impl AnimusKernel {
             (a.issuer_id.clone(), a.recipient_id.clone())
         };
         let next = if fulfilled { AssignmentStatus::Fulfilled } else { AssignmentStatus::Failed };
-        self.update_assignment_status(assignment_id, next)?;
+        self.set_assignment_status(assignment_id, next, reason)?;
         if fulfilled {
+            // The step is done in the shared plan's progress record and in the collective's plan, which is complete
+            // when its last step is (the collective then decides again, as an agent whose plan is complete does).
+            let mut done = false;
             if let Some(col) = self.collectives.get_mut(&issuer_id) {
                 if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
                     task.status = AssignmentStatus::Fulfilled;
+                    done = true;
+                }
+            }
+            if done {
+                if let Some(plan) = self.plans.get_mut(&issuer_id) {
+                    plan.advance();
                 }
             }
         } else {
@@ -1327,6 +1381,7 @@ impl AnimusKernel {
                         task.assignee = None;
                         task.assignment_id = None;
                         task.status = AssignmentStatus::Proposed;
+                        task.intent_id = None;
                     }
                 }
             }
@@ -1352,7 +1407,7 @@ impl AnimusKernel {
                     self.carry_observation(Observation {
                         recipient: leader,
                         subject: issuer_id.to_string(),
-                        predicate: "assignment_escalated".into(),
+                        predicate: crate::vocabulary::collective::ASSIGNMENT_ESCALATED.into(),
                         value: status.as_str().into(),
                         tick: now,
                         source: format!("assignment:{assignment_id}"),
@@ -1363,15 +1418,18 @@ impl AnimusKernel {
                 }
             }
             CollectiveFailurePolicy::Abort => {
+                // The collective gives the goal up. It leaves it alone for one lease, as a collective leaves a
+                // target that just went wrong (`collective_cooldowns`): without that it would take the same goal
+                // up on the next tick and the response would be no response.
+                let mut given_up = None;
                 if let Some(col) = self.collectives.get_mut(issuer_id) {
-                    for t in &mut col.shared_plan {
-                        if !t.status.is_terminal() {
-                            t.status = AssignmentStatus::Revoked;
-                        }
-                    }
-                    col.active_goal = None;
+                    given_up = col.active_goal.take();
                     col.shared_plan.clear();
                     col.shared_plan_steps.clear();
+                    col.revision += 1;
+                }
+                if let Some(goal) = given_up {
+                    self.collective_cooldowns.insert((issuer_id.to_string(), goal), now + lease_ticks);
                 }
                 self.plans.remove(issuer_id);
             }
@@ -1392,7 +1450,6 @@ impl AnimusKernel {
         if ids.is_empty() {
             return;
         }
-        let empty = BeliefStore::default();
         for cid in ids {
             // Expire overdue assignments issued by this collective.
             let overdue: Vec<(String, String)> = self
@@ -1402,7 +1459,7 @@ impl AnimusKernel {
                 .map(|a| (a.assignment_id.clone(), a.recipient_id.clone()))
                 .collect();
             for (aid, recipient) in overdue {
-                if self.update_assignment_status(&aid, AssignmentStatus::Expired).is_ok() {
+                if self.set_assignment_status(&aid, AssignmentStatus::Expired, "DEADLINE").is_ok() {
                     self.on_collective_task_failed(&cid, &aid, &recipient, AssignmentStatus::Expired, "DEADLINE");
                 }
             }
@@ -1437,6 +1494,8 @@ impl AnimusKernel {
             } else {
                 self.goals.iter().filter(|g| col.collective_goals.contains(&g.id)).cloned().collect()
             };
+            // A goal the collective gave up (the `Abort` response) is not its candidate until its lease has run.
+            let goals: Vec<GoalDef> = goals.into_iter().filter(|g| self.collective_cooldowns.get(&(cid.clone(), g.id.clone())).map_or(true, |until| now >= *until)).collect();
             if goals.is_empty() {
                 continue;
             }
@@ -1476,6 +1535,7 @@ impl AnimusKernel {
                             assignment_id: None,
                             status: AssignmentStatus::Proposed,
                             declined_by: BTreeSet::new(),
+                            intent_id: None,
                         })
                         .collect();
                     if let Some(c) = self.collectives.get_mut(&cid) {
@@ -1526,8 +1586,9 @@ impl AnimusKernel {
                             a.lifecycle == AgentLifecycle::Active && req_caps.iter().all(|cap| a.capabilities.contains(cap))
                         })
                     })
-                    .map(|m| (self.agents[m].active_intents.len(), m.clone()))
+                    .map(|m| (self.open_intents_of(m), m.clone()))
                     .collect();
+                // The stable allocation (A5.3): the member with the fewest open intents, then by id.
                 eligible.sort();
                 if let Some((_, member)) = eligible.into_iter().next() {
                     let id = format!("assignment.{}", self.next_assignment_seq);
@@ -1552,20 +1613,12 @@ impl AnimusKernel {
                                     t.assignment_id = Some(asgn_id.clone());
                                 }
                             }
+                            // The recipient answers for itself (A5.2), unless the collective is one whose recipients
+                            // are answered for from outside, through `respond_assignment`.
                             if col.auto_accept {
-                                let own = {
-                                    let (mgoals, _) = self.profile_for(&member);
-                                    let mbs = self.beliefs.get(&member).unwrap_or(&empty);
-                                    self.agents
-                                        .get(&member)
-                                        .and_then(|a| select_goal(a, mbs, &mgoals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class))
-                                        .unwrap_or(i64::MIN)
-                                };
-                                if !col.compulsory && own > col.priority_class {
-                                    let _ = self.respond_assignment(&asgn_id, false, "HIGHER_PRIORITY");
-                                } else {
-                                    let _ = self.respond_assignment(&asgn_id, true, "ACCEPTED");
-                                }
+                                let proposed = self.assignments[&asgn_id].clone();
+                                let (accept, reason) = self.decide_assignment(&proposed);
+                                let _ = self.respond_assignment(&asgn_id, accept, reason);
                             }
                         }
                         Err(e) => {
@@ -3123,7 +3176,12 @@ impl AnimusKernel {
             }
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
-            let awaiting_outcome = self.intents.values().any(|i| i.agent_id == aid && !i.status.is_terminal());
+            let mut awaiting_outcome = self.intents.values().any(|i| i.agent_id == aid && !i.status.is_terminal());
+            // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
+            // took is its intent this turn. It goes on choosing its own goal and revising its own plan below.
+            if !awaiting_outcome && self.work_assignment(&aid) {
+                awaiting_outcome = true;
+            }
             let (mut goals, actions) = self.profile_for(&aid);
             // A goal the world ended for this actor is not its candidate again until the world sets it afresh.
             goals.retain(|g| !self.agents[&aid].ended_goals.contains(&g.id));
@@ -3353,64 +3411,124 @@ impl AnimusKernel {
                 }
             };
             if let Some(step) = offered {
-                // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
-                let (action_id, parameters) = crate::motivation::split_grounded(&step);
-                let action_def = actions.iter().find(|a| a.id == action_id).cloned();
-                let temporal = self.temporal_constraint_for(&aid, &goal.id);
-                let epoch = self.fidelity.leases.current(&aid).map_or(1, |l| l.epoch);
-                let seq = self.next_intent_seq;
-                let intent_id = format!("intent.{seq}");
-                // Spec 10.1, 11.3, AN-06.T3: acquire required reservations in stable order before dispatching.
-                let reservations = if let Some(req_res) = action_def.as_ref().map(|a| &a.required_reservations).filter(|r| !r.is_empty()) {
-                    match self.acquire_reservations(&intent_id, req_res, &parameters) {
-                        Ok(ids) => ids,
-                        Err(_) => {
-                            self.record_event(&aid, event::RESERVATION_CONFLICT, &action_id, "RESOURCE_BUSY");
-                            continue;
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
-                self.next_intent_seq += 1;
-                let deadline_tick = temporal
-                    .and_then(|t| t.deadline_tick)
-                    .or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
-                let intent = ActionIntent {
-                    intent_id: intent_id.clone(),
-                    agent_id: aid.clone(),
-                    action_type: action_id,
-                    parameters,
-                    requested_tick: now,
-                    deadline_tick,
-                    expected_revisions: BTreeMap::new(),
-                    idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
-                    execution_epoch: epoch,
-                    status: IntentStatus::Proposed,
-                    executor_id: self.fidelity.leases.current(&aid).map_or("executor:default".into(), |l| l.holder.clone()),
-                    progress: 0,
-                    reservations,
-                };
-                if self.cfg.deployment_mode == DeploymentMode::Observation {
-                    // V-003: Observation mode emits proposals only, never dispatches mutations.
-                    self.observation_proposals.push(intent);
-                } else if self.intents.len() < self.cfg.max_outstanding_requests {
-                    let mut dispatched = intent;
-                    dispatched.status = IntentStatus::Dispatched;
-                    let basis = self.basis_of(&aid, &step);
-                    self.intent_basis.insert(dispatched.intent_id.clone(), basis);
-                    self.intent_steps.insert(dispatched.intent_id.clone(), step.clone());
-                    self.intent_basis_order.push_back(dispatched.intent_id.clone());
-                    while self.intent_basis_order.len() > MAX_INTENT_BASIS {
-                        if let Some(old) = self.intent_basis_order.pop_front() {
-                            self.intent_basis.remove(&old);
-                        }
-                    }
-                    self.intents.insert(dispatched.intent_id.clone(), dispatched);
-                }
+                self.dispatch_step(&aid, &step, &actions, &goal.id);
             }
         }
         Ok(())
+    }
+
+    /// Issues the intent for a step an actor is to do now (spec 11.1): its own plan's, or the step of a shared plan
+    /// it accepted an assignment for. Either way the actor's execution constraints hold (A5.2: "The kernel must not
+    /// bypass a recipient's execution constraints"): the reservations the action requires are acquired first, the
+    /// intent goes out under the actor's lease, an Observation deployment proposes and does not dispatch, and the
+    /// limit on outstanding requests applies. Returns the id of the intent it dispatched.
+    fn dispatch_step(&mut self, aid: &str, step: &str, actions: &[AgentActionDef], goal_id: &str) -> Option<String> {
+        let now = self.tick;
+        // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
+        let (action_id, parameters) = crate::motivation::split_grounded(step);
+        let action_def = actions.iter().find(|a| a.id == action_id).cloned();
+        let temporal = self.temporal_constraint_for(aid, goal_id);
+        let epoch = self.fidelity.leases.current(aid).map_or(1, |l| l.epoch);
+        let seq = self.next_intent_seq;
+        let intent_id = format!("intent.{seq}");
+        // Spec 10.1, 11.3, AN-06.T3: acquire required reservations in stable order before dispatching.
+        let reservations = if let Some(req_res) = action_def.as_ref().map(|a| &a.required_reservations).filter(|r| !r.is_empty()) {
+            match self.acquire_reservations(&intent_id, req_res, &parameters) {
+                Ok(ids) => ids,
+                Err(_) => {
+                    self.record_event(aid, event::RESERVATION_CONFLICT, &action_id, "RESOURCE_BUSY");
+                    return None;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        self.next_intent_seq += 1;
+        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
+        let intent = ActionIntent {
+            intent_id: intent_id.clone(),
+            agent_id: aid.to_string(),
+            action_type: action_id,
+            parameters,
+            requested_tick: now,
+            deadline_tick,
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
+            execution_epoch: epoch,
+            status: IntentStatus::Proposed,
+            executor_id: self.fidelity.leases.current(aid).map_or("executor:default".into(), |l| l.holder.clone()),
+            progress: 0,
+            reservations,
+        };
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            // V-003: Observation mode emits proposals only, never dispatches mutations.
+            self.observation_proposals.push(intent);
+            return None;
+        }
+        if self.intents.len() >= self.cfg.max_outstanding_requests {
+            return None;
+        }
+        let mut dispatched = intent;
+        dispatched.status = IntentStatus::Dispatched;
+        let basis = self.basis_of(aid, step);
+        self.intent_basis.insert(dispatched.intent_id.clone(), basis);
+        self.intent_steps.insert(dispatched.intent_id.clone(), step.to_string());
+        self.intent_basis_order.push_back(dispatched.intent_id.clone());
+        while self.intent_basis_order.len() > MAX_INTENT_BASIS {
+            if let Some(old) = self.intent_basis_order.pop_front() {
+                self.intent_basis.remove(&old);
+            }
+        }
+        self.intents.insert(dispatched.intent_id.clone(), dispatched);
+        Some(intent_id)
+    }
+
+    /// How many of an actor's intents have no terminal outcome yet.
+    pub(crate) fn open_intents_of(&self, agent_id: &str) -> usize {
+        self.intents.values().filter(|i| i.agent_id == agent_id && !i.status.is_terminal()).count()
+    }
+
+    /// The step of a shared plan `agent_id` has accepted and not yet issued an intent for (A5.3: "shared plans with
+    /// subject-specific tasks"): the issuing collective, the assignment, the step and the collective's goal. The
+    /// earliest assignment first.
+    fn assigned_step(&self, agent_id: &str) -> Option<(String, String, String, String)> {
+        self.assignments.values().filter(|a| a.recipient_id == agent_id && a.status == AssignmentStatus::Active).find_map(|a| {
+            let col = self.collectives.get(&a.issuer_id)?;
+            let task = col.shared_plan.iter().find(|t| t.assignment_id.as_deref() == Some(a.assignment_id.as_str()) && t.intent_id.is_none() && t.status == AssignmentStatus::Active)?;
+            Some((a.issuer_id.clone(), a.assignment_id.clone(), task.action_step.clone(), col.active_goal.clone().unwrap_or_default()))
+        })
+    }
+
+    /// An actor's turn at the work it accepted (A5.2, A5.3): the assigned step is put to the decision point as the
+    /// actor's next action when a point is installed, and is then the actor's own intent, recorded against the
+    /// step so the intent's outcome is the assignment's. Returns whether an intent went out.
+    fn work_assignment(&mut self, aid: &str) -> bool {
+        let Some((collective_id, assignment_id, step, goal_id)) = self.assigned_step(aid) else { return false };
+        let now = self.tick;
+        if let Some(point) = self.decision_point.as_mut() {
+            let empty = BeliefStore::default();
+            let bs = self.beliefs.get(aid).unwrap_or(&empty);
+            let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.to_string(), tick: now, goal_id: goal_id.clone(), candidates: vec![candidate_for(bs, &step)], relationships: bs.relationships.clone() };
+            if point.decide(&request) != crate::decision::DecisionAnswer::Choose(0) {
+                return false;
+            }
+        }
+        let actions = self.actions.clone();
+        let Some(intent_id) = self.dispatch_step(aid, &step, &actions, &goal_id) else { return false };
+        if let Some(task) = self.collectives.get_mut(&collective_id).and_then(|c| c.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id.as_str()))) {
+            task.intent_id = Some(intent_id);
+        }
+        true
+    }
+
+    /// The assignment whose step `intent_id` carries out, if it is still active.
+    fn assignment_of_intent(&self, intent_id: &str) -> Option<String> {
+        self.collectives
+            .values()
+            .flat_map(|c| c.shared_plan.iter())
+            .find(|t| t.intent_id.as_deref() == Some(intent_id))
+            .and_then(|t| t.assignment_id.clone())
+            .filter(|id| self.assignments.get(id).map_or(false, |a| a.status == AssignmentStatus::Active))
     }
 
     /// The basis of a grounded plan step for an agent: the goal, its terms, and the cited beliefs that the
@@ -3561,6 +3679,14 @@ impl AnimusKernel {
         intent.status = outcome.status;
         let agent_id = intent.agent_id.clone();
         let intent_parameters = intent.parameters.clone();
+        // An intent that carries out a step of a shared plan reports to the collective, not to the actor's own
+        // plan (A5.3: "Propagate outcomes upward only through permitted reports"): committed, the assignment is
+        // fulfilled; ended any other way, it failed and the collective's configured response follows.
+        let assigned = if outcome.status.is_terminal() { self.assignment_of_intent(&outcome.intent_id) } else { None };
+        if let Some(assignment_id) = assigned.as_deref() {
+            let reason = if outcome.reason_code.is_empty() { outcome.status.as_str() } else { outcome.reason_code.as_str() };
+            self.report_assignment_outcome(assignment_id, outcome.status == IntentStatus::Committed, reason)?;
+        }
         if outcome.status.is_terminal() {
             self.release_reservations_for(&outcome.intent_id);
             // Action completion is a decision event (spec 13).
@@ -3588,7 +3714,7 @@ impl AnimusKernel {
             }
         }
         if outcome.status == IntentStatus::Committed {
-            if let Some(plan) = self.plans.get_mut(&agent_id) {
+            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| assigned.is_none()) {
                 plan.advance();
             }
             // A committed outcome of an intent an activity holds (A4.2: `active_intent_ids`) is a committed effect of
@@ -3612,7 +3738,7 @@ impl AnimusKernel {
                 }
             }
         } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) {
-            if let Some(plan) = self.plans.get_mut(&agent_id) {
+            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| assigned.is_none()) {
                 plan.valid = false;
             }
         }

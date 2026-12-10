@@ -1,12 +1,20 @@
-//! BA-CAR-001 AN-01: Collective decision lifecycle (addendum A5.1-A5.3).
+//! BA-CAR-001 AN-01: the collective decision lifecycle (addendum A5.1 to A5.3), run through the kernel's tick.
+//!
+//! Every test below drives the kernel as a host does: observations in, `step`, intents out through
+//! `take_dispatched`, outcomes in through `apply_outcome`. No test answers an assignment or reports its outcome by
+//! hand except the one that shows the answer that comes from outside (`auto_accept == false`), which says so.
 
 use animus::agency::{AssignmentRecord, AssignmentStatus, CollectiveAgent, CollectiveFailurePolicy};
 use animus::beliefs::Observation;
+use animus::decision::{DecisionAnswer, DecisionRequest, ASSIGNMENT_ACCEPT, ASSIGNMENT_DECLINE};
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{AgentActionDef, GoalDef};
-use animus::types::AgentRecord;
+use animus::types::{ActionIntent, ActionOutcome, AgentRecord, IntentStatus};
+use animus::vocabulary::{assignment_event, collective, event};
 use nexus::{ErrorCode, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 fn step_once(k: &mut AnimusKernel) {
     let next = k.tick() + 1;
@@ -58,14 +66,13 @@ fn make_action(id: &str, cost: i64, caps: &[&str], pre: &[(&str, bool)], eff: &[
     }
 }
 
-fn setup_collective_kernel() -> AnimusKernel {
-    let mut k = AnimusKernel::new(KernelConfig::new("an01-test", 42));
-    k.start().unwrap();
-    k.create_agent(make_agent("agent:guard_a", &["patrol", "bar"])).unwrap();
-    k.create_agent(make_agent("agent:guard_b", &["patrol", "bar"])).unwrap();
-
+/// The content: what a loader gives a kernel, and what a restored kernel is given again.
+fn content(k: &mut AnimusKernel) {
     k.goals.push(make_goal("goal:secure_gate", 5, 50, "gate.threat", "gate.secured"));
     k.goals.push(make_goal("goal:secure_vault", 10, 100, "vault.threat", "vault.secured"));
+    // A guard's own business, of a higher priority class than the watch's assignments (5). No action does it: the
+    // guard that has it is busy with it and no more.
+    k.goals.push(make_goal("goal:rest", 9, 50, "bed.calls", "bed.slept"));
 
     k.actions.extend([
         make_action("inspect_gate", 1, &["patrol"], &[("gate.threat", true)], &[("gate.inspected", true)]),
@@ -73,7 +80,87 @@ fn setup_collective_kernel() -> AnimusKernel {
         make_action("bar_gate_backup", 3, &["patrol"], &[("gate.threat", true)], &[("gate.secured", true)]),
         make_action("seal_vault", 1, &[], &[("vault.threat", true)], &[("vault.secured", true)]),
     ]);
+}
+
+fn setup_collective_kernel() -> AnimusKernel {
+    let mut k = AnimusKernel::new(KernelConfig::new("an01-test", 42));
+    k.start().unwrap();
+    k.create_agent(make_agent("agent:guard_a", &["patrol", "bar"])).unwrap();
+    k.create_agent(make_agent("agent:guard_b", &["patrol", "bar"])).unwrap();
+    content(&mut k);
     k
+}
+
+/// The watch: both guards, authorised for `patrol`, issuing at priority class 5.
+fn watch(policy: CollectiveFailurePolicy) -> CollectiveAgent {
+    let mut watch = CollectiveAgent::new("collective:watch");
+    watch.members.insert("agent:guard_a".into());
+    watch.members.insert("agent:guard_b".into());
+    watch.delegated_scopes.insert("patrol".into());
+    watch.assignment_scope = "patrol".into();
+    watch.autonomous = true;
+    watch.priority_class = 5;
+    watch.failure_policy = policy;
+    watch
+}
+
+fn tell(k: &mut AnimusKernel, recipient: &str, subject: &str, predicate: &str, value: bool) {
+    let tick = k.tick();
+    k.push_observation(Observation {
+        recipient: recipient.into(),
+        subject: subject.into(),
+        predicate: predicate.into(),
+        value: Value::Bool(value),
+        tick,
+        source: "watch_report".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    })
+    .unwrap();
+}
+
+fn outcome(intent_id: &str, status: IntentStatus, reason: &str, tick: i64) -> ActionOutcome {
+    ActionOutcome {
+        intent_id: intent_id.into(),
+        outcome_id: format!("outcome:{intent_id}"),
+        status,
+        completion_tick: tick,
+        effects: Value::Null,
+        event_refs: Vec::new(),
+        reason_code: reason.into(),
+    }
+}
+
+/// The executor's side: takes the one intent the tick dispatched and reports its outcome.
+fn carry_out(k: &mut AnimusKernel, status: IntentStatus, reason: &str) -> ActionIntent {
+    let mut taken = k.take_dispatched();
+    assert_eq!(taken.len(), 1, "one intent was dispatched: {taken:?}");
+    let intent = taken.remove(0);
+    let tick = k.tick();
+    assert!(k.apply_outcome(outcome(&intent.intent_id, status, reason, tick)).unwrap());
+    intent
+}
+
+/// The assignment the watch's shared plan holds for step `index`.
+fn assignment_of(k: &AnimusKernel, index: usize) -> AssignmentRecord {
+    let id = k.collectives["collective:watch"].shared_plan[index].assignment_id.clone().expect("the step has an assignment");
+    k.assignments[&id].clone()
+}
+
+/// The reasons of the events logged when `assignment_id` entered `status`.
+fn reasons(k: &AnimusKernel, assignment_id: &str, status: AssignmentStatus) -> Vec<String> {
+    k.filter_events(None, Some(&assignment_event(status))).iter().filter(|e| e.correlation_id == assignment_id).map(|e| e.reason_code.clone()).collect()
+}
+
+/// (recipient, activity, status) of an assignment.
+fn facts(k: &AnimusKernel, assignment_id: &str) -> (String, String, AssignmentStatus) {
+    let a = &k.assignments[assignment_id];
+    (a.recipient_id.clone(), a.activity_def_id.clone(), a.status)
+}
+
+fn is(recipient: &str, activity: &str, status: AssignmentStatus) -> (String, String, AssignmentStatus) {
+    (recipient.to_string(), activity.to_string(), status)
 }
 
 #[test]
@@ -127,113 +214,300 @@ fn a_collective_selects_a_goal_and_produces_a_plan_from_permitted_observations()
     assert!(k.plans.contains_key("collective:watch"), "collective plan stored in kernel plans");
 }
 
+/// AN-01.T2, the whole of it through the tick (A5.2: "The recipient must accept or decline according to the
+/// applicable policy"; A5.3: "Propagate objectives downward through assignments"): the watch's plan produces an
+/// assignment, each recipient answers by its own priorities, the step a guard accepted is that guard's own intent,
+/// and the intent's outcome closes the assignment and brings the next step.
 #[test]
-fn a_collective_plan_produces_assignments_and_failure_triggers_replanning() {
+fn each_recipient_answers_its_assignment_itself_and_the_accepted_step_is_its_own_intent() {
     let mut k = setup_collective_kernel();
+    k.register_collective(watch(CollectiveFailurePolicy::Reassign)).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    // Guard A has business of its own, of a higher priority class than the watch's.
+    tell(&mut k, "agent:guard_a", "bed", "calls", true);
 
-    // Case 1: Reassign policy on recipient decline.
-    let mut watch = CollectiveAgent::new("collective:watch");
-    watch.members.insert("agent:guard_a".into());
-    watch.members.insert("agent:guard_b".into());
-    watch.delegated_scopes.insert("patrol".into());
-    watch.assignment_scope = "patrol".into();
-    watch.autonomous = true;
-    watch.auto_accept = false;
-    watch.failure_policy = CollectiveFailurePolicy::Reassign;
-    k.register_collective(watch).unwrap();
-
-    k.push_observation(Observation {
-        recipient: "collective:watch".into(),
-        subject: "gate".into(),
-        predicate: "threat".into(),
-        value: Value::Bool(true),
-        tick: 1,
-        source: "watch_report".into(),
-        confidence: 1000,
-        expiry_tick: None,
-        evidence: Value::Null,
-    })
-    .unwrap();
-
+    // Tick 1: the plan's first step goes to guard A (the stable allocation: fewest open intents, then id), and A
+    // declines it, by its own goal.
     step_once(&mut k);
+    assert_eq!(k.collectives["collective:watch"].shared_plan_steps, vec!["inspect_gate", "bar_gate"]);
+    assert_eq!(facts(&k, "assignment.0"), is("agent:guard_a", "inspect_gate", AssignmentStatus::Declined));
+    assert_eq!(reasons(&k, "assignment.0", AssignmentStatus::Declined), vec!["HIGHER_PRIORITY"], "the record of the decline says why");
+    assert!(k.intents.is_empty(), "a declined step is nobody's intent");
 
-    let first_id = k.collectives["collective:watch"].shared_plan[0]
-        .assignment_id
-        .clone()
-        .expect("valid plan step produces an assignment");
-    let first_assignee = k.assignments[&first_id].recipient_id.clone();
-    assert_eq!(k.assignments[&first_id].status, AssignmentStatus::Proposed);
-
-    // First recipient declines: Reassign policy clears and assigns to the other member on next tick.
-    k.respond_assignment(&first_id, false, "BUSY").unwrap();
-    assert_eq!(k.assignments[&first_id].status, AssignmentStatus::Declined);
-
+    // Tick 2: the configured response (reassign) sends the step to guard B, who has nothing more important, accepts
+    // and does it: the step is B's own intent.
     step_once(&mut k);
-    let second_id = k.collectives["collective:watch"].shared_plan[0]
-        .assignment_id
-        .clone()
-        .expect("declined task reassigned to another member");
-    assert_ne!(second_id, first_id);
-    assert_ne!(k.assignments[&second_id].recipient_id, first_assignee);
+    assert_eq!(assignment_of(&k, 0).assignment_id, "assignment.1");
+    assert_eq!(facts(&k, "assignment.1"), is("agent:guard_b", "inspect_gate", AssignmentStatus::Active));
+    assert_eq!(reasons(&k, "assignment.1", AssignmentStatus::Accepted), vec!["ACCEPTED"]);
+    let intent = carry_out(&mut k, IntentStatus::Committed, "DONE");
+    assert_eq!((intent.agent_id.as_str(), intent.action_type.as_str()), ("agent:guard_b", "inspect_gate"));
+    assert_eq!(k.collectives["collective:watch"].shared_plan[0].intent_id.as_deref(), Some(intent.intent_id.as_str()), "the step's progress record names the intent");
 
-    // Second recipient accepts, then reports failure under Replan policy.
-    k.respond_assignment(&second_id, true, "ACCEPTED").unwrap();
-    assert_eq!(k.assignments[&second_id].status, AssignmentStatus::Active);
+    // The committed outcome is the assignment's: fulfilled, with the outcome's reason, and the plan moves on.
+    assert_eq!(k.assignments["assignment.1"].status, AssignmentStatus::Fulfilled);
+    assert_eq!(reasons(&k, "assignment.1", AssignmentStatus::Fulfilled), vec!["DONE"]);
+    assert_eq!(k.collectives["collective:watch"].shared_plan[0].status, AssignmentStatus::Fulfilled);
 
-    k.collectives.get_mut("collective:watch").unwrap().failure_policy = CollectiveFailurePolicy::Replan;
-    k.report_assignment_outcome(&second_id, false, "GATE_JAMMED").unwrap();
-    assert_eq!(k.assignments[&second_id].status, AssignmentStatus::Failed);
-
-    // Next tick replans around the failed step `inspect_gate` -> selects `bar_gate_backup`.
+    // Ticks 3 and 4: the second step, the same way. A declines again, B does it.
     step_once(&mut k);
-    let col = &k.collectives["collective:watch"];
-    assert_eq!(col.shared_plan_steps, vec!["bar_gate_backup"], "failure triggers replanning around the failed step");
-    assert!(col.shared_plan[0].assignment_id.is_some());
+    assert_eq!(facts(&k, "assignment.2"), is("agent:guard_a", "bar_gate", AssignmentStatus::Declined));
+    step_once(&mut k);
+    let intent = carry_out(&mut k, IntentStatus::Committed, "DONE");
+    assert_eq!((intent.agent_id.as_str(), intent.action_type.as_str()), ("agent:guard_b", "bar_gate"));
+    assert_eq!(k.assignments["assignment.3"].status, AssignmentStatus::Fulfilled);
+    assert!(k.collectives["collective:watch"].shared_plan.iter().all(|t| t.status == AssignmentStatus::Fulfilled), "every step of the shared plan is done");
+    assert!(k.plans["collective:watch"].is_complete(), "and the collective's plan with them");
+    assert!(k.intents.values().all(|i| i.agent_id == "agent:guard_b"), "guard A, who declined, was made to do nothing");
+
+    // The world tells the watch the gate is safe: there is nothing left to assign.
+    tell(&mut k, "collective:watch", "gate", "threat", false);
+    step_once(&mut k);
+    assert_eq!(k.assignments.len(), 4);
+    assert!(k.take_dispatched().is_empty());
 }
 
+/// A5.2 with a decision point installed (D1: it stays in front of the reference rule): the recipient's answer is
+/// put to it, with the assignment and the two answers in the reference order, and what it answers stands.
 #[test]
-fn unauthorized_scopes_cycles_and_restore_preserve_collective_decisions() {
+fn a_decision_point_answers_for_the_recipient_it_is_asked_about() {
+    let mut k = setup_collective_kernel();
+    k.register_collective(watch(CollectiveFailurePolicy::Reassign)).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let seen = log.clone();
+    k.set_decision_point(move |req: &DecisionRequest| {
+        seen.borrow_mut().push(req.clone());
+        match req {
+            // Guard A would accept by the reference rule; the point has it decline.
+            DecisionRequest::Assignment { agent_id, candidates, .. } if agent_id == "agent:guard_a" => DecisionAnswer::Choose(candidates.iter().position(|c| c == ASSIGNMENT_DECLINE).unwrap()),
+            other => other.default_answer(),
+        }
+    });
+
+    step_once(&mut k);
+    assert_eq!(k.assignments["assignment.0"].status, AssignmentStatus::Declined);
+    assert_eq!(reasons(&k, "assignment.0", AssignmentStatus::Declined), vec!["HOST"]);
+    step_once(&mut k);
+    assert_eq!(facts(&k, "assignment.1"), is("agent:guard_b", "inspect_gate", AssignmentStatus::Active));
+    assert_eq!(reasons(&k, "assignment.1", AssignmentStatus::Accepted), vec!["HOST"]);
+
+    let asked: Vec<DecisionRequest> = log.borrow().iter().filter(|r| matches!(r, DecisionRequest::Assignment { .. })).cloned().collect();
+    assert_eq!(asked.len(), 2, "one question for each assignment proposed");
+    let DecisionRequest::Assignment { agent_id, tick, assignment, candidates } = &asked[0] else { unreachable!() };
+    assert_eq!((agent_id.as_str(), *tick), ("agent:guard_a", 1));
+    assert_eq!(candidates, &vec![ASSIGNMENT_ACCEPT.to_string(), ASSIGNMENT_DECLINE.to_string()], "the reference answer first");
+    assert_eq!(assignment.get("id").and_then(Value::as_str), Some("assignment.0"));
+    assert_eq!(assignment.get("issuer").and_then(Value::as_str), Some("collective:watch"));
+    assert_eq!(assignment.get("recipient").and_then(Value::as_str), Some("agent:guard_a"));
+    assert_eq!(assignment.get("activity").and_then(Value::as_str), Some("inspect_gate"));
+    assert_eq!(assignment.get("scope").and_then(Value::as_str), Some("patrol"));
+    assert_eq!(assignment.get("priority_class").and_then(Value::as_int), Some(5));
+    assert_eq!(assignment.get("compulsory").and_then(Value::as_bool), Some(false));
+    let as_data = asked[0].to_value();
+    assert_eq!(as_data.get("kind").and_then(Value::as_str), Some("assignment"), "the request as data any host can read");
+    assert_eq!(as_data.get("candidates").and_then(Value::as_list).map(|l| l.len()), Some(2));
+    assert_eq!(asked[0].candidate_count(), 2);
+    assert_eq!(asked[0].agent_id(), "agent:guard_a");
+
+    // The step B accepted is put to the point as B's next action, and B's intent follows its answer.
+    let next: Vec<(String, String, Vec<String>)> = log
+        .borrow()
+        .iter()
+        .filter_map(|r| match r {
+            DecisionRequest::NextAction { agent_id, goal_id, candidates, .. } => Some((agent_id.clone(), goal_id.clone(), candidates.iter().map(|c| c.step.clone()).collect())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(next, vec![("agent:guard_b".to_string(), "goal:secure_gate".to_string(), vec!["inspect_gate".to_string()])]);
+    assert_eq!(k.take_dispatched().iter().map(|i| (i.agent_id.clone(), i.action_type.clone())).collect::<Vec<_>>(), vec![("agent:guard_b".to_string(), "inspect_gate".to_string())]);
+
+    // A recipient with more important business is offered the decline first.
+    let mut k = setup_collective_kernel();
+    k.register_collective(watch(CollectiveFailurePolicy::Reassign)).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    tell(&mut k, "agent:guard_a", "bed", "calls", true);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let seen = log.clone();
+    k.set_decision_point(move |req: &DecisionRequest| {
+        seen.borrow_mut().push(req.clone());
+        req.default_answer()
+    });
+    step_once(&mut k);
+    let first = log.borrow().iter().find_map(|r| match r {
+        DecisionRequest::Assignment { candidates, .. } => Some(candidates.clone()),
+        _ => None,
+    });
+    assert_eq!(first, Some(vec![ASSIGNMENT_DECLINE.to_string(), ASSIGNMENT_ACCEPT.to_string()]));
+    assert_eq!(k.assignments["assignment.0"].status, AssignmentStatus::Declined, "the first candidate is the reference answer");
+
+    // A point that declines the step it accepted sends nothing: the assignment stays active until its deadline.
+    let mut k = setup_collective_kernel();
+    k.register_collective(watch(CollectiveFailurePolicy::Reassign)).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    k.set_decision_point(|req: &DecisionRequest| match req {
+        DecisionRequest::NextAction { .. } => DecisionAnswer::Decline,
+        other => other.default_answer(),
+    });
+    step_once(&mut k);
+    assert_eq!(k.assignments["assignment.0"].status, AssignmentStatus::Active);
+    assert!(k.intents.is_empty());
+}
+
+/// A compulsory assignment (A5.2: "A compulsory assignment requires explicit domain authority") is not a question:
+/// the recipient with more important business takes it, and nobody is asked.
+#[test]
+fn a_compulsory_assignment_is_accepted_without_a_question() {
+    let mut k = setup_collective_kernel();
+    let mut w = watch(CollectiveFailurePolicy::Reassign);
+    w.compulsory = true;
+    k.register_collective(w).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    tell(&mut k, "agent:guard_a", "bed", "calls", true);
+    let asked = Rc::new(RefCell::new(0));
+    let seen = asked.clone();
+    k.set_decision_point(move |req: &DecisionRequest| {
+        if matches!(req, DecisionRequest::Assignment { .. }) {
+            *seen.borrow_mut() += 1;
+        }
+        req.default_answer()
+    });
+    step_once(&mut k);
+    assert_eq!(facts(&k, "assignment.0"), is("agent:guard_a", "inspect_gate", AssignmentStatus::Active));
+    assert_eq!(reasons(&k, "assignment.0", AssignmentStatus::Accepted), vec!["COMPULSORY"]);
+    assert_eq!(*asked.borrow(), 0);
+}
+
+/// The watch with `policy`, its first step accepted by guard A and A's intent failed by the executor.
+fn first_step_failed(policy: CollectiveFailurePolicy) -> AnimusKernel {
+    let mut k = setup_collective_kernel();
+    let mut w = watch(policy);
+    w.leader_id = Some("agent:guard_b".into());
+    w.lease_ticks = 4;
+    k.register_collective(w).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    step_once(&mut k);
+    assert_eq!(facts(&k, "assignment.0"), is("agent:guard_a", "inspect_gate", AssignmentStatus::Active));
+    let intent = carry_out(&mut k, IntentStatus::Failed, "GATE_JAMMED");
+    assert_eq!((intent.agent_id.as_str(), intent.action_type.as_str()), ("agent:guard_a", "inspect_gate"));
+    assert_eq!(k.assignments["assignment.0"].status, AssignmentStatus::Failed, "the failed outcome is the assignment's");
+    assert_eq!(reasons(&k, "assignment.0", AssignmentStatus::Failed), vec!["GATE_JAMMED"]);
+    k
+}
+
+/// AN-01.T2 "A failure causes a configured response or replanning": each of the four configured responses, on a
+/// failure that arrived as the outcome of the member's intent.
+#[test]
+fn a_failed_step_brings_the_configured_response() {
+    // Replan: the failed step is left out and the plan is made again around it.
+    let mut k = first_step_failed(CollectiveFailurePolicy::Replan);
+    step_once(&mut k);
+    assert_eq!(k.collectives["collective:watch"].shared_plan_steps, vec!["bar_gate_backup"]);
+    let next = assignment_of(&k, 0);
+    assert_eq!((next.activity_def_id.as_str(), next.status), ("bar_gate_backup", AssignmentStatus::Active));
+    let intent = carry_out(&mut k, IntentStatus::Committed, "DONE");
+    assert_eq!(intent.action_type, "bar_gate_backup");
+    assert_eq!(k.assignments[&next.assignment_id].status, AssignmentStatus::Fulfilled);
+
+    // Reassign: the same step goes to the member who has not failed it.
+    let mut k = first_step_failed(CollectiveFailurePolicy::Reassign);
+    step_once(&mut k);
+    assert_eq!(k.collectives["collective:watch"].shared_plan_steps, vec!["inspect_gate", "bar_gate"], "the plan stands");
+    assert_eq!(assignment_of(&k, 0).assignment_id, "assignment.1");
+    assert_eq!(facts(&k, "assignment.1"), is("agent:guard_b", "inspect_gate", AssignmentStatus::Active));
+    let intent = carry_out(&mut k, IntentStatus::Committed, "DONE");
+    assert_eq!((intent.agent_id.as_str(), intent.action_type.as_str()), ("agent:guard_b", "inspect_gate"));
+
+    // Escalate: the step is suspended, the leader is told, and nothing more is assigned.
+    let mut k = first_step_failed(CollectiveFailurePolicy::Escalate);
+    assert_eq!(k.collectives["collective:watch"].shared_plan[0].status, AssignmentStatus::Suspended);
+    let escalated: Vec<(String, String)> = k.filter_events(Some("collective:watch"), Some(event::COLLECTIVE_ESCALATED)).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone())).collect();
+    assert_eq!(escalated, vec![("assignment.0".to_string(), "GATE_JAMMED".to_string())]);
+    step_once(&mut k);
+    step_once(&mut k);
+    assert_eq!(k.beliefs["agent:guard_b"].get("collective:watch", collective::ASSIGNMENT_ESCALATED), &Value::from("failed"), "the leader learns of it as an observation");
+    assert_eq!(k.assignments.len(), 1, "a suspended step is not handed out again");
+    assert!(k.take_dispatched().is_empty());
+
+    // Abort: the collective gives the goal up, and leaves it alone for one lease before it may take it up again.
+    let mut k = first_step_failed(CollectiveFailurePolicy::Abort);
+    let aborted_at = k.tick();
+    assert_eq!(k.collectives["collective:watch"].active_goal, None);
+    assert!(k.collectives["collective:watch"].shared_plan.is_empty());
+    assert!(!k.plans.contains_key("collective:watch"));
+    for _ in 0..3 {
+        step_once(&mut k);
+        assert_eq!(k.collectives["collective:watch"].active_goal, None, "tick {}", k.tick());
+        assert_eq!(k.assignments.len(), 1);
+    }
+    step_once(&mut k);
+    assert_eq!(k.tick(), aborted_at + 4);
+    assert_eq!(k.collectives["collective:watch"].active_goal.as_deref(), Some("goal:secure_gate"), "the lease over, it may decide on it again");
+    assert_eq!(k.assignments.len(), 2);
+}
+
+/// A5.2 `expired`, and the answer that comes from outside: a collective whose recipients are answered for by a
+/// host (`auto_accept == false`) leaves its assignment proposed; unanswered at its deadline it expires and the
+/// configured response follows; answered, it is worked like any other.
+#[test]
+fn an_unanswered_assignment_expires_and_one_answered_from_outside_is_worked() {
+    let mut k = setup_collective_kernel();
+    let mut w = watch(CollectiveFailurePolicy::Reassign);
+    w.auto_accept = false;
+    w.lease_ticks = 2;
+    k.register_collective(w).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    step_once(&mut k);
+    assert_eq!(facts(&k, "assignment.0"), is("agent:guard_a", "inspect_gate", AssignmentStatus::Proposed));
+    assert_eq!(k.assignments["assignment.0"].deadline_tick, Some(3));
+    step_once(&mut k);
+    assert_eq!(k.assignments["assignment.0"].status, AssignmentStatus::Proposed, "nobody answered, and the kernel did not answer for them");
+    assert!(k.intents.is_empty());
+    step_once(&mut k);
+    assert_eq!(k.assignments["assignment.0"].status, AssignmentStatus::Expired);
+    assert_eq!(reasons(&k, "assignment.0", AssignmentStatus::Expired), vec!["DEADLINE"]);
+    assert_eq!(assignment_of(&k, 0).assignment_id, "assignment.1");
+    assert_eq!(facts(&k, "assignment.1"), is("agent:guard_b", "inspect_gate", AssignmentStatus::Proposed), "reassigned, as configured");
+
+    // The host answers for guard B (the one call a host makes here); the tick does the rest.
+    k.respond_assignment("assignment.1", true, "PLAYER").unwrap();
+    assert_eq!(reasons(&k, "assignment.1", AssignmentStatus::Accepted), vec!["PLAYER"]);
+    step_once(&mut k);
+    let intent = carry_out(&mut k, IntentStatus::Committed, "DONE");
+    assert_eq!((intent.agent_id.as_str(), intent.action_type.as_str()), ("agent:guard_b", "inspect_gate"));
+    assert_eq!(k.assignments["assignment.1"].status, AssignmentStatus::Fulfilled);
+}
+
+/// AN-01.T3, first half: "The runtime rejects unauthorized scopes and delegation cycles".
+#[test]
+fn unauthorized_scopes_and_delegation_cycles_are_rejected() {
     let mut k = setup_collective_kernel();
 
-    // Unauthorized scope: collective lacks "treasury" in delegated_scopes.
+    // A collective that plans for a scope it was not delegated: the tick's own proposal is refused, with an event.
     let mut rogue = CollectiveAgent::new("collective:rogue");
     rogue.members.insert("agent:guard_a".into());
     rogue.delegated_scopes.insert("patrol".into());
     rogue.assignment_scope = "treasury".into();
     rogue.autonomous = true;
     k.register_collective(rogue).unwrap();
-
-    k.push_observation(Observation {
-        recipient: "collective:rogue".into(),
-        subject: "gate".into(),
-        predicate: "threat".into(),
-        value: Value::Bool(true),
-        tick: 1,
-        source: "watch_report".into(),
-        confidence: 1000,
-        expiry_tick: None,
-        evidence: Value::Null,
-    })
-    .unwrap();
-
+    tell(&mut k, "collective:rogue", "gate", "threat", true);
     step_once(&mut k);
-    assert!(
-        k.assignments.values().all(|a| a.issuer_id != "collective:rogue"),
-        "unauthorized scope produces no assignment"
-    );
+    assert_eq!(k.collectives["collective:rogue"].shared_plan_steps, vec!["inspect_gate", "bar_gate"], "it decided and planned");
+    assert!(k.assignments.is_empty(), "and its plan produced no assignment");
+    let refused: Vec<(String, String)> = k.filter_events(Some("collective:rogue"), Some(event::ASSIGNMENT_REJECTED)).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone())).collect();
+    assert_eq!(refused, vec![("inspect_gate".to_string(), ErrorCode::NotAuthorised.as_str().to_string())]);
+    assert!(k.intents.is_empty());
 
-    // Delegation cycle rejection (A -> B -> A).
-    let mut col_a = CollectiveAgent::new("collective:a");
-    col_a.delegated_scopes.insert("patrol".into());
-    let mut col_b = CollectiveAgent::new("collective:b");
-    col_b.delegated_scopes.insert("patrol".into());
-    k.register_collective(col_a).unwrap();
-    k.register_collective(col_b).unwrap();
-
-    let a_to_b = AssignmentRecord {
-        assignment_id: "asgn.cycle.1".into(),
-        issuer_id: "collective:a".into(),
-        recipient_id: "collective:b".into(),
+    // Delegation cycles (A5.1: "Reject cycles in an active delegation chain"), direct and through a third.
+    for id in ["collective:a", "collective:b", "collective:c"] {
+        let mut c = CollectiveAgent::new(id);
+        c.delegated_scopes.insert("patrol".into());
+        k.register_collective(c).unwrap();
+    }
+    let delegate = |id: &str, from: &str, to: &str| AssignmentRecord {
+        assignment_id: id.into(),
+        issuer_id: from.into(),
+        recipient_id: to.into(),
         activity_def_id: "patrol".into(),
         scope: "patrol".into(),
         priority_class: 1,
@@ -242,57 +516,70 @@ fn unauthorized_scopes_cycles_and_restore_preserve_collective_decisions() {
         status: AssignmentStatus::Proposed,
         cause: "delegate".into(),
     };
-    k.propose_assignment(a_to_b).unwrap();
+    k.propose_assignment(delegate("asgn.ab", "collective:a", "collective:b")).unwrap();
+    assert_eq!(k.propose_assignment(delegate("asgn.ba", "collective:b", "collective:a")).unwrap_err().code, ErrorCode::InvalidSchema, "A -> B -> A");
+    k.propose_assignment(delegate("asgn.bc", "collective:b", "collective:c")).unwrap();
+    assert_eq!(k.propose_assignment(delegate("asgn.ca", "collective:c", "collective:a")).unwrap_err().code, ErrorCode::InvalidSchema, "A -> B -> C -> A");
+    assert_eq!(k.propose_assignment(delegate("asgn.aa", "collective:a", "collective:a")).unwrap_err().code, ErrorCode::InvalidSchema, "A -> A");
+    k.propose_assignment(delegate("asgn.t", "collective:a", "collective:b")).expect("a second delegation the same way is no cycle");
+    let mut out_of_scope = delegate("asgn.x", "collective:a", "collective:b");
+    out_of_scope.scope = "treasury".into();
+    assert_eq!(k.propose_assignment(out_of_scope).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.propose_assignment(delegate("asgn.n", "agent:guard_a", "collective:b")).unwrap_err().code, ErrorCode::NotAuthorised, "an issuer that is no collective has no rights");
+    assert_eq!(k.assignments.keys().map(String::as_str).collect::<Vec<_>>(), vec!["asgn.ab", "asgn.bc", "asgn.t"], "a refused proposal leaves no record");
+    // The chain is the active one: with B's delegation to C ended, C may delegate to A.
+    k.respond_assignment("asgn.bc", false, "NO").unwrap();
+    k.propose_assignment(delegate("asgn.ca", "collective:c", "collective:a")).unwrap();
+}
 
-    let b_to_a = AssignmentRecord {
-        assignment_id: "asgn.cycle.2".into(),
-        issuer_id: "collective:b".into(),
-        recipient_id: "collective:a".into(),
-        activity_def_id: "patrol".into(),
-        scope: "patrol".into(),
-        priority_class: 1,
-        deadline_tick: None,
-        compulsory: false,
-        status: AssignmentStatus::Proposed,
-        cause: "cycle".into(),
-    };
-    let err = k.propose_assignment(b_to_a).unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidSchema, "delegation cycle must be rejected");
-
-    // Authorized collective: checkpoint & restore preserves active goal, shared plan, and active assignments.
-    let mut watch = CollectiveAgent::new("collective:watch");
-    watch.members.insert("agent:guard_a".into());
-    watch.members.insert("agent:guard_b".into());
-    watch.delegated_scopes.insert("patrol".into());
-    watch.assignment_scope = "patrol".into();
-    watch.autonomous = true;
-    k.register_collective(watch).unwrap();
-
-    k.push_observation(Observation {
-        recipient: "collective:watch".into(),
-        subject: "gate".into(),
-        predicate: "threat".into(),
-        value: Value::Bool(true),
-        tick: 2,
-        source: "watch_report".into(),
-        confidence: 1000,
-        expiry_tick: None,
-        evidence: Value::Null,
-    })
-    .unwrap();
-
+/// AN-01.T3, second half: "Checkpoint and restore preserve active assignments and collective decisions". A kernel
+/// restored in the middle of the watch's work (one assignment declined, one active with its intent with the
+/// executor) goes on exactly as the one that was never interrupted: the same hash after every step, the same
+/// assignment and intent ids, the same end.
+#[test]
+fn a_restored_kernel_goes_on_with_the_collectives_work_as_the_uninterrupted_one_does() {
+    let mut k = setup_collective_kernel();
+    k.register_collective(watch(CollectiveFailurePolicy::Reassign)).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    tell(&mut k, "agent:guard_a", "bed", "calls", true);
     step_once(&mut k);
-    let before_hash = k.state_hash();
+    step_once(&mut k);
+    let running = k.take_dispatched();
+    assert_eq!(running.len(), 1);
+    assert_eq!(k.assignments["assignment.1"].status, AssignmentStatus::Active);
+
     let snap = k.export_snapshot();
+    let mut r = AnimusKernel::new(KernelConfig::new("an01-test", 42));
+    r.start().unwrap();
+    content(&mut r);
+    r.restore_snapshot(&snap).unwrap();
+    assert_eq!(r.state_hash(), k.state_hash());
+    let col = &r.collectives["collective:watch"];
+    assert_eq!(col.active_goal.as_deref(), Some("goal:secure_gate"), "the collective's decision");
+    assert_eq!(col.shared_plan, k.collectives["collective:watch"].shared_plan, "its plan and each step's progress");
+    assert_eq!(col.shared_plan[0].intent_id.as_deref(), Some(running[0].intent_id.as_str()));
+    assert_eq!(r.assignments, k.assignments, "the assignment ledger, the active one and the declined one");
+    assert!(r.take_dispatched().is_empty(), "the intent the executor holds is not handed out twice");
 
-    let mut restored = AnimusKernel::new(KernelConfig::new("an01-test", 42));
-    restored.restore_snapshot(&snap).unwrap();
-
-    assert_eq!(restored.state_hash(), before_hash, "state hash preserved across restore");
-    let col = &restored.collectives["collective:watch"];
-    assert_eq!(col.active_goal.as_deref(), Some("goal:secure_gate"));
-    assert_eq!(col.shared_plan_steps, vec!["inspect_gate", "bar_gate"]);
-    assert_eq!(col.shared_plan.len(), 2);
-    let asgn_id = col.shared_plan[0].assignment_id.as_ref().expect("active assignment preserved");
-    assert_eq!(restored.assignments[asgn_id].status, AssignmentStatus::Active);
+    for kernel in [&mut k, &mut r] {
+        assert!(kernel.apply_outcome(outcome(&running[0].intent_id, IntentStatus::Committed, "DONE", 2)).unwrap());
+        assert_eq!(kernel.assignments["assignment.1"].status, AssignmentStatus::Fulfilled);
+    }
+    assert_eq!(r.state_hash(), k.state_hash());
+    for _ in 0..2 {
+        step_once(&mut k);
+        step_once(&mut r);
+        assert_eq!(r.state_hash(), k.state_hash(), "tick {}", k.tick());
+    }
+    let (a, b) = (k.take_dispatched(), r.take_dispatched());
+    assert_eq!(a, b);
+    assert_eq!(a.iter().map(|i| (i.agent_id.as_str(), i.action_type.as_str())).collect::<Vec<_>>(), vec![("agent:guard_b", "bar_gate")]);
+    for kernel in [&mut k, &mut r] {
+        assert!(kernel.apply_outcome(outcome(&a[0].intent_id, IntentStatus::Committed, "DONE", 4)).unwrap());
+        step_once(kernel);
+    }
+    assert_eq!(r.state_hash(), k.state_hash());
+    assert_eq!(r.assignments, k.assignments);
+    assert_eq!(r.assignments.keys().map(String::as_str).collect::<Vec<_>>(), vec!["assignment.0", "assignment.1", "assignment.2", "assignment.3", "assignment.4"], "no id was issued twice");
+    assert_eq!(r.assignments["assignment.3"].status, AssignmentStatus::Fulfilled);
 }
