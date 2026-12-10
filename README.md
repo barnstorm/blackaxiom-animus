@@ -79,8 +79,14 @@ agent package and are written only when present. See `blackaxiom-nexus/A_LIFE_RE
   perceiving, and its needs and obligations stay as they are; it decides at once when it is individual again.
   `decides_individually(agent)` says which.
 - A member of a cohort (`contract_cohort`) keeps the aggregate profile while the cohort's ledger holds it: the
-  policy passes it over and `request_fidelity` refuses it. `expand_cohort` changes it. `cohort_of(agent)` names
-  the cohort.
+  policy passes it over and `request_fidelity` refuses it. `expand_cohort` changes it, or `revert_contraction`
+  when the conversion failed. `cohort_of(agent)` names the cohort.
+- `revert_contraction(cohort)` undoes a contraction the world refused (spec 12.2: "If conversion fails ... restore
+  the previous profile with a new lease"). The ledger keeps each member's profile and executor from before the
+  contraction (`previous`). The revert gives them back under a new lease epoch, with one `fidelity.changed` event
+  (reason `reverted`), and allocates nothing, because the world never moved the quantities. Unlike an expansion, it
+  is done inside the minimum residence and for a pinned member. An unknown cohort, or a ledger whose member is not
+  aggregate, is refused with nothing changed.
 
 **Collectives** (A5). A group that hands work to its members:
 

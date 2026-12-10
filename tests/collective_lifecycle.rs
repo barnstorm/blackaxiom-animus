@@ -965,3 +965,93 @@ fn an_aggregate_member_decides_only_as_its_cohort_and_for_itself_again_after_exp
         assert_eq!(after.iter().filter(|i| i.agent_id == id).map(|i| i.action_type.as_str()).collect::<Vec<_>>(), vec!["seal_vault"], "{id} sends its own work");
     }
 }
+
+/// BA-CAR-001 SYS-06 and GEN-05; spec 12.2: "If conversion fails, preserve the checkpoint and restore the previous
+/// profile with a new lease or suspend the operation". A contraction the world refuses at its next commit is undone in
+/// the agency even inside the minimum residence, which an expansion respects: `revert_contraction` gives each member
+/// back the profile and the executor it had before the contraction, under a new lease epoch, pinned or not, with one
+/// fidelity.changed event (reason `reverted`), and closes the ledger; the members decide for themselves again. What
+/// it needs survives a save: a kernel restored while the cohort is aggregate reverts it the same way. A revert that
+/// cannot be done (an unknown cohort, a ledger whose member is not aggregate) changes nothing. Before, the only way
+/// back was `expand_cohort`, which refuses inside the minimum residence, so with a residence of 2 ticks or more a
+/// refused contraction left the members aggregate while the world kept their quantities in their own accounts.
+#[test]
+fn a_refused_contraction_is_reverted_inside_the_minimum_residence_to_the_previous_profiles_under_new_leases() {
+    use animus::fidelity::AggregationPolicy;
+    use animus::types::FidelityProfile;
+    let mut cfg = KernelConfig::new("sys06-revert", 42);
+    cfg.min_fidelity_residence_ticks = 5;
+    let mut k = AnimusKernel::new(cfg);
+    k.start().unwrap();
+    let reserves = ["agent:r1", "agent:r2", "agent:r3"];
+    for id in reserves {
+        k.create_agent(make_agent(id, &["patrol"])).unwrap();
+    }
+    content(&mut k);
+    step_once(&mut k);
+    // agent:r1 is held embodied by the host's scene before the contraction.
+    k.request_fidelity("agent:r1", FidelityProfile::Embodied, Some("executor:scene")).unwrap().unwrap();
+    while k.tick() < 7 {
+        step_once(&mut k);
+    }
+    let before: BTreeMap<String, (FidelityProfile, String, u64)> = reserves
+        .iter()
+        .map(|id| {
+            let lease = k.fidelity.leases.current(id).unwrap();
+            (id.to_string(), (k.agents[*id].fidelity, lease.holder.clone(), lease.epoch))
+        })
+        .collect();
+    assert_eq!(before["agent:r1"].0, FidelityProfile::Embodied);
+    let holdings: BTreeMap<String, BTreeMap<String, i64>> = reserves.iter().map(|id| (id.to_string(), BTreeMap::from([("coin".to_string(), 10)]))).collect();
+    k.contract_cohort("cohort:reserve", &holdings, AggregationPolicy::StatisticalRedistribution, BTreeSet::new(), "executor:herd").unwrap();
+    let aggregate_epoch: BTreeMap<String, u64> = reserves.iter().map(|id| (id.to_string(), k.fidelity.leases.current(id).unwrap().epoch)).collect();
+    // The world answers at its next commit, a tick on, and refuses: the quantities stayed in the members' own accounts.
+    step_once(&mut k);
+    k.agents.get_mut("agent:r3").unwrap().fidelity_pinned = true;
+    let hash = k.state_hash();
+    assert_eq!(k.expand_cohort("cohort:reserve", 0, "executor:town").unwrap_err().code, ErrorCode::PreconditionFailed, "an expansion respects the minimum residence");
+    assert_eq!(k.state_hash(), hash);
+
+    // Saved while aggregate, restored into a new kernel: the ledger keeps what the revert gives back.
+    let mut r = AnimusKernel::new(k.cfg.clone());
+    content(&mut r);
+    r.restore_snapshot(&k.export_snapshot()).unwrap();
+    r.start().unwrap();
+    assert_eq!(r.fidelity.cohorts, k.fidelity.cohorts);
+
+    for kx in [&mut k, &mut r] {
+        // Refusals change nothing.
+        let hash = kx.state_hash();
+        assert_eq!(kx.revert_contraction("cohort:nobody").unwrap_err().code, ErrorCode::UnknownReference);
+        assert_eq!(kx.state_hash(), hash);
+
+        let reverted = kx.revert_contraction("cohort:reserve").unwrap();
+        assert_eq!(reverted, reserves.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(kx.fidelity.cohorts.is_empty(), "the ledger is closed");
+        for id in reserves {
+            let lease = kx.fidelity.leases.current(id).unwrap();
+            assert_eq!(kx.agents[id].fidelity, before[id].0, "{id} has its previous profile");
+            assert_eq!(lease.holder, before[id].1, "{id} is carried out by its previous executor");
+            assert!(lease.epoch > aggregate_epoch[id], "{id} under a new lease");
+            assert!(lease.active);
+            assert_eq!(kx.cohort_of(id), None);
+            let changes: Vec<(String, String)> = kx.filter_events(Some(id), Some(event::FIDELITY_CHANGED)).iter().map(|e| (e.correlation_id.clone(), e.reason_code.clone())).collect();
+            assert_eq!(changes.last(), Some(&("cohort:reserve".to_string(), "reverted".to_string())));
+        }
+        // Individual again, each decides for itself and sends its own work.
+        for id in reserves {
+            tell(kx, id, "vault", "threat", true);
+        }
+        step_once(kx);
+        let sent = kx.take_dispatched();
+        for id in reserves {
+            assert_eq!(sent.iter().filter(|i| i.agent_id == id).map(|i| i.action_type.as_str()).collect::<Vec<_>>(), vec!["seal_vault"], "{id}");
+        }
+    }
+
+    // A ledger whose member is not aggregate (it changed profile some other way) is not reverted, and nothing changes.
+    k.fidelity.cohorts.insert("cohort:odd".into(), animus::fidelity::AggregateCohort::contract("cohort:odd", &[("agent:r2".to_string(), BTreeMap::new(), vec![])]).unwrap());
+    let hash = k.state_hash();
+    assert_eq!(k.revert_contraction("cohort:odd").unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(k.state_hash(), hash);
+}

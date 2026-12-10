@@ -69,6 +69,10 @@ pub struct AggregateCohort {
     pub retained_allocations: BTreeMap<String, BTreeMap<String, i64>>,
     /// Individual attributes retained for protected subjects across contraction/expansion cycles (AN-10.T2).
     pub protected_attributes: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Each member's profile and executor before the contraction (spec 12.2: "If conversion fails ... restore the
+    /// previous profile with a new lease"): what `AnimusKernel::revert_contraction` gives back. Filled by
+    /// `AnimusKernel::contract_cohort`; a member it does not name goes back to `Individual` under the default executor.
+    pub previous: BTreeMap<String, (FidelityProfile, String)>,
 }
 
 impl AggregateCohort {
@@ -129,6 +133,7 @@ impl AggregateCohort {
             protected_members,
             retained_allocations,
             protected_attributes,
+            previous: BTreeMap::new(),
         })
     }
 
@@ -155,6 +160,12 @@ impl AggregateCohort {
                         .map(|(id, alloc)| (id.clone(), Value::Map(alloc.iter().map(|(r, q)| (r.clone(), (*q).into())).collect())))
                         .collect(),
                 ),
+            );
+        }
+        if !self.previous.is_empty() {
+            m.insert(
+                "previous".into(),
+                Value::Map(self.previous.iter().map(|(id, (p, e))| (id.clone(), Value::map([("profile", p.as_str().into()), ("executor", e.as_str().into())]))).collect()),
             );
         }
         if !self.protected_attributes.is_empty() {
@@ -198,7 +209,15 @@ impl AggregateCohort {
             .and_then(Value::as_map)
             .map(|m| m.iter().filter_map(|(id, av)| Some((id.clone(), av.as_map()?.clone()))).collect())
             .unwrap_or_default();
+        // A ledger from before it kept the previous profiles names none; one that names a profile this kernel does not
+        // know does not read.
+        let mut previous = BTreeMap::new();
+        for (id, p) in v.get("previous").and_then(Value::as_map).into_iter().flatten() {
+            let profile = FidelityProfile::parse(p.get("profile")?.as_str()?)?;
+            previous.insert(id.clone(), (profile, p.get("executor")?.as_str()?.to_string()));
+        }
         Some(AggregateCohort {
+            previous,
             cohort_id: v.get("cohort_id")?.as_str()?.to_string(),
             member_ids: strings("member_ids"),
             conserved_totals: v.get("conserved_totals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(r, q)| q.as_int().map(|q| (r.clone(), q))).collect()).unwrap_or_default(),

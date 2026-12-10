@@ -3901,8 +3901,13 @@ impl AnimusKernel {
             }
             members.push((id.clone(), quantities.clone(), obligations));
         }
-        let cohort = AggregateCohort::contract_with_protected(cohort_id, &members, policy, protected, attributes)?;
+        let mut cohort = AggregateCohort::contract_with_protected(cohort_id, &members, policy, protected, attributes)?;
         cohort.check().map_err(|e| NexusError::new(ErrorCode::InvalidSchema, e))?;
+        // What a revert gives back if the conversion fails (spec 12.2): each member's profile and executor now.
+        for id in holdings.keys() {
+            let executor = self.fidelity.leases.current(id).map_or_else(|| crate::life::DEFAULT_EXECUTOR.to_string(), |l| l.holder.clone());
+            cohort.previous.insert(id.clone(), (self.agents[id].fidelity, executor));
+        }
         for id in holdings.keys() {
             let agent = self.agents.get_mut(id).expect("checked above");
             self.fidelity.transition(agent, FidelityProfile::Aggregate, executor, now, 0, None, Vec::new(), false)?;
@@ -3937,6 +3942,35 @@ impl AnimusKernel {
         }
         self.fidelity.cohorts.remove(cohort_id);
         Ok(allocations)
+    }
+
+    /// Undoes a contraction whose conversion failed (spec 12.2: "If conversion fails, preserve the checkpoint and restore
+    /// the previous profile with a new lease or suspend the operation"; BA-CAR-001 SYS-06, GEN-05): the world that holds
+    /// the quantities did not move them into the cohort's account, so nothing is allocated. Each member goes back to the
+    /// profile it had before `contract_cohort`, carried out by the executor it had then, under a new lease at a later
+    /// epoch, with one `fidelity.changed` event (reason `reverted`); the ledger is closed and the members, in order, are
+    /// returned. A revert is the failure path of a conversion, not a change of profile chosen for its own sake: it is
+    /// done inside the minimum residence and for a pinned member, which an expansion is not.
+    ///
+    /// Refused with nothing changed: an unknown cohort (`UnknownReference`), or a ledger naming a member that is not an
+    /// actor or is not at the aggregate profile (`PreconditionFailed`).
+    pub fn revert_contraction(&mut self, cohort_id: &str) -> Result<Vec<String>> {
+        let cohort = self.fidelity.cohorts.get(cohort_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown cohort {cohort_id}")))?;
+        for id in &cohort.member_ids {
+            let a = self.agent(id)?;
+            if a.fidelity != FidelityProfile::Aggregate {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("cohort {cohort_id}: {id} is not aggregate, so there is no contraction of it to undo")));
+            }
+        }
+        let cohort = self.fidelity.cohorts.remove(cohort_id).expect("checked above");
+        let now = self.tick;
+        for id in &cohort.member_ids {
+            let (profile, executor) = cohort.previous.get(id).cloned().unwrap_or_else(|| (FidelityProfile::Individual, crate::life::DEFAULT_EXECUTOR.to_string()));
+            let agent = self.agents.get_mut(id).expect("checked above");
+            self.fidelity.transition(agent, profile, &executor, now, 0, None, Vec::new(), true)?;
+            self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "reverted");
+        }
+        Ok(cohort.member_ids)
     }
 
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
