@@ -200,6 +200,10 @@ pub struct KernelEvent {
     pub provider: Option<String>,
     /// The work the stage spent when it says so: a search's node expansions. `None` otherwise.
     pub work: Option<u64>,
+    /// What the decision rested on, for `goal.selected` (BA-CAR-001 AN-03.T3: "The trace identifies the evaluated
+    /// terms and input references"): the selected goal's utility, each term with its contribution (`unknown` when its
+    /// input was), and each belief the evaluation read, cited with its sources and evidence. `Null` for other events.
+    pub detail: Value,
 }
 
 /// Priority-queued scheduled event with cancellation token (spec 13).
@@ -2122,7 +2126,15 @@ impl AnimusKernel {
             reason_code: reason_code.into(),
             provider: provider.map(str::to_string),
             work,
+            detail: Value::Null,
         });
+    }
+
+    /// Attaches what a decision rested on to the event just recorded (`KernelEvent::detail`).
+    fn detail_last_event(&mut self, detail: Value) {
+        if let Some(e) = self.event_log.back_mut() {
+            e.detail = detail;
+        }
     }
 
     /// Registers a host decision provider under `name`, which a decision profile's stage then names (addendum
@@ -3909,6 +3921,16 @@ impl AnimusKernel {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
                     self.record_stage_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason, profile.as_ref().map(|_| goal_provider), None);
+                    let detail = self.goal_choices.get(&aid).and_then(|all| all.iter().find(|b| b.goal_id == goal.id)).map(|b| {
+                        Value::map([
+                            ("utility", b.utility.into()),
+                            ("terms", Value::List(b.terms.iter().map(|(label, c)| Value::map([("term", label.as_str().into()), ("contribution", c.map_or(Value::Unknown, Value::from))])).collect())),
+                            ("inputs", Value::List(b.beliefs.clone())),
+                        ])
+                    });
+                    if let Some(detail) = detail {
+                        self.detail_last_event(detail);
+                    }
                 }
             }
             let needs_plan = self
@@ -5362,6 +5384,9 @@ impl nexus::Provider for AnimusKernel {
                     }
                     if let Some(work) = e.work {
                         payload.insert("work".to_string(), (work as i64).into());
+                    }
+                    if e.detail != Value::Null {
+                        payload.insert("detail".to_string(), e.detail.clone());
                     }
                     Value::Map(payload)
                 },
