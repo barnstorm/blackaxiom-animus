@@ -183,7 +183,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
 
     let mut restored = AnimusKernel::new(KernelConfig::new("reference_scenario", seed));
     restored.restore_snapshot(&snap)?;
-    let out = ActionOutcome {
+    let out = ActionOutcome { executor_id: None, execution_epoch: None,
         intent_id: "intent.trade.1".into(),
         outcome_id: "out:trade:1".into(),
         status: IntentStatus::Committed,

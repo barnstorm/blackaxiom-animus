@@ -48,7 +48,7 @@ fn kernel() -> AnimusKernel {
 }
 
 fn commit(k: &mut AnimusKernel, intent_id: &str) {
-    k.apply_outcome(ActionOutcome {
+    k.apply_outcome(ActionOutcome { executor_id: None, execution_epoch: None,
         intent_id: intent_id.into(),
         outcome_id: format!("outcome:{intent_id}"),
         status: IntentStatus::Committed,

@@ -796,7 +796,7 @@ impl AnimusKernel {
             Err(reason) => (IntentStatus::Rejected, Value::Null, reason),
         };
         let now = self.tick;
-        let _ = self.apply_outcome_unchecked(ActionOutcome { intent_id: intent_id.to_string(), outcome_id: format!("{intent_id}:delivered"), status, completion_tick: now, effects, event_refs: Vec::new(), reason_code: reason });
+        let _ = self.apply_outcome_unchecked(ActionOutcome { executor_id: None, execution_epoch: None, intent_id: intent_id.to_string(), outcome_id: format!("{intent_id}:delivered"), status, completion_tick: now, effects, event_refs: Vec::new(), reason_code: reason });
         // Both parties have authorised the same terms: the commitment is made, or put to the world.
         let accepted: Vec<String> = self.negotiations.proposals.values().filter(|p| p.status == crate::agency::ProposalStatus::Accepted && p.commit_intent_id.is_none()).map(|p| p.proposal_id.clone()).collect();
         for pid in accepted {
@@ -3974,39 +3974,28 @@ impl AnimusKernel {
         Ok(id)
     }
 
-    /// Applies an authoritative terminal outcome idempotently (V-009), rejecting stale executor outcomes
-    /// when the intent's executor/epoch has been fenced by a newer lease (AN-10.T3).
-    /// Returns `Ok(true)` if applied, `Ok(false)` if already applied (duplicate delivery ignored).
+    /// Applies an authoritative terminal outcome idempotently (V-009). Returns `Ok(true)` if applied, `Ok(false)` if
+    /// already applied (duplicate delivery ignored).
+    ///
+    /// An outcome that names its executor and epoch is taken only from the executor that holds the actor's lease at
+    /// that epoch: a report from one a transition or a hand-over fenced is refused with `NotAuthorised`, one
+    /// `outcome.rejected` event (`STALE_EPOCH`) and no other change (spec 12.2, "Reject stale executor commands with an
+    /// old epoch"; I-14; BA-CAR-001 AN-10.T3). One that names only one of the two is malformed (`InvalidSchema`). One
+    /// that names neither is the word of the intent's executor of record, which a hand-over moves to the new lease (the
+    /// world's receipt through the contract is such a report).
     pub fn apply_outcome(&mut self, outcome: ActionOutcome) -> Result<bool> {
         if self.applied_outcomes.contains(&outcome.outcome_id) {
             return Ok(false);
         }
+        let reporter = match (&outcome.executor_id, outcome.execution_epoch) {
+            (Some(executor), Some(epoch)) => Some((executor.clone(), epoch)),
+            (None, None) => None,
+            _ => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome {} names its executor and its epoch together or not at all", outcome.outcome_id))),
+        };
         if let Some(intent) = self.intents.get(&outcome.intent_id) {
+            let (executor_id, execution_epoch) = reporter.unwrap_or_else(|| (intent.executor_id.clone(), intent.execution_epoch));
             if self.fidelity.leases.current(&intent.agent_id).is_some()
-                && self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch).is_err()
-            {
-                let agent_id = intent.agent_id.clone();
-                let exec_id = intent.executor_id.clone();
-                let epoch = intent.execution_epoch;
-                self.record_event(&agent_id, event::OUTCOME_REJECTED, &outcome.intent_id, "STALE_EPOCH");
-                return Err(NexusError::new(
-                    ErrorCode::NotAuthorised,
-                    format!("stale executor outcome for intent {} (executor {} epoch {})", outcome.intent_id, exec_id, epoch),
-                ));
-            }
-        }
-        self.apply_outcome_unchecked(outcome)
-    }
-
-    /// Applies an authoritative terminal outcome explicitly tagged with the reporting `executor_id` and
-    /// `execution_epoch`, rejecting stale or unauthorized executors before mutating any state (AN-10.T3).
-    pub fn apply_outcome_from(&mut self, outcome: ActionOutcome, executor_id: &str, execution_epoch: u64) -> Result<bool> {
-        if self.applied_outcomes.contains(&outcome.outcome_id) {
-            return Ok(false);
-        }
-        if let Some(intent) = self.intents.get(&outcome.intent_id) {
-            if self.fidelity.leases.current(&intent.agent_id).is_some()
-                && self.fidelity.validate_epoch(&intent.agent_id, executor_id, execution_epoch).is_err()
+                && self.fidelity.validate_epoch(&intent.agent_id, &executor_id, execution_epoch).is_err()
             {
                 let agent_id = intent.agent_id.clone();
                 self.record_event(&agent_id, event::OUTCOME_REJECTED, &outcome.intent_id, "STALE_EPOCH");
@@ -4017,6 +4006,14 @@ impl AnimusKernel {
             }
         }
         self.apply_outcome_unchecked(outcome)
+    }
+
+    /// `apply_outcome` with the reporting executor and the epoch it acted under named by the caller rather than in the
+    /// outcome (AN-10.T3).
+    pub fn apply_outcome_from(&mut self, mut outcome: ActionOutcome, executor_id: &str, execution_epoch: u64) -> Result<bool> {
+        outcome.executor_id = Some(executor_id.to_string());
+        outcome.execution_epoch = Some(execution_epoch);
+        self.apply_outcome(outcome)
     }
 
     fn apply_outcome_unchecked(&mut self, outcome: ActionOutcome) -> Result<bool> {
@@ -4136,7 +4133,7 @@ impl AnimusKernel {
             _ => IntentStatus::Reconciling,
         };
         if final_status.is_terminal() {
-            self.apply_outcome(ActionOutcome {
+            self.apply_outcome(ActionOutcome { executor_id: None, execution_epoch: None,
                 intent_id: intent_id.into(),
                 outcome_id: format!("reconciled:{idemp}"),
                 status: final_status,
@@ -5218,7 +5215,7 @@ impl nexus::DecisionCollector for AnimusKernel {
         };
         AnimusKernel::apply_outcome(
             self,
-            ActionOutcome {
+            ActionOutcome { executor_id: None, execution_epoch: None,
                 intent_id: receipt.operation_id.clone(),
                 outcome_id: format!("{}:outcome", receipt.operation_id),
                 status,

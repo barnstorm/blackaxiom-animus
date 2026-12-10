@@ -165,7 +165,7 @@ fn an_exhausted_planning_budget_is_recorded_and_the_actor_keeps_its_plan() {
     let sent = k.take_dispatched();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].action_type, "action:go");
-    k.apply_outcome(animus::ActionOutcome { intent_id: sent[0].intent_id.clone(), outcome_id: "outcome:go".into(), status: animus::IntentStatus::Committed, completion_tick: 1, effects: nexus::Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap();
+    k.apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None, intent_id: sent[0].intent_id.clone(), outcome_id: "outcome:go".into(), status: animus::IntentStatus::Committed, completion_tick: 1, effects: nexus::Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap();
     assert_eq!(k.plans["agent:a"].next_step, 1, "the hunt is still to do");
 
     // The actor learns it is not at the quarry: the hunt's precondition is a dependency of the plan, so the plan is

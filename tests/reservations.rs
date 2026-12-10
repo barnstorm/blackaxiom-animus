@@ -76,7 +76,7 @@ fn open(k: &AnimusKernel) -> Vec<ActionIntent> {
 }
 
 fn outcome(intent_id: &str, status: IntentStatus) -> ActionOutcome {
-    ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: 1, effects: Value::Null, event_refs: Vec::new(), reason_code: "DONE".into() }
+    ActionOutcome { executor_id: None, execution_epoch: None, intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: 1, effects: Value::Null, event_refs: Vec::new(), reason_code: "DONE".into() }
 }
 
 /// The world tells an agent its blade is forged, so it wants the forge no more.

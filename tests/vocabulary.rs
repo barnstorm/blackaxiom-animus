@@ -312,7 +312,7 @@ fn every_event_a_running_kernel_logs_is_in_the_vocabulary() {
         // Every intent is refused, so plans, cooldowns and the endings of assignments are all logged.
         for intent in kernel.take_dispatched() {
             kernel
-                .apply_outcome(animus::ActionOutcome {
+                .apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None,
                     intent_id: intent.intent_id.clone(),
                     outcome_id: format!("outcome:{}", intent.intent_id),
                     status: animus::IntentStatus::Failed,

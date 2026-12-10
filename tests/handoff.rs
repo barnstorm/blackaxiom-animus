@@ -170,7 +170,7 @@ fn working() -> (AnimusKernel, String) {
 }
 
 fn report(intent_id: &str, outcome_id: &str) -> animus::types::ActionOutcome {
-    animus::types::ActionOutcome { intent_id: intent_id.into(), outcome_id: outcome_id.into(), status: IntentStatus::Committed, completion_tick: 1, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }
+    animus::types::ActionOutcome { executor_id: None, execution_epoch: None, intent_id: intent_id.into(), outcome_id: outcome_id.into(), status: IntentStatus::Committed, completion_tick: 1, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }
 }
 
 /// NEXUS 13: "Preserve entity identity, progress, resource claims, and operation ID"; I-14: "Revoked epoch cannot
@@ -243,4 +243,53 @@ fn after_a_hand_over_the_intents_own_report_closes_it() {
     assert_eq!(k.intents[&id].status, IntentStatus::Committed);
     assert!(k.at_safe_point("agent:a"));
     assert!(!k.event_log.iter().any(|e| e.event_type == "outcome.rejected"));
+}
+
+/// BA-CAR-001 AN-10.T3, "Stale executor outcomes are rejected"; spec 12.2, "Reject stale executor commands with an old
+/// epoch"; I-14, "Revoked epoch cannot commit effects". An outcome carries the executor that reports it and the epoch of
+/// the lease it acted under, and `apply_outcome` itself refuses one from an executor the hand-over fenced, with nothing
+/// changed; the executor that holds the actor reports through the same call. The executor and epoch travel with the
+/// outcome as a message (`to_value`, `from_value`), and one named without the other is refused as malformed.
+#[test]
+fn an_outcome_names_its_executor_and_epoch_and_apply_outcome_refuses_a_fenced_one() {
+    let (mut k, id) = working();
+    let mut comp = Composition::new("sess:h", &Slots { clock: "host:clock".into(), agency: Some("animus:handoff".into()), ..Slots::default() }, &[&k]).unwrap();
+    let req = request(&k, "host:claim:1", "host:view", 1);
+    comp.hand_off(&mut k, req).unwrap();
+
+    let from = |executor: &str, epoch: u64, outcome_id: &str| {
+        let mut o = report(&id, outcome_id);
+        o.executor_id = Some(executor.into());
+        o.execution_epoch = Some(epoch);
+        o
+    };
+    // The fenced executor reports under its own name and old epoch: refused, nothing changes.
+    let before = k.state_hash();
+    let err = k.apply_outcome(from(DEFAULT_EXECUTOR, 1, "late:1")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    // The new executor's name under the revoked epoch, and the old name under the current epoch, are refused too.
+    assert_eq!(k.apply_outcome(from("host:view", 1, "late:2")).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.apply_outcome(from(DEFAULT_EXECUTOR, 2, "late:3")).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.state_hash(), before, "a fenced report changes nothing");
+    assert_eq!(k.intents[&id].status, IntentStatus::Running);
+    assert_eq!(k.event_log.iter().filter(|e| e.event_type == "outcome.rejected" && e.reason_code == "STALE_EPOCH" && e.correlation_id == id).count(), 3);
+
+    // One named without the other is malformed.
+    let mut half = report(&id, "half:1");
+    half.executor_id = Some("host:view".into());
+    assert_eq!(k.apply_outcome(half).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(k.state_hash(), before);
+
+    // The executor and epoch go out and come back with the message.
+    let good = from("host:view", 2, "done:1");
+    let v = good.to_value();
+    assert_eq!((v.get("executor_id").and_then(Value::as_str), v.get("execution_epoch")), (Some("host:view"), Some(&Value::Int(2))));
+    let read = animus::types::ActionOutcome::from_value(&v).unwrap();
+    assert_eq!(read, good);
+
+    // The executor that holds the actor is taken, once.
+    assert!(k.apply_outcome(read.clone()).unwrap());
+    assert!(!k.apply_outcome(read).unwrap(), "a duplicate delivery applies nothing");
+    assert_eq!(k.intents[&id].status, IntentStatus::Committed);
+    assert_eq!(k.plans["agent:a"].next_step, 1);
 }

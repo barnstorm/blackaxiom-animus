@@ -176,7 +176,7 @@ fn company() -> CollectiveDef {
 
 fn outcome(k: &mut AnimusKernel, intent_id: &str, committed: bool) {
     let status = if committed { IntentStatus::Committed } else { IntentStatus::Failed };
-    k.apply_outcome(ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: k.tick(), effects: Value::Null, event_refs: vec![], reason_code: if committed { "OK" } else { "REFUSED" }.into() })
+    k.apply_outcome(ActionOutcome { executor_id: None, execution_epoch: None, intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: k.tick(), effects: Value::Null, event_refs: vec![], reason_code: if committed { "OK" } else { "REFUSED" }.into() })
         .unwrap();
 }
 

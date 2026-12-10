@@ -230,14 +230,11 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
                 return if e.code == ErrorCode::WorkLimitReached { Ok(AL_BACKPRESSURE) } else { Err(e) };
             }
         } else if mtype == message::OUTCOME {
-            // The response to an executor intent (spec 16). An executor that says who it is is checked against
-            // the actor's lease; one that does not is taken as the executor the intent went to.
+            // The response to an executor intent (spec 16). An executor that says who it is (`executor_id` with
+            // `execution_epoch`, read with the outcome) is checked against the actor's lease; one that does not is
+            // taken as the executor the intent went to; one of the two alone is malformed.
             let outcome = ActionOutcome::from_value(&v)?;
-            match (v.get(message::EXECUTOR_ID).and_then(Value::as_str), v.get(message::EXECUTION_EPOCH).and_then(Value::as_int)) {
-                (Some(executor), Some(epoch)) if epoch >= 0 => (*i).kernel.apply_outcome_from(outcome, executor, epoch as u64)?,
-                (None, None) => (*i).kernel.apply_outcome(outcome)?,
-                _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "an outcome names its executor and its epoch together")),
-            };
+            (*i).kernel.apply_outcome(outcome)?;
         } else {
             // Nothing is accepted and dropped.
             return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, observation and outcome; not {mtype}")));

@@ -119,7 +119,7 @@ fn concurrent_activities_respect_shared_resource_and_execution_constraints() {
     // Once the first smith's intent completes, the reservation is released and the second smith can proceed.
     let first_intent_id = active_intents[0].intent_id.clone();
     let first_agent = active_intents[0].agent_id.clone();
-    k.apply_outcome(ActionOutcome {
+    k.apply_outcome(ActionOutcome { executor_id: None, execution_epoch: None,
         intent_id: first_intent_id,
         outcome_id: "out.1".into(),
         status: IntentStatus::Committed,

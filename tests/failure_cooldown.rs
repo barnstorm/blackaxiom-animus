@@ -59,7 +59,7 @@ fn refused_target(k: &mut AnimusKernel, tick: i64) -> Option<String> {
     k.step(tick, 10).unwrap();
     let sent = k.take_dispatched();
     let i = sent.first()?;
-    k.apply_outcome(ActionOutcome { intent_id: i.intent_id.clone(), outcome_id: format!("o{tick}"), status: IntentStatus::Failed, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: "REFUSED".into() }).unwrap();
+    k.apply_outcome(ActionOutcome { executor_id: None, execution_epoch: None, intent_id: i.intent_id.clone(), outcome_id: format!("o{tick}"), status: IntentStatus::Failed, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: "REFUSED".into() }).unwrap();
     i.parameters.get("target").and_then(Value::as_str).map(str::to_string)
 }
 

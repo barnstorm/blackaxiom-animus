@@ -151,7 +151,7 @@ fn the_candidate_limit_is_reported_when_reached() {
     let sent = k.take_dispatched();
     assert_eq!(sent[0].parameters.get("target"), Some(&s("place:p01")));
     // A goal any candidate can serve takes the first by rank, not the first by name.
-    k.apply_outcome(animus::ActionOutcome { intent_id: sent[0].intent_id.clone(), outcome_id: "o:1".into(), status: animus::IntentStatus::Committed, completion_tick: 2, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap();
+    k.apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None, intent_id: sent[0].intent_id.clone(), outcome_id: "o:1".into(), status: animus::IntentStatus::Committed, completion_tick: 2, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap();
     k.goals = vec![goal_for("goal:any", "town.quiet", true.into())];
     k.step(3, 10).unwrap();
     assert_eq!(k.plans["agent:1"].steps, vec!["action:take?target=place:p64"], "the highest unrest first");

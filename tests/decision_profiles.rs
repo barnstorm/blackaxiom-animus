@@ -531,7 +531,7 @@ fn a_failing_provider_gives_a_defined_result_and_other_subjects_advance() {
     assert_eq!(prev_goal.as_deref(), Some("goal:guard"));
     // Commit both agents' tick-1 intents so both are free to decide again on tick 2.
     for intent in k.take_dispatched() {
-        k.apply_outcome(animus::ActionOutcome {
+        k.apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None,
             intent_id: intent.intent_id,
             outcome_id: format!("ok:{}", intent.agent_id),
             status: animus::IntentStatus::Committed,
@@ -570,7 +570,7 @@ fn a_failing_provider_gives_a_defined_result_and_other_subjects_advance() {
         k.register_decision_provider("host:flaky", Box::new(Faulty { name: "host:flaky".into(), goal_mode: goal_mode.clone(), plan_mode: plan_mode.clone() })).unwrap();
         k.step(1, 100).unwrap();
         for intent in k.take_dispatched() {
-            k.apply_outcome(animus::ActionOutcome {
+            k.apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None,
                 intent_id: intent.intent_id,
                 outcome_id: format!("ok:{}", intent.agent_id),
                 status: animus::IntentStatus::Committed,
@@ -648,7 +648,7 @@ impl animus::decision::DecisionProvider for DeterministicExternal {
 
 fn commit_all(k: &mut AnimusKernel, tick: nexus::Tick) {
     for intent in k.take_dispatched() {
-        k.apply_outcome(animus::ActionOutcome {
+        k.apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None,
             intent_id: intent.intent_id.clone(),
             outcome_id: format!("ok:{tick}:{}", intent.intent_id),
             status: animus::IntentStatus::Committed,
