@@ -23,6 +23,11 @@ use nexus::provider::{event_readable, PUBLIC_POLICY, WITNESSED};
 use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// The default limit on an active delegation chain's length (`KernelConfig::max_delegation_depth`).
+pub const DEFAULT_DELEGATION_DEPTH: usize = 8;
+/// The default limit on one issuer's open assignments (`KernelConfig::max_delegation_fanout`).
+pub const DEFAULT_DELEGATION_FANOUT: usize = 64;
+
 #[derive(Clone, Debug)]
 pub struct KernelConfig {
     pub instance_id: String,
@@ -49,6 +54,11 @@ pub struct KernelConfig {
     /// queries"): each world that serves locations is asked as the actor (`ask_location`). Off by default: a host
     /// that tells its actors what is around them, or asks on their behalf itself, leaves it off.
     pub discover_locations: bool,
+    /// The longest active delegation chain an assignment may extend (A5.1: "Apply finite depth and fan-out limits to
+    /// recursive delegation"): a collective at depth `d` below the chain's root may not assign once `d + 1` reaches it.
+    pub max_delegation_depth: usize,
+    /// The most assignments one issuer may have open at once (A5.1: fan-out).
+    pub max_delegation_fanout: usize,
     pub min_fidelity_residence_ticks: Tick,
     pub goal_hysteresis: i64,
     /// Spec 9 (failure cooldowns) and 10.3: after an action fails, or the world refuses it at admission (a
@@ -84,6 +94,8 @@ impl KernelConfig {
             journal_retention_ticks: None,
             max_carried_events: 4096,
             discover_locations: false,
+            max_delegation_depth: DEFAULT_DELEGATION_DEPTH,
+            max_delegation_fanout: DEFAULT_DELEGATION_FANOUT,
         }
     }
 }
@@ -1597,13 +1609,20 @@ impl AnimusKernel {
     }
 
     /// Proposes an assignment from `issuer_id` to `recipient_id`.
-    /// Rejects unauthorized issuers and cyclic delegation chains (A5.1-A5.2, AN-V031).
+    /// Rejects unauthorized issuers and cyclic delegation chains (A5.1-A5.2, AN-V031): the issuer must be a registered
+    /// collective whose authority covers the scope (the world's grants when a world owns capabilities, else its
+    /// registration's), the recipient one of its members, the chain it extends no longer than
+    /// `max_delegation_depth`, and the issuer's open assignments fewer than `max_delegation_fanout`.
     pub fn propose_assignment(&mut self, assignment: AssignmentRecord) -> Result<String> {
         let issuer = self
             .collectives
             .get(&assignment.issuer_id)
             .ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("issuer {} is not an authorized collective", assignment.issuer_id)))?;
-        if !issuer.delegated_scopes.contains(&assignment.scope) && !issuer.delegated_scopes.contains("*") {
+        // Who validates the issuer's rights (A5.2): a world that owns capabilities, by what it granted the collective;
+        // with none, the registration the host made.
+        let world_authority = self.providers.values().any(|p| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::CAPABILITIES)) || self.contract_world_owns(nexus::ownership::family::CAPABILITIES);
+        let scopes = if world_authority { &issuer.granted_scopes } else { &issuer.delegated_scopes };
+        if !scopes.contains(&assignment.scope) && !scopes.contains("*") {
             return Err(NexusError::new(
                 ErrorCode::NotAuthorised,
                 format!("collective {} lacks delegation authority for scope {}", assignment.issuer_id, assignment.scope),
@@ -1611,6 +1630,31 @@ impl AnimusKernel {
         }
         if assignment.issuer_id == assignment.recipient_id {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "self-delegation cycle rejected"));
+        }
+        if !issuer.members.contains(&assignment.recipient_id) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is not a member of {}", assignment.recipient_id, assignment.issuer_id)));
+        }
+        let open = self.assignments.values().filter(|a| a.issuer_id == assignment.issuer_id && !a.status.is_terminal()).count();
+        if open >= self.cfg.max_delegation_fanout {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("collective {} has {open} assignments open, the limit", assignment.issuer_id)));
+        }
+        // The issuer's depth: the longest active chain of assignments that reaches it from above.
+        let depth = {
+            let mut depth = 0usize;
+            let mut level: BTreeSet<String> = BTreeSet::from([assignment.issuer_id.clone()]);
+            let mut seen = level.clone();
+            while !level.is_empty() && depth <= self.cfg.max_delegation_depth {
+                let above: BTreeSet<String> = self.assignments.values().filter(|a| !a.status.is_terminal() && level.contains(&a.recipient_id)).map(|a| a.issuer_id.clone()).filter(|i| seen.insert(i.clone())).collect();
+                if above.is_empty() {
+                    break;
+                }
+                depth += 1;
+                level = above;
+            }
+            depth
+        };
+        if depth + 1 > self.cfg.max_delegation_depth {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("a delegation chain of {} exceeds the limit of {}", depth + 1, self.cfg.max_delegation_depth)));
         }
         // Check for cycles in active delegation chain: does recipient already transitively delegate to issuer?
         let mut frontier = vec![assignment.recipient_id.clone()];
@@ -1867,16 +1911,10 @@ impl AnimusKernel {
 
             let Some(col) = self.collectives.get(&cid).cloned() else { continue };
 
-            // Assemble permitted beliefs: direct collective observations plus designated leader's permitted beliefs.
-            // Never reads private beliefs of arbitrary members (A5.1).
-            let mut bs = self.beliefs.get(&cid).cloned().unwrap_or_default();
-            if let Some(ref leader) = col.leader_id {
-                if let Some(lbs) = self.beliefs.get(leader) {
-                    for (k, b) in &lbs.beliefs {
-                        bs.beliefs.entry(k.clone()).or_insert_with(|| b.clone());
-                    }
-                }
-            }
+            // The collective decides on what it was told itself (A5.1: "shared observations ... Do not infer that
+            // membership grants access to private beliefs"): a member's beliefs, its leader's included, reach it only as
+            // observations addressed to it (A5.3: "permitted reports"). Before, the leader's whole store was read.
+            let bs = self.beliefs.get(&cid).cloned().unwrap_or_default();
 
             // Build synthetic subject record with union of active members' capabilities for planning.
             let mut synth = AgentRecord::new(&cid, "collective");
@@ -1889,40 +1927,157 @@ impl AnimusKernel {
                 }
             }
 
-            // Filter eligible goals: collective_goals if declared, else all loaded goals.
-            let goals: Vec<GoalDef> = if col.collective_goals.is_empty() {
-                self.goals.clone()
-            } else {
-                self.goals.iter().filter(|g| col.collective_goals.contains(&g.id)).cloned().collect()
-            };
+            // The goals and actions are the collective's own profile's, as an actor's are (A5: "the same lifecycle,
+            // observation, decision, intent, and outcome interfaces as an individual agent"), narrowed to its declared
+            // collective goals.
+            let (profile_goals, actions) = self.profile_for(&cid);
+            let goals: Vec<GoalDef> = if col.collective_goals.is_empty() { profile_goals } else { profile_goals.into_iter().filter(|g| col.collective_goals.contains(&g.id)).collect() };
             // A goal the collective gave up (the `Abort` response) is not its candidate until its lease has run.
             let goals: Vec<GoalDef> = goals.into_iter().filter(|g| self.collective_cooldowns.get(&(cid.clone(), g.id.clone())).map_or(true, |until| now >= *until)).collect();
             if goals.is_empty() {
                 continue;
             }
+            let profile = match self.decision_profile_for(&cid) {
+                Ok(p) => p,
+                Err(_) => {
+                    self.record_event(&cid, event::GOAL_REJECTED, "", "AMBIGUOUS_PROFILE");
+                    continue;
+                }
+            };
 
-            let chosen = select_goal(&synth, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
-            let Some(goal) = chosen else { continue };
+            // The goal stage, by the collective's decision profile's provider or the kernel's own, then the decision
+            // point in front of it, exactly as for an actor (addendum A6.2; D1).
+            let (goal_provider, goal_budget) = profile.as_ref().and_then(|p| p.goal.as_ref()).map_or((REFERENCE_PROVIDER, u64::MAX), |s| (s.provider.as_str(), s.budget));
+            let goal_provider = goal_provider.to_string();
+            let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(&synth, &bs)).collect();
+            let reference = select_goal(&synth, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+            let request = crate::decision::GoalRequest {
+                agent_id: cid.clone(),
+                tick: now,
+                budget: goal_budget,
+                current_goal: col.active_goal.clone(),
+                candidates: goal_candidates(&goals, &breakdowns, reference.as_ref(), &bs),
+                relationships: bs.relationships.clone(),
+                beliefs: bs.clone(),
+            };
+            let first: Option<GoalDef> = match self.goal_stage(profile.as_ref(), &request) {
+                Ok(GoalResult::Selected(id)) => {
+                    let found = goals.iter().find(|g| g.id == id).cloned();
+                    if found.is_none() {
+                        self.reject_goal(&cid, profile.as_ref(), "INVALID_RESULT");
+                    }
+                    found
+                }
+                Ok(GoalResult::None) => {
+                    if goal_provider != REFERENCE_PROVIDER {
+                        self.reject_goal(&cid, profile.as_ref(), "NO_GOAL");
+                    }
+                    None
+                }
+                Ok(GoalResult::BudgetExhausted) => {
+                    self.reject_goal(&cid, profile.as_ref(), "BUDGET_EXHAUSTED");
+                    None
+                }
+                Err(e) => {
+                    let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                    self.reject_goal(&cid, profile.as_ref(), reason);
+                    None
+                }
+            };
+            let mut goal_reason = if goal_provider == REFERENCE_PROVIDER { "UTILITY" } else { "PROVIDER" };
+            let chosen = match (first, self.decision_point.as_mut()) {
+                (None, _) => None,
+                (Some(g), None) => Some(g),
+                (Some(g), Some(point)) => {
+                    goal_reason = "HOST";
+                    let point_request = crate::decision::DecisionRequest::SelectGoal {
+                        agent_id: cid.clone(),
+                        tick: now,
+                        current_goal: col.active_goal.clone(),
+                        candidates: goal_candidates(&goals, &breakdowns, Some(&g), &bs),
+                        relationships: bs.relationships.clone(),
+                    };
+                    match point.decide(&point_request) {
+                        crate::decision::DecisionAnswer::Choose(i) => match &point_request {
+                            crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id).cloned()),
+                            _ => None,
+                        },
+                        crate::decision::DecisionAnswer::Decline => None,
+                    }
+                }
+            };
+            let Some(goal) = chosen else {
+                if goal_reason == "HOST" {
+                    self.record_event(&cid, event::GOAL_SELECTED, "", "HOST_DECLINED");
+                }
+                continue;
+            };
 
             if col.active_goal.as_deref() != Some(goal.id.as_str()) {
                 if let Some(c) = self.collectives.get_mut(&cid) {
                     c.active_goal = Some(goal.id.clone());
                     c.revision += 1;
                 }
-                self.record_event(&cid, event::GOAL_SELECTED, &goal.id, "UTILITY");
+                let named = profile.as_ref().map(|_| goal_provider.as_str());
+                self.record_stage_event(&cid, event::GOAL_SELECTED, &goal.id, goal_reason, named, None);
             }
 
             let needs_plan = self.plans.get(&cid).map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete())
                 || self.collectives[&cid].shared_plan.is_empty();
-            if needs_plan && !self.actions.is_empty() {
+            if needs_plan && !actions.is_empty() {
                 let cooling: BTreeSet<String> = self
                     .failure_cooldowns
                     .iter()
                     .filter(|((ag, _), until)| ag == &cid && **until > now)
                     .map(|((_, s), _)| s.clone())
                     .collect();
-                let outcome = crate::motivation::plan_for_agent_excluding(&synth, &bs, &goal, &self.actions, &cooling, self.cfg.max_planning_expansions);
-                if let Ok((Ok(plan), _)) = outcome {
+                // The plan stage, by the collective's profile's provider or the kernel's own search; another provider's
+                // plan is checked as an actor's is (A6.3) before it becomes the shared plan.
+                let (plan_provider, plan_budget) = profile.as_ref().and_then(|p| p.plan.as_ref()).map_or((REFERENCE_PROVIDER, self.cfg.max_planning_expansions), |s| (s.provider.as_str(), s.budget));
+                let plan_provider = plan_provider.to_string();
+                let named = profile.as_ref().map(|_| plan_provider.as_str());
+                let request = crate::decision::PlanRequest {
+                    agent_id: cid.clone(),
+                    tick: now,
+                    budget: plan_budget,
+                    agent: synth.clone(),
+                    beliefs: bs.clone(),
+                    goal: goal.clone(),
+                    actions: actions.clone(),
+                    excluded: cooling,
+                    temporal: None,
+                };
+                let planned = match self.plan_stage(profile.as_ref(), &request) {
+                    Ok(outcome) => match outcome.result {
+                        Ok(plan) => {
+                            let invalid = if plan_provider == REFERENCE_PROVIDER {
+                                None
+                            } else if outcome.work.map_or(false, |w| w > plan_budget) {
+                                Some("BUDGET_EXCEEDED")
+                            } else {
+                                crate::motivation::check_plan(&synth, &bs, &goal, &actions, &request.excluded, &plan.steps).err()
+                            };
+                            match invalid {
+                                None => Some(plan),
+                                Some(reason) => {
+                                    self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), outcome.work);
+                                    None
+                                }
+                            }
+                        }
+                        Err(o) => {
+                            let reason = crate::motivation::PlanVerdict::of(&Ok(Err(o))).reason_code();
+                            self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), outcome.work);
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                        self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), None);
+                        None
+                    }
+                };
+                if let Some(plan) = planned {
                     let scope = if col.assignment_scope.is_empty() { cid.clone() } else { col.assignment_scope.clone() };
                     let tasks: Vec<crate::agency::SharedPlanTask> = plan
                         .steps
@@ -1945,7 +2100,8 @@ impl AnimusKernel {
                         c.revision += 1;
                     }
                     self.plans.insert(cid.clone(), plan);
-                    self.record_event(&cid, event::PLAN_GENERATED, &goal.id, "GOAP");
+                    let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
+                    self.record_stage_event(&cid, event::PLAN_GENERATED, &goal.id, reason, named.as_deref(), None);
                 }
             }
 
@@ -1966,12 +2122,7 @@ impl AnimusKernel {
 
             if let Some((task_idx, task)) = next_task {
                 let (base_action_id, _) = crate::motivation::split_grounded(&task.action_step);
-                let req_caps: BTreeSet<String> = self
-                    .actions
-                    .iter()
-                    .find(|a| a.id == base_action_id)
-                    .map(|a| a.required_capabilities.clone())
-                    .unwrap_or_default();
+                let req_caps: BTreeSet<String> = actions.iter().find(|a| a.id == base_action_id).map(|a| a.required_capabilities.clone()).unwrap_or_default();
                 let busy: BTreeSet<String> = self
                     .assignments
                     .values()
@@ -1987,6 +2138,9 @@ impl AnimusKernel {
                             a.lifecycle == AgentLifecycle::Active && req_caps.iter().all(|cap| a.capabilities.contains(cap))
                         })
                     })
+                    // A member is handed only work its own profile offers it (A5.2: "The kernel must not bypass a
+                    // recipient's execution constraints").
+                    .filter(|m| self.profile_for(m).1.iter().any(|a| a.id == base_action_id))
                     .map(|m| (self.open_intents_of(m), m.clone()))
                     .collect();
                 // The stable allocation (A5.3): the member with the fewest open intents, then by id.
@@ -2375,7 +2529,9 @@ impl AnimusKernel {
         // Written only when the host set one, so a configuration without it hashes as it did.
         .chain(self.cfg.journal_retention_ticks.map(|n| ("journal_retention_ticks", Value::from(n))))
         .chain((self.cfg.max_carried_events != 4096).then(|| ("max_carried_events", Value::from(self.cfg.max_carried_events as i64))))
-        .chain(self.cfg.discover_locations.then(|| ("discover_locations", Value::from(true)))))
+        .chain(self.cfg.discover_locations.then(|| ("discover_locations", Value::from(true))))
+        .chain((self.cfg.max_delegation_depth != DEFAULT_DELEGATION_DEPTH).then(|| ("max_delegation_depth", Value::from(self.cfg.max_delegation_depth as i64))))
+        .chain((self.cfg.max_delegation_fanout != DEFAULT_DELEGATION_FANOUT).then(|| ("max_delegation_fanout", Value::from(self.cfg.max_delegation_fanout as i64)))))
     }
 
     /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
@@ -2842,6 +2998,16 @@ impl AnimusKernel {
                 }
             }
             self.record_event(&id, event::CAPABILITY_PROJECTED, &action, reason);
+        }
+        // A grant to a registered collective is the scope it may delegate (A5.2: the world authority validates the
+        // issuer's rights). The grant's action is the scope.
+        if let Some(c) = self.collectives.get_mut(&subject) {
+            if allowed {
+                c.granted_scopes.insert(action.clone());
+            } else {
+                c.granted_scopes.remove(&action);
+            }
+            self.record_event(&subject, event::CAPABILITY_PROJECTED, &action, reason);
         }
     }
 
@@ -4296,7 +4462,8 @@ impl AnimusKernel {
                 return false;
             }
         }
-        let actions = self.actions.clone();
+        // The recipient does the step as one of its own actions: its profile's, not every action loaded (A5.2).
+        let actions = self.profile_for(aid).1;
         let Some(intent_id) = self.dispatch_step(aid, &step, &actions, &goal_id) else { return false };
         if let Some(task) = self.collectives.get_mut(&collective_id).and_then(|c| c.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id.as_str()))) {
             task.intent_id = Some(intent_id);
@@ -4353,7 +4520,14 @@ impl AnimusKernel {
     /// `None` when none does (the subject decides as the kernel always did), and an error naming both when two
     /// match it alike. Read again from the agent's record after a restore: nothing of it is saved.
     pub fn decision_profile_for(&self, agent_id: &str) -> std::result::Result<Option<DecisionProfile>, AmbiguousProfile> {
-        let Some(a) = self.agents.get(agent_id) else { return Ok(None) };
+        let Some(a) = self.agents.get(agent_id) else {
+            // A collective resolves as a subject of its own, by its id or the archetype `collective` (A5.1: "decision
+            // profile"); it holds no memberships and decides at the individual fidelity.
+            if self.collectives.contains_key(agent_id) {
+                return DecisionProfile::resolve(self.decision_profiles.values(), agent_id, "collective", &BTreeSet::new(), FidelityProfile::Individual.as_str()).map(|p| p.cloned());
+            }
+            return Ok(None);
+        };
         DecisionProfile::resolve(self.decision_profiles.values(), agent_id, &a.archetype, &a.memberships, a.fidelity.as_str()).map(|p| p.cloned())
     }
 

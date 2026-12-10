@@ -217,6 +217,8 @@ fn fixture() -> AnimusKernel {
     let mut guild = CollectiveAgent::new("guild:1");
     guild.members.insert("agent:1".into());
     guild.members.insert("agent:3".into());
+    guild.members.insert("agent:5".into());
+    guild.members.insert("agent:6".into());
     guild.delegated_scopes.insert("harvest".into());
     guild.collective_goals.push("goal:harvest".into());
     guild.shared_plan_steps.push("go?to=field".into());

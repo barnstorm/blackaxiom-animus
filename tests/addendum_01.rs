@@ -184,11 +184,14 @@ fn an_v030_v031_v032_collectives_delegation_safety_and_adaptation() {
     let mut k = AnimusKernel::new(KernelConfig::new("coll", 1));
     let mut guild = CollectiveAgent::new("guild:1");
     guild.members.insert("agent:1".into());
+    // A nested collective, which counts its parent among its members (A5.1: "A membership graph need not be a tree").
+    guild.members.insert("guild:2".into());
     guild.delegated_scopes.insert("harvest".into());
     k.register_collective(guild).unwrap();
 
     let mut sub_guild = CollectiveAgent::new("guild:2");
     sub_guild.delegated_scopes.insert("harvest".into());
+    sub_guild.members.insert("guild:1".into());
     k.register_collective(sub_guild).unwrap();
 
     // AN-V030: Authorized collective assigns task and receives outcome

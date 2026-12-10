@@ -499,9 +499,11 @@ fn unauthorized_scopes_and_delegation_cycles_are_rejected() {
     assert!(k.intents.is_empty());
 
     // Delegation cycles (A5.1: "Reject cycles in an active delegation chain"), direct and through a third.
-    for id in ["collective:a", "collective:b", "collective:c"] {
+    // Nested and overlapping: each counts among its members the collectives it delegates to.
+    for (id, members) in [("collective:a", vec!["collective:b"]), ("collective:b", vec!["collective:a", "collective:c"]), ("collective:c", vec!["collective:a"])] {
         let mut c = CollectiveAgent::new(id);
         c.delegated_scopes.insert("patrol".into());
+        c.members.extend(members.into_iter().map(String::from));
         k.register_collective(c).unwrap();
     }
     let delegate = |id: &str, from: &str, to: &str| AssignmentRecord {
@@ -673,4 +675,207 @@ fn a_cohort_the_kernel_contracts_and_expands_conserves_quantities_and_keeps_the_
     }
     let changes = k.filter_events(Some(&guard), Some(event::FIDELITY_CHANGED));
     assert_eq!(changes.iter().map(|e| e.reason_code.as_str()).collect::<Vec<_>>(), ["contracted", "expanded"].repeat(4));
+}
+
+// ------------------------------------------------------------------- the collective decides as an actor does
+
+/// A host goal stage that takes the last eligible candidate (the reference takes the first), and remembers whom it
+/// was asked about.
+struct LastEligible(Rc<RefCell<Vec<String>>>);
+
+impl animus::decision::DecisionProvider for LastEligible {
+    fn name(&self) -> &str {
+        "host"
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        self.0.borrow_mut().push(request.agent_id.clone());
+        Ok(request.candidates.iter().filter(|c| c.eligible).last().map_or(animus::decision::GoalResult::None, |c| animus::decision::GoalResult::Selected(c.goal_id.clone())))
+    }
+    fn plan(&mut self, _request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        Err(nexus::NexusError::new(ErrorCode::Unsupported, "goals only"))
+    }
+}
+
+/// AN-01.T1 (A5: "A collective agent must use the same lifecycle, observation, decision, intent, and outcome
+/// interfaces as an individual agent"; A5.1: "Do not infer that membership grants access to private beliefs").
+/// The watch decides on what it is told, not on what its leader privately believes: told nothing, it chooses nothing,
+/// though its leader believes the gate is threatened; once the leader reports it, it plans. A decision profile naming
+/// the watch puts its goal stage to the host's provider, which picks the gate where the reference would pick the
+/// vault, and the decision point in front of the stage is asked about the watch as it is about an actor.
+#[test]
+fn a_collective_decides_on_what_it_is_told_through_its_own_profile_and_the_decision_point() {
+    let mut k = setup_collective_kernel();
+    let mut w = watch(CollectiveFailurePolicy::Replan);
+    w.leader_id = Some("agent:guard_b".into());
+    k.register_collective(w).unwrap();
+    tell(&mut k, "agent:guard_b", "gate", "threat", true);
+    step_once(&mut k);
+    assert_eq!(k.collectives["collective:watch"].active_goal, None, "the leader's private belief is not the watch's");
+    assert!(k.assignments.is_empty());
+    // The leader reports it to the watch: an observation addressed to the collective.
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    step_once(&mut k);
+    assert_eq!(k.collectives["collective:watch"].active_goal.as_deref(), Some("goal:secure_gate"));
+    assert_eq!(k.collectives["collective:watch"].shared_plan_steps, vec!["inspect_gate", "bar_gate"]);
+
+    // Its own decision profile and the decision point.
+    let mut k = setup_collective_kernel();
+    k.register_collective(watch(CollectiveFailurePolicy::Replan)).unwrap();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    k.register_decision_provider("host", Box::new(LastEligible(asked.clone()))).unwrap();
+    k.decision_profiles.insert(
+        "profile:watch".into(),
+        animus::content::DecisionProfile { id: "profile:watch".into(), agent: Some("collective:watch".into()), goal: Some(animus::content::StageSetting { provider: "host".into(), budget: 10, version: None }), ..Default::default() },
+    );
+    let pointed = Rc::new(RefCell::new(Vec::new()));
+    let seen = pointed.clone();
+    k.set_decision_point(move |r: &DecisionRequest| {
+        if let DecisionRequest::SelectGoal { agent_id, .. } = r {
+            seen.borrow_mut().push(agent_id.clone());
+        }
+        DecisionAnswer::Choose(0)
+    });
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    tell(&mut k, "collective:watch", "vault", "threat", true);
+    step_once(&mut k);
+    assert_eq!(asked.borrow().as_slice(), ["collective:watch"], "the watch's goal stage went to its profile's provider");
+    assert!(pointed.borrow().contains(&"collective:watch".to_string()), "and the decision point was asked about the watch");
+    assert_eq!(k.collectives["collective:watch"].active_goal.as_deref(), Some("goal:secure_gate"), "the provider's choice, not the reference's vault");
+    let selected = k.filter_events(Some("collective:watch"), Some(event::GOAL_SELECTED));
+    assert_eq!(selected.last().map(|e| e.reason_code.as_str()), Some("HOST"));
+}
+
+/// AN-01.T2 (A5.2: "The kernel must not bypass a recipient's execution constraints"). Guard A's profile offers it only
+/// barring the gate. The stable allocation would give the inspection to A (no open intents, first by id); it goes to
+/// B, whose profile offers it, and B does it as one of its own actions.
+#[test]
+fn a_step_is_assigned_only_to_a_member_whose_own_profile_offers_it() {
+    let mut k = AnimusKernel::new(KernelConfig::new("an01-profile", 42));
+    k.start().unwrap();
+    let mut a = make_agent("agent:guard_a", &["patrol", "bar"]);
+    a.archetype = "sentry".into();
+    k.create_agent(a).unwrap();
+    k.create_agent(make_agent("agent:guard_b", &["patrol", "bar"])).unwrap();
+    content(&mut k);
+    k.profiles.insert("sentry".into(), animus::motivation::ArchetypeProfile { id: "sentry".into(), goals: vec![], actions: vec!["bar_gate".into()] });
+    k.register_collective(watch(CollectiveFailurePolicy::Reassign)).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    step_once(&mut k);
+    assert_eq!(facts(&k, "assignment.0"), is("agent:guard_b", "inspect_gate", AssignmentStatus::Active));
+    let sent = k.take_dispatched();
+    assert_eq!(sent.iter().map(|i| (i.agent_id.as_str(), i.action_type.as_str())).collect::<Vec<_>>(), vec![("agent:guard_b", "inspect_gate")]);
+}
+
+/// A world that owns capabilities and commits the grants the test gives it.
+#[derive(Clone, Default)]
+struct Authority(Rc<RefCell<Vec<nexus::Event>>>);
+
+impl Authority {
+    fn grant(&self, subject: &str, action: &str, revoked: bool) {
+        let mut events = self.0.borrow_mut();
+        let sequence = events.len() as u64 + 1;
+        let (event_type, subjects) = if revoked { (animus::vocabulary::world::AUTHORITY_REVOKED, vec!["grant:w".to_string(), subject.to_string()]) } else { (animus::vocabulary::world::AUTHORITY_GRANTED, vec![subject.to_string()]) };
+        events.push(nexus::Event {
+            event_id: format!("authority:ev:{sequence}"),
+            source: "authority:world".into(),
+            sequence,
+            tick: 1,
+            event_type: event_type.into(),
+            actor_id: None,
+            subject_ids: subjects,
+            payload: Value::map([("id", "grant:w".into()), ("action", action.into()), ("effect", "allow".into())]),
+            cause_event_ids: vec![],
+            correlation_id: None,
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
+    }
+}
+
+impl nexus::Provider for Authority {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        let mut d = nexus::ServiceDescriptor::new("authority:world", "authority", "1");
+        d.authority_scopes = vec![nexus::ownership::family::CAPABILITIES.into()];
+        d.capabilities = BTreeSet::from([nexus::cap::STATE_QUERY.into(), nexus::cap::HISTORY_READ.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> nexus::Result<nexus::Frontier> {
+        Ok(nexus::Frontier { revision: nexus::Revision(format!("r{}", self.0.borrow().len())), cursor: self.0.borrow().len() as u64, tick: 1_000_000 })
+    }
+    fn query_at(&self, _f: Option<&nexus::Frontier>, _q: &Value, _o: &nexus::Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+        Ok(nexus::provider::ProjectionPage { frontier: self.get_frontier("world")?, items: vec![] })
+    }
+    fn read_events(&self, _scope: &str, after: nexus::Cursor, _through: Option<nexus::Cursor>, _filter: &nexus::EventFilter, _o: &nexus::Observer, limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        let events: Vec<nexus::Event> = self.0.borrow().iter().filter(|e| e.sequence > after).take(limit).cloned().collect();
+        Ok(nexus::provider::EventPage { events, next_cursor: self.0.borrow().len() as u64, frontier: self.get_frontier("world")? })
+    }
+}
+
+/// AN-01.T3 (A5.1: "Support nested collectives ... Reject cycles in an active delegation chain ... Apply finite depth
+/// and fan-out limits to recursive delegation"; A5.2: "The registered group or world authority must validate the
+/// issuer's rights"). An assignment to someone who is not the issuer's member is refused. A chain of nested
+/// collectives stops at the depth limit, and an issuer at its fan-out limit assigns no more. With a world that owns
+/// capabilities, the scope a collective declared for itself is not authority: only what the world grants it, and a
+/// revoked grant ends it.
+#[test]
+fn delegation_needs_membership_stays_within_its_limits_and_a_world_authority_validates_the_scope() {
+    let delegate = |id: &str, from: &str, to: &str| AssignmentRecord {
+        assignment_id: id.into(),
+        issuer_id: from.into(),
+        recipient_id: to.into(),
+        activity_def_id: "patrol".into(),
+        scope: "patrol".into(),
+        priority_class: 1,
+        deadline_tick: None,
+        compulsory: false,
+        status: AssignmentStatus::Proposed,
+        cause: "delegate".into(),
+    };
+    let collective = |id: &str, members: &[&str]| {
+        let mut c = CollectiveAgent::new(id);
+        c.delegated_scopes.insert("patrol".into());
+        c.members.extend(members.iter().map(|m| m.to_string()));
+        c
+    };
+
+    // Membership, depth and fan-out.
+    let mut cfg = KernelConfig::new("an01-limits", 1);
+    cfg.max_delegation_depth = 2;
+    cfg.max_delegation_fanout = 2;
+    let mut k = AnimusKernel::new(cfg);
+    k.start().unwrap();
+    for id in ["agent:1", "agent:2", "agent:3", "agent:4"] {
+        k.create_agent(make_agent(id, &[])).unwrap();
+    }
+    k.register_collective(collective("c:top", &["c:mid", "agent:1", "agent:2"])).unwrap();
+    k.register_collective(collective("c:mid", &["c:low"])).unwrap();
+    k.register_collective(collective("c:low", &["agent:3"])).unwrap();
+    assert_eq!(k.propose_assignment(delegate("x:stranger", "c:low", "agent:4")).unwrap_err().code, ErrorCode::NotAuthorised, "agent:4 is not the low watch's member");
+    k.propose_assignment(delegate("x:1", "c:top", "c:mid")).unwrap();
+    k.propose_assignment(delegate("x:2", "c:mid", "c:low")).unwrap();
+    assert_eq!(k.propose_assignment(delegate("x:3", "c:low", "agent:3")).unwrap_err().code, ErrorCode::WorkLimitReached, "a chain of three exceeds the depth of two");
+    k.propose_assignment(delegate("x:4", "c:top", "agent:1")).unwrap();
+    assert_eq!(k.propose_assignment(delegate("x:5", "c:top", "agent:2")).unwrap_err().code, ErrorCode::WorkLimitReached, "the top already has two open");
+    assert!(!k.assignments.contains_key("x:3") && !k.assignments.contains_key("x:5") && !k.assignments.contains_key("x:stranger"));
+
+    // A world that owns capabilities is the authority for the scope.
+    let world = Authority::default();
+    let mut k = AnimusKernel::new(KernelConfig::new("an01-authority", 1));
+    k.create_agent(make_agent("agent:1", &[])).unwrap();
+    k.register_nexus_provider(Box::new(world.clone()), nexus::Observer::unrestricted("animus")).unwrap();
+    k.register_collective(collective("c:watch", &["agent:1"])).unwrap();
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!(k.propose_assignment(delegate("w:1", "c:watch", "agent:1")).unwrap_err().code, ErrorCode::NotAuthorised, "a scope the collective declared for itself is not the world's grant");
+    world.grant("c:watch", "patrol", false);
+    k.step(2, 10).unwrap();
+    assert_eq!(k.collectives["c:watch"].granted_scopes, BTreeSet::from(["patrol".to_string()]));
+    k.propose_assignment(delegate("w:2", "c:watch", "agent:1")).unwrap();
+    world.grant("c:watch", "patrol", true);
+    k.step(3, 10).unwrap();
+    assert_eq!(k.propose_assignment(delegate("w:3", "c:watch", "agent:1")).unwrap_err().code, ErrorCode::NotAuthorised, "and the revoked grant ends it");
+    // The grant is the collective's state: saved and restored with it.
+    let mut r = AnimusKernel::new(KernelConfig::new("an01-authority", 1));
+    r.restore_snapshot(&k.export_snapshot()).unwrap();
+    assert_eq!(r.collectives, k.collectives);
 }
