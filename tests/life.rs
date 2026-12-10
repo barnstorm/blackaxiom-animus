@@ -520,3 +520,24 @@ fn an_agent_chooses_among_the_opportunities_it_knows_of_where_it_is() {
     let learned: Vec<(String, Value)> = rules.iter().flat_map(|r| r.observe("offer.opened", "offer:x", &payload, &["agent:1".to_string()], 1, "world")).map(|o| (o.predicate, o.value)).collect();
     assert_eq!(learned, vec![("available".to_string(), Value::Bool(true)), ("offers".to_string(), "example:smith".into()), ("at".to_string(), "place:forge".into())]);
 }
+
+/// A5.1: "Do not infer that membership grants access to private beliefs" (BA-CAR-001 AN-01.T1: "from permitted
+/// observations"). A company whose content names nobody it speaks for decides on what is addressed to it: its soldiers
+/// and the captain believe there is unrest, and it orders nothing; told of unrest at site:a itself, it sends a soldier
+/// there. Before, it pooled every member's private beliefs.
+#[test]
+fn a_collective_that_speaks_for_nobody_decides_on_what_it_is_told() {
+    let mut k = company_kernel();
+    k.collective_defs[0].speaks_for = None;
+    for s in ["agent:s1", "agent:s2", "agent:s3"] {
+        tell(&mut k, s, "site:b", "unrest", true.into());
+        tell(&mut k, s, "site:b", "notice", 8.into());
+    }
+    k.step(1, 100).unwrap();
+    assert!(open(&k).is_empty(), "its members' beliefs are theirs: {:?}", open(&k));
+    tell(&mut k, "collective:company", "site:a", "unrest", true.into());
+    tell(&mut k, "collective:company", "site:a", "notice", 5.into());
+    k.step(2, 100).unwrap();
+    let targets: Vec<String> = open(&k).into_iter().map(|(_, t, _)| t).collect();
+    assert_eq!(targets, vec!["site:a".to_string()], "what it was told, and nothing else");
+}

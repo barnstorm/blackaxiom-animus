@@ -212,7 +212,9 @@ pub struct CollectiveDef {
     pub id: String,
     /// Its members are the active agents holding this membership.
     pub group: String,
-    /// The agent whose beliefs the collective decides on (its leader). `None` pools what its members believe.
+    /// The agent whose beliefs the collective decides on (its leader), as the content grants it. `None`: the collective
+    /// decides on what is addressed to it alone, never on its members' beliefs (A5.1: "Do not infer that membership
+    /// grants access to private beliefs").
     pub speaks_for: Option<String>,
     /// A target is any subject believed to have this predicate (with exactly `target_equals`, if given).
     pub target_believed: String,
@@ -508,10 +510,10 @@ impl AnimusKernel {
 
     // ------------------------------------------------------------------------------------------ collectives
 
-    fn collective_sources(&self, def: &CollectiveDef, members: &[String]) -> Vec<String> {
+    fn collective_sources(&self, def: &CollectiveDef) -> Vec<String> {
         match &def.speaks_for {
             Some(s) => vec![s.clone()],
-            None => members.to_vec(),
+            None => vec![def.id.clone()],
         }
     }
 
@@ -622,7 +624,11 @@ impl AnimusKernel {
                 }
             }
             // Candidates and their ranking come from beliefs alone.
-            let sources = self.collective_sources(&def, &all_members);
+            // A collective that speaks for nobody holds what it is told in a store of its own.
+            if def.speaks_for.is_none() {
+                self.beliefs.entry(def.id.clone()).or_insert_with(|| BeliefStore::new(64));
+            }
+            let sources = self.collective_sources(&def);
             let empty = BeliefStore::default();
             let targets: BTreeSet<String> =
                 sources.iter().flat_map(|s| self.beliefs.get(s).unwrap_or(&empty).subjects_with(&def.target_believed, def.target_equals.as_ref())).collect();
