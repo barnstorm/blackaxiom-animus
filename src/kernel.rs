@@ -1895,10 +1895,22 @@ impl AnimusKernel {
 
     // ---------------------------------------------------------------- Addendum 01: Same-Tick Provisional Transactions (A11, AN-V039)
 
+    /// Begins the transaction `tx_id`: what the kernel changes from here is provisional until `commit_provisional`.
+    ///
+    /// The kernel is in one transaction at a time. One still prepared when the next begins was never decided, so it
+    /// was not committed (NEXUS 11: "Commit the associated A-Life decision state only when PWSE commits the tick;
+    /// otherwise discard or restore it"): it is discarded as an abort discards it, and one kernel event names it.
     pub fn prepare_provisional(&mut self, tx_id: &str) -> Result<()> {
-        if self.provisional_tx.insert(tx_id.into(), self.tick).is_some() {
+        if self.provisional_tx.contains_key(tx_id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("transaction {tx_id} is already prepared")));
         }
+        let undecided: Vec<String> = self.provisional_tx.keys().cloned().collect();
+        for old in undecided {
+            self.abort_provisional(&old)?;
+            let instance = self.cfg.instance_id.clone();
+            self.record_event(&instance, event::TRANSACTION_DISCARDED, &old, "UNDECIDED");
+        }
+        self.provisional_tx.insert(tx_id.into(), self.tick);
         self.provisional_backup = Some((tx_id.into(), Box::new(CycleState::capture(self))));
         Ok(())
     }

@@ -131,6 +131,8 @@ fn a_history_gap_from_the_world_resynchronizes_the_scope() {
     // The first collection perceives the world's first event: the bridge is open, learned from the world.
     world.submit(&state("op:1", "bridge")).unwrap();
     DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &world, &observer, 100).unwrap();
+    // The world's tick stood: each collection here is committed, as the composition commits it.
+    DecisionCollector::commit_decisions(&mut k, "tx:1").unwrap();
     assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), &Value::Bool(true));
     assert_eq!(k.beliefs["agent:b"].beliefs.get(&("bridge".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["tiny:world".to_string()]));
     // agent:a was told at setup that the market is open; each plans on what it holds.
@@ -148,6 +150,7 @@ fn a_history_gap_from_the_world_resynchronizes_the_scope() {
     world.facts.push(nexus::Fact::new("market:1", "open", false.into(), 2, "r2", "tiny:world"));
     let before = k.event_log.len();
     DecisionCollector::collect_decisions(&mut k, "tx:2", 2, &world, &observer, 100).unwrap();
+    DecisionCollector::commit_decisions(&mut k, "tx:2").unwrap();
 
     assert_eq!(k.beliefs["agent:a"].get("market:1", "open"), &Value::Bool(false), "the world's fact replaced the stale belief");
     assert_eq!(k.beliefs["agent:a"].beliefs.get(&("market:1".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["snapshot:tiny:world".to_string()]));
@@ -419,6 +422,7 @@ fn a_page_larger_than_the_observation_queue_is_carried_forward_and_nothing_is_dr
         collections += 1;
         assert!(collections < 20, "carried forward over a few collections, not forever");
         let _ = DecisionCollector::collect_decisions(&mut k, &format!("tx:{collections}"), 1 + collections as Tick, &world, &observer, 10_000).unwrap();
+        DecisionCollector::commit_decisions(&mut k, &format!("tx:{collections}")).unwrap();
     }
     assert_eq!(k.backpressure_rejections, 0, "still nothing refused");
     assert_eq!(k.beliefs["agent:a"].get("s3000", "seen").clone(), Value::Bool(true), "the last event of the page was perceived, not dropped");

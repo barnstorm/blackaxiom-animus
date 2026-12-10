@@ -199,6 +199,16 @@ Tests: `tests/life.rs`.
 
 Tests: `tests/journal.rs`.
 
+## Decision transactions (`src/kernel.rs`)
+
+What a decision collection changes is provisional under its transaction id until `commit_decisions`
+(`commit_provisional`); `abort_decisions` puts the kernel back as it was before the collection. The kernel is in
+one transaction at a time. If a collection begins while the one before is still undecided, that one was not
+committed: it is discarded as an abort discards it, the event `transaction.discarded` names it, and it does not stay
+prepared. A caller that collects directly commits each collection whose tick stood.
+
+Tests: `tests/provisional.rs`, `tests/addendum_01.rs`.
+
 ## Messages through the C ABI (`src/abi.rs`)
 
 `al_receive` takes three kinds of message, told apart by `type`; anything else is `AL_UNSUPPORTED`.

@@ -89,6 +89,7 @@ kernel_events! {
     RESERVATION_CONFLICT = "reservation.conflict", "resource";
     TEMPORAL_CHANGED = "temporal.changed", "goal or agent";
     OUTCOME_REJECTED = "outcome.rejected", "intent";
+    TRANSACTION_DISCARDED = "transaction.discarded", "decision transaction";
     PROPOSAL_PROPOSED = "proposal.proposed", "proposal";
     PROPOSAL_COUNTERED = "proposal.countered", "proposal";
     PROPOSAL_ACCEPTED = "proposal.accepted", "proposal";
