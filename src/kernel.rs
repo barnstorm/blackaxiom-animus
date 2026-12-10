@@ -3099,7 +3099,7 @@ impl AnimusKernel {
         // event's would be.
         if ev.event_type == world::BELIEFS_UPDATED {
             if let Some(entries) = ev.payload.get("beliefs").and_then(Value::as_list) {
-                for entry in entries.clone() {
+                for entry in entries {
                     let mut payload = entry.as_map().cloned().unwrap_or_default();
                     if let Some(h) = ev.payload.get("holder") {
                         payload.insert("holder".into(), h.clone());
@@ -3569,7 +3569,7 @@ impl AnimusKernel {
     /// `core:set_belief` under the id a replay would resubmit (NEXUS §9), and records the world's answer. An
     /// actor with no world entity has no beliefs in the world; a belief already put this tick is not put again;
     /// in observation mode nothing is issued (V-003). A refused or failed request leaves the local belief as it is.
-    fn offer_belief(&mut self, provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, tick: Tick) {
+    fn offer_belief(&mut self, _provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, tick: Tick) {
         if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
             return;
         }

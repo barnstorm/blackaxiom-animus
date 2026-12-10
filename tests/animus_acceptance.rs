@@ -1,5 +1,5 @@
 //! ANIMUS acceptance test suite covering V-001 through V-022, the §21 Reference Scenario,
-//! and the Phase 4 Autonomous Simulation Loop (EDICT + ORACLE + ANIMUS).
+//! and the autonomous simulation loop, run by ANIMUS alone: no world engine and no decision library is linked (AGENTS.md rule 1).
 
 use animus::abi::*;
 use animus::beliefs::{InferenceRule, Observation};
@@ -9,8 +9,8 @@ use animus::motivation::{plan_for_agent, AgentActionDef, GoalDef};
 use animus::scenario::run_reference_scenario;
 use animus::types::*;
 use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
-use nexus::{json, ErrorCode, Intent, Observer, Status, Value};
-use animus::{GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator};
+use nexus::{json, ErrorCode, Intent, Status, Value};
+use animus::{GoapOutcome, GoapState};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn s(x: &str) -> Value {

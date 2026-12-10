@@ -78,7 +78,7 @@ fn a_refused_hand_over_changes_nothing() {
     jump = HandoffRequest { checkpoint: Value::map([("agent_id", "agent:b".into())]), ..request(&k, "host:claim:6", "host:view", 1) };
     assert_eq!(comp.hand_off(&mut k, jump).unwrap_err().code, ErrorCode::InvalidSchema);
     // An unknown actor.
-    let mut ghost = HandoffRequest { actor_id: "agent:ghost".into(), checkpoint: Value::map([("agent_id", "agent:ghost".into())]), ..good };
+    let ghost = HandoffRequest { actor_id: "agent:ghost".into(), checkpoint: Value::map([("agent_id", "agent:ghost".into())]), ..good };
     assert_eq!(comp.hand_off(&mut k, ghost).unwrap_err().code, ErrorCode::UnknownReference);
     let lease = k.fidelity.leases.current("agent:a").unwrap();
     assert_eq!((lease.holder.as_str(), lease.epoch, lease.active), (DEFAULT_EXECUTOR, 1, true), "the prior executor keeps its lease");
