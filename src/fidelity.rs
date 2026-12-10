@@ -77,7 +77,7 @@ impl AggregateCohort {
     pub fn contract(
         cohort_id: &str,
         members: &[(String, BTreeMap<String, i64>, Vec<String>)],
-    ) -> Self {
+    ) -> Result<Self> {
         Self::contract_with_policy(cohort_id, members, AggregationPolicy::ExactPreservation)
     }
 
@@ -86,19 +86,22 @@ impl AggregateCohort {
         cohort_id: &str,
         members: &[(String, BTreeMap<String, i64>, Vec<String>)],
         policy: AggregationPolicy,
-    ) -> Self {
+    ) -> Result<Self> {
         Self::contract_with_protected(cohort_id, members, policy, BTreeSet::new(), BTreeMap::new())
     }
 
     /// Contracts individual agent resource ledgers with explicit [`AggregationPolicy`] and protected subjects
     /// whose individual attributes, ownership, and obligations are retained losslessly (AN-10.T2, AN-10.T4).
+    /// A total that does not fit an `i64` is refused (`InvalidSchema`), never wrapped: a declared quantity is
+    /// conserved exactly or the contraction does not happen (spec 12.2: "Conserve declared quantities during
+    /// expansion and contraction"; BA-CAR-001 AN-10.T1).
     pub fn contract_with_protected(
         cohort_id: &str,
         members: &[(String, BTreeMap<String, i64>, Vec<String>)],
         policy: AggregationPolicy,
         protected_members: BTreeSet<String>,
         protected_attributes: BTreeMap<String, BTreeMap<String, Value>>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut member_ids = Vec::new();
         let mut conserved_totals: BTreeMap<String, i64> = BTreeMap::new();
         let mut member_obligations: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -106,7 +109,8 @@ impl AggregateCohort {
         for (id, resources, obligations) in members {
             member_ids.push(id.clone());
             for (r, q) in resources {
-                *conserved_totals.entry(r.clone()).or_insert(0) += *q;
+                let total = conserved_totals.entry(r.clone()).or_insert(0);
+                *total = total.checked_add(*q).ok_or_else(|| overflow(cohort_id, r))?;
             }
             if !obligations.is_empty() {
                 member_obligations.insert(id.clone(), obligations.clone());
@@ -116,7 +120,7 @@ impl AggregateCohort {
             }
         }
         member_ids.sort();
-        AggregateCohort {
+        Ok(AggregateCohort {
             cohort_id: cohort_id.into(),
             member_ids,
             conserved_totals,
@@ -125,7 +129,7 @@ impl AggregateCohort {
             protected_members,
             retained_allocations,
             protected_attributes,
-        }
+        })
     }
 
     /// The ledger as a snapshot writes it (spec 17; A12: identities, obligations, policy, protected state, and exact allocations).
@@ -181,17 +185,9 @@ impl AggregateCohort {
                     .collect()
             })
             .unwrap_or_default();
-        let policy = v
-            .get("policy")
-            .and_then(Value::as_str)
-            .and_then(AggregationPolicy::parse)
-            .unwrap_or_else(|| {
-                if retained_allocations.is_empty() {
-                    AggregationPolicy::StatisticalRedistribution
-                } else {
-                    AggregationPolicy::ExactPreservation
-                }
-            });
+        // A ledger names its policy, one this kernel knows: a missing or unknown policy is not read as either, since
+        // which one decides whether a member's holdings may be redistributed (BA-CAR-001 AN-10.T4).
+        let policy = v.get("policy").and_then(Value::as_str).and_then(AggregationPolicy::parse)?;
         let protected_members: BTreeSet<String> = v
             .get("protected_members")
             .and_then(Value::as_list)
@@ -233,7 +229,10 @@ impl AggregateCohort {
         }
         if exact {
             for (resource, total) in &self.conserved_totals {
-                let retained: i64 = self.retained_allocations.values().filter_map(|a| a.get(resource)).sum();
+                let retained = self.retained_allocations.values().filter_map(|a| a.get(resource)).try_fold(0i64, |acc, q| acc.checked_add(*q));
+                let Some(retained) = retained else {
+                    return Err(format!("cohort {} retains more {resource} than an i64 holds", self.cohort_id));
+                };
                 if retained != *total {
                     return Err(format!("cohort {} retains {retained} of {resource} and declares {total}", self.cohort_id));
                 }
@@ -247,9 +246,11 @@ impl AggregateCohort {
     /// nothing retained is given nothing, never a share by seed (`check` says when a ledger is in that state).
     /// Under `StatisticalRedistribution`, preserves protected members' exact ownership and redistributes only
     /// the remaining pool across unprotected members using seeded Euclidean division (AN-10.T2, AN-10.T4).
-    pub fn expand(&self, seed: u64) -> Vec<(String, BTreeMap<String, i64>, Vec<String>)> {
+    ///
+    /// Every sum is checked: a pool that does not fit an `i64` is refused (`InvalidSchema`) rather than wrapped.
+    pub fn expand(&self, seed: u64) -> Result<Vec<(String, BTreeMap<String, i64>, Vec<String>)>> {
         if self.member_ids.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out: Vec<(String, BTreeMap<String, i64>, Vec<String>)> = self
             .member_ids
@@ -267,7 +268,7 @@ impl AggregateCohort {
                     }
                 }
             }
-            return out;
+            return Ok(out);
         }
 
         // StatisticalRedistribution: protected members keep their exact retained allocations;
@@ -283,18 +284,19 @@ impl AggregateCohort {
             }
         }
         if unprotected_indices.is_empty() {
-            return out;
+            return Ok(out);
         }
         let ulen = unprotected_indices.len();
         let n = ulen as i64;
         let offset = (seed % (n as u64)) as usize;
         for (res, &total) in &self.conserved_totals {
-            let protected_sum: i64 = self
+            let protected_sum = self
                 .protected_members
                 .iter()
                 .filter_map(|id| self.retained_allocations.get(id).and_then(|m| m.get(res)))
-                .sum();
-            let pool = total - protected_sum;
+                .try_fold(0i64, |acc, q| acc.checked_add(*q))
+                .ok_or_else(|| overflow(&self.cohort_id, res))?;
+            let pool = total.checked_sub(protected_sum).ok_or_else(|| overflow(&self.cohort_id, res))?;
             let base = pool.div_euclid(n);
             let rem = pool.rem_euclid(n) as usize;
             for (pos, &member_idx) in unprotected_indices.iter().enumerate() {
@@ -302,8 +304,13 @@ impl AggregateCohort {
                 out[member_idx].1.insert(res.clone(), base + extra);
             }
         }
-        out
+        Ok(out)
     }
+}
+
+/// A conserved quantity whose sum does not fit an `i64`.
+fn overflow(cohort_id: &str, resource: &str) -> NexusError {
+    NexusError::new(ErrorCode::InvalidSchema, format!("cohort {cohort_id}: the total of {resource} does not fit an i64"))
 }
 
 /// Manages execution leases, hysteresis, minimum residence time, and 9-step fidelity transitions.

@@ -583,3 +583,94 @@ fn a_restored_kernel_goes_on_with_the_collectives_work_as_the_uninterrupted_one_
     assert_eq!(r.assignments.keys().map(String::as_str).collect::<Vec<_>>(), vec!["assignment.0", "assignment.1", "assignment.2", "assignment.3", "assignment.4"], "no id was issued twice");
     assert_eq!(r.assignments["assignment.3"].status, AssignmentStatus::Fulfilled);
 }
+
+/// BA-CAR-001 AN-10.T1 and T2 through the kernel (spec 12.2: "When aggregation removes individual detail, preserve
+/// identities and committed obligations in a ledger ... Conserve declared quantities during expansion and contraction.
+/// Use a seeded allocation rule for reproducible reconstruction"; addendum A10). A watch hands a guard a step it accepts
+/// and has not yet been able to send (no request may be outstanding), so the guard is committed to an assignment with
+/// no action under way. The kernel contracts the two guards and a cook into one cohort under statistical
+/// redistribution, the committed guard protected; their holdings sit at the edges of `i64` and include debt. Over
+/// repeated expansions and contractions every declared total is conserved exactly, the protected guard gets back its
+/// own holdings, its obligation and its preferences each time, each transition moves every member under a new lease
+/// epoch, and the cohort is in the hashed snapshot. Totals that would overflow are refused with nothing changed.
+#[test]
+fn a_cohort_the_kernel_contracts_and_expands_conserves_quantities_and_keeps_the_protected_subject() {
+    use animus::fidelity::AggregationPolicy;
+    use animus::types::FidelityProfile;
+    let mut cfg = KernelConfig::new("an10-cohort", 42);
+    cfg.max_outstanding_requests = 0;
+    let mut k = AnimusKernel::new(cfg);
+    k.start().unwrap();
+    for id in ["agent:guard_a", "agent:guard_b"] {
+        let mut a = make_agent(id, &["patrol", "bar"]);
+        a.preferences.insert("caution".into(), 300);
+        k.create_agent(a).unwrap();
+    }
+    k.create_agent(make_agent("agent:cook", &[])).unwrap();
+    content(&mut k);
+    k.register_collective(watch(CollectiveFailurePolicy::Reassign)).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    step_once(&mut k);
+    let committed: Vec<(String, String)> = k.assignments.values().filter(|a| a.status == AssignmentStatus::Active).map(|a| (a.recipient_id.clone(), a.assignment_id.clone())).collect();
+    assert_eq!(committed.len(), 1, "one guard is committed to the watch's step");
+    assert!(k.intents.is_empty(), "and has no action under way");
+    let (guard, assignment) = committed[0].clone();
+    let other = if guard == "agent:guard_a" { "agent:guard_b" } else { "agent:guard_a" };
+
+    // Overflowing totals: refused, nothing changed.
+    let before = k.state_hash();
+    let too_much = BTreeMap::from([(guard.clone(), BTreeMap::from([("coin".to_string(), i64::MAX)])), (other.to_string(), BTreeMap::from([("coin".to_string(), 1)]))]);
+    assert_eq!(k.contract_cohort("cohort:x", &too_much, AggregationPolicy::StatisticalRedistribution, BTreeSet::new(), "executor:herd").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(k.state_hash(), before, "nothing changed");
+    assert!(k.agents.values().all(|a| a.fidelity == FidelityProfile::Individual));
+
+    let mut holdings: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::from([
+        (guard.clone(), BTreeMap::from([("coin".to_string(), 5), ("debt".to_string(), -7)])),
+        (other.to_string(), BTreeMap::from([("coin".to_string(), i64::MAX - 5), ("debt".to_string(), i64::MIN + 7)])),
+        ("agent:cook".to_string(), BTreeMap::from([("coin".to_string(), 0), ("debt".to_string(), 0)])),
+    ]);
+    let totals = |h: &BTreeMap<String, BTreeMap<String, i64>>| -> BTreeMap<String, i128> {
+        let mut t = BTreeMap::new();
+        for q in h.values() {
+            for (r, v) in q {
+                *t.entry(r.clone()).or_insert(0i128) += *v as i128;
+            }
+        }
+        t
+    };
+    let declared = totals(&holdings);
+    assert_eq!(declared["coin"], i64::MAX as i128);
+    assert_eq!(declared["debt"], i64::MIN as i128);
+    let mut epoch = k.fidelity.leases.current(&guard).map_or(0, |l| l.epoch);
+    for cycle in 0..4u64 {
+        k.contract_cohort("cohort:herd", &holdings, AggregationPolicy::StatisticalRedistribution, BTreeSet::from([guard.clone()]), "executor:herd").unwrap();
+        assert!(k.agents.values().all(|a| a.fidelity == FidelityProfile::Aggregate), "cycle {cycle}: every member is aggregate");
+        let cohort = &k.fidelity.cohorts["cohort:herd"];
+        assert_eq!(cohort.member_obligations.get(&guard), Some(&vec![assignment.clone()]), "the guard's obligation is in the ledger");
+        assert_eq!(cohort.protected_attributes[&guard]["preferences"], Value::map([("caution", 300.into())]));
+        let lease = k.fidelity.leases.current(&guard).unwrap();
+        assert!(lease.epoch > epoch && lease.holder == "executor:herd", "a new lease at a later epoch");
+        epoch = lease.epoch;
+        // Saved and restored mid-aggregate, the ledger is the same state.
+        let mut r = AnimusKernel::new(k.cfg.clone());
+        content(&mut r);
+        r.restore_snapshot(&k.export_snapshot()).unwrap();
+        assert_eq!(r.fidelity.cohorts, k.fidelity.cohorts);
+        assert_eq!(r.state_hash(), k.state_hash());
+
+        let expanded = k.expand_cohort("cohort:herd", cycle, "executor:town").unwrap();
+        assert!(k.fidelity.cohorts.is_empty(), "the ledger is closed");
+        assert!(k.agents.values().all(|a| a.fidelity == FidelityProfile::Individual));
+        let lease = k.fidelity.leases.current(&guard).unwrap();
+        assert!(lease.epoch > epoch && lease.holder == "executor:town");
+        epoch = lease.epoch;
+        holdings = expanded.iter().map(|(id, q, _)| (id.clone(), q.clone())).collect();
+        assert_eq!(totals(&holdings), declared, "cycle {cycle}: every declared total conserved exactly");
+        assert_eq!(holdings[&guard], BTreeMap::from([("coin".to_string(), 5), ("debt".to_string(), -7)]), "cycle {cycle}: the protected guard's own holdings");
+        let obligations: BTreeMap<String, Vec<String>> = expanded.iter().map(|(id, _, o)| (id.clone(), o.clone())).collect();
+        assert_eq!(obligations[&guard], vec![assignment.clone()]);
+        assert_eq!(k.agents[&guard].preferences.get("caution"), Some(&300));
+    }
+    let changes = k.filter_events(Some(&guard), Some(event::FIDELITY_CHANGED));
+    assert_eq!(changes.iter().map(|e| e.reason_code.as_str()).collect::<Vec<_>>(), ["contracted", "expanded"].repeat(4));
+}

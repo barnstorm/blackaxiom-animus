@@ -25,7 +25,7 @@ fn assert_euclidean_shares(resource: &str, cohort: &AggregateCohort, seed: u64) 
     let n = members as i64;
     let total = cohort.conserved_totals[resource];
     let (quotient, remainder) = (total.div_euclid(n), total.rem_euclid(n));
-    let s = shares(resource, &cohort.expand(seed));
+    let s = shares(resource, &cohort.expand(seed).unwrap());
     let offset = (seed % members as u64) as usize;
     let expected: Vec<i64> = (0..members).map(|idx| quotient + i64::from((idx + members - offset) % members < remainder as usize)).collect();
     assert_eq!(s, expected, "{resource} total {total}, {n} members, seed {seed}");
@@ -38,12 +38,12 @@ fn expansion_conserves_signed_and_boundary_totals() {
     // A nonnegative total expands exactly as before under StatisticalRedistribution: food held [7, 3, 6]
     // (total 16 = 5 * 3 + 1) is [6, 5, 5] at seed 0, and the one remainder goes to the member the seed rotates
     // to: [5, 6, 5] at seed 1, [5, 5, 6] at seed 2, and seed 7 is seed 7 mod 3.
-    let cohort = AggregateCohort::contract_with_policy("cohort:food", &holdings("food", &[7, 3, 6]), AggregationPolicy::StatisticalRedistribution);
+    let cohort = AggregateCohort::contract_with_policy("cohort:food", &holdings("food", &[7, 3, 6]), AggregationPolicy::StatisticalRedistribution).unwrap();
     assert_eq!(cohort.conserved_totals["food"], 16);
-    assert_eq!(shares("food", &cohort.expand(0)), vec![6, 5, 5]);
-    assert_eq!(shares("food", &cohort.expand(1)), vec![5, 6, 5]);
-    assert_eq!(shares("food", &cohort.expand(2)), vec![5, 5, 6]);
-    assert_eq!(cohort.expand(7), cohort.expand(1));
+    assert_eq!(shares("food", &cohort.expand(0).unwrap()), vec![6, 5, 5]);
+    assert_eq!(shares("food", &cohort.expand(1).unwrap()), vec![5, 6, 5]);
+    assert_eq!(shares("food", &cohort.expand(2).unwrap()), vec![5, 5, 6]);
+    assert_eq!(cohort.expand(7).unwrap(), cohort.expand(1).unwrap());
 
     // A signed total with a remainder is conserved: food held [-2, -3, -2] (total -7 = -3 * 3 + 2) expands to two
     // shares of -2 and one of -3, the two counting from the seed's offset, and sums to -7 at every seed. Before,
@@ -51,43 +51,43 @@ fn expansion_conserves_signed_and_boundary_totals() {
     // expansion summed to -3. Obligations are kept.
     let mut debt = holdings("food", &[-2, -3, -2]);
     debt[1].2.push("obl:1".into());
-    let cohort = AggregateCohort::contract_with_policy("cohort:debt", &debt, AggregationPolicy::StatisticalRedistribution);
+    let cohort = AggregateCohort::contract_with_policy("cohort:debt", &debt, AggregationPolicy::StatisticalRedistribution).unwrap();
     assert_eq!(cohort.conserved_totals["food"], -7);
-    assert_eq!(shares("food", &cohort.expand(0)), vec![-2, -2, -3]);
-    assert_eq!(shares("food", &cohort.expand(1)), vec![-3, -2, -2]);
-    assert_eq!(shares("food", &cohort.expand(2)), vec![-2, -3, -2]);
-    assert_eq!(cohort.expand(5), cohort.expand(2));
-    let expanded = cohort.expand(1);
+    assert_eq!(shares("food", &cohort.expand(0).unwrap()), vec![-2, -2, -3]);
+    assert_eq!(shares("food", &cohort.expand(1).unwrap()), vec![-3, -2, -2]);
+    assert_eq!(shares("food", &cohort.expand(2).unwrap()), vec![-2, -3, -2]);
+    assert_eq!(cohort.expand(5).unwrap(), cohort.expand(2).unwrap());
+    let expanded = cohort.expand(1).unwrap();
     assert_eq!(expanded.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), vec!["a:1", "a:2", "a:3"]);
     assert_eq!(expanded[1].2, vec!["obl:1".to_string()]);
     assert!(expanded[0].2.is_empty() && expanded[2].2.is_empty());
 
     // [0, 0, -1] (total -1 = -1 * 3 + 2): two shares of 0 and one of -1, summing to -1; at seed 0 the ledger it
     // came from. Before, it expanded to [1, 1, 1].
-    let cohort = AggregateCohort::contract_with_policy("cohort:small", &holdings("food", &[0, 0, -1]), AggregationPolicy::StatisticalRedistribution);
+    let cohort = AggregateCohort::contract_with_policy("cohort:small", &holdings("food", &[0, 0, -1]), AggregationPolicy::StatisticalRedistribution).unwrap();
     assert_eq!(cohort.conserved_totals["food"], -1);
-    assert_eq!(shares("food", &cohort.expand(0)), vec![0, 0, -1]);
-    assert_eq!(shares("food", &cohort.expand(1)), vec![-1, 0, 0]);
-    assert_eq!(shares("food", &cohort.expand(2)), vec![0, -1, 0]);
+    assert_eq!(shares("food", &cohort.expand(0).unwrap()), vec![0, 0, -1]);
+    assert_eq!(shares("food", &cohort.expand(1).unwrap()), vec![-1, 0, 0]);
+    assert_eq!(shares("food", &cohort.expand(2).unwrap()), vec![0, -1, 0]);
 
     // One member alone takes the whole total, signed or not, at any seed.
     for total in [7i64, -7, 0, -1] {
-        let cohort = AggregateCohort::contract_with_policy("cohort:one", &holdings("food", &[total]), AggregationPolicy::StatisticalRedistribution);
+        let cohort = AggregateCohort::contract_with_policy("cohort:one", &holdings("food", &[total]), AggregationPolicy::StatisticalRedistribution).unwrap();
         for seed in [0u64, 1, 9] {
-            assert_eq!(shares("food", &cohort.expand(seed)), vec![total], "total {total}, seed {seed}");
+            assert_eq!(shares("food", &cohort.expand(seed).unwrap()), vec![total], "total {total}, seed {seed}");
         }
     }
 
     // An empty cohort expands to nothing.
-    let cohort = AggregateCohort::contract_with_policy("cohort:empty", &[], AggregationPolicy::StatisticalRedistribution);
+    let cohort = AggregateCohort::contract_with_policy("cohort:empty", &[], AggregationPolicy::StatisticalRedistribution).unwrap();
     assert!(cohort.conserved_totals.is_empty());
-    assert!(cohort.expand(3).is_empty());
+    assert!(cohort.expand(3).unwrap().is_empty());
 
     // The rule for every total and member count in range: the shares are the Euclidean quotient and the rotated
     // remainder, and they sum to the total at every seed.
     for n in 1..=5i64 {
         for total in -20..=20 {
-            let cohort = AggregateCohort::contract_with_policy("cohort:sweep", &holdings("food", &vec![0; n as usize - 1].into_iter().chain([total]).collect::<Vec<_>>()), AggregationPolicy::StatisticalRedistribution);
+            let cohort = AggregateCohort::contract_with_policy("cohort:sweep", &holdings("food", &vec![0; n as usize - 1].into_iter().chain([total]).collect::<Vec<_>>()), AggregationPolicy::StatisticalRedistribution).unwrap();
             assert_eq!(cohort.conserved_totals["food"], total);
             for seed in 0..6u64 {
                 assert_euclidean_shares("food", &cohort, seed);
@@ -121,7 +121,7 @@ fn protected_subjects_retain_attributes_ownership_and_obligations_across_transit
         AggregationPolicy::StatisticalRedistribution,
         protected,
         attrs.clone(),
-    );
+    ).unwrap();
 
     // Repeated contraction/expansion cycles + snapshot/restore preserve protected state exactly.
     let mut k = AnimusKernel::new(KernelConfig::new("an10-t2", 7));
@@ -134,7 +134,7 @@ fn protected_subjects_retain_attributes_ownership_and_obligations_across_transit
     assert_eq!(c.protected_attributes.get("hero:1"), attrs.get("hero:1"), "protected attributes survive restore");
 
     for seed in 0..5u64 {
-        let expanded = c.expand(seed);
+        let expanded = c.expand(seed).unwrap();
         let hero = expanded.iter().find(|(id, _, _)| id == "hero:1").expect("hero present");
         assert_eq!(hero.1["gold"], 100, "protected ownership of gold retained at seed {seed}");
         assert_eq!(hero.1["food"], 12, "protected ownership of food retained at seed {seed}");
@@ -266,22 +266,22 @@ fn statistical_redistribution_occurs_only_when_policy_permits_it() {
     let ledger = holdings("food", &[7, 3, 6]);
 
     // Default policy is ExactPreservation: no statistical redistribution occurs regardless of seed.
-    let exact = AggregateCohort::contract("cohort:exact", &ledger);
+    let exact = AggregateCohort::contract("cohort:exact", &ledger).unwrap();
     assert_eq!(exact.policy, AggregationPolicy::ExactPreservation);
     for seed in 0..5u64 {
         assert_eq!(
-            shares("food", &exact.expand(seed)),
+            shares("food", &exact.expand(seed).unwrap()),
             vec![7, 3, 6],
             "ExactPreservation restores per-member allocations without redistribution at seed {seed}"
         );
     }
 
     // Only when StatisticalRedistribution is explicitly configured does seeded redistribution occur.
-    let stats = AggregateCohort::contract_with_policy("cohort:stats", &ledger, AggregationPolicy::StatisticalRedistribution);
+    let stats = AggregateCohort::contract_with_policy("cohort:stats", &ledger, AggregationPolicy::StatisticalRedistribution).unwrap();
     assert_eq!(stats.policy, AggregationPolicy::StatisticalRedistribution);
-    assert_eq!(shares("food", &stats.expand(0)), vec![6, 5, 5]);
-    assert_eq!(shares("food", &stats.expand(1)), vec![5, 6, 5]);
-    assert_eq!(shares("food", &stats.expand(2)), vec![5, 5, 6]);
+    assert_eq!(shares("food", &stats.expand(0).unwrap()), vec![6, 5, 5]);
+    assert_eq!(shares("food", &stats.expand(1).unwrap()), vec![5, 6, 5]);
+    assert_eq!(shares("food", &stats.expand(2).unwrap()), vec![5, 5, 6]);
 }
 
 /// AN-10.T2 over repeated transitions: the cohort is expanded and contracted again, five times over, each time
@@ -302,12 +302,12 @@ fn a_protected_subject_keeps_what_is_its_own_over_repeated_contraction_and_expan
     let attributes = BTreeMap::from([("hero:1".to_string(), BTreeMap::from([("title".to_string(), Value::from("marshal")), ("rank".to_string(), Value::Int(9))]))]);
     let mut seen = BTreeSet::new();
     for seed in 0..5u64 {
-        let cohort = AggregateCohort::contract_with_protected("cohort:mixed", &members, AggregationPolicy::StatisticalRedistribution, protected.clone(), attributes.clone());
+        let cohort = AggregateCohort::contract_with_protected("cohort:mixed", &members, AggregationPolicy::StatisticalRedistribution, protected.clone(), attributes.clone()).unwrap();
         assert_eq!(cohort.check(), Ok(()));
         // Through the ledger a snapshot writes, as a save between the two transitions would.
         let cohort = AggregateCohort::from_value(&cohort.to_value()).unwrap();
         assert_eq!(cohort.protected_attributes, attributes, "its attributes, cycle {seed}");
-        members = cohort.expand(seed);
+        members = cohort.expand(seed).unwrap();
         let hero = members.iter().find(|(id, _, _)| id == "hero:1").unwrap();
         assert_eq!(hero.1, BTreeMap::from([("gold".to_string(), 100), ("food".to_string(), -3)]), "its ownership, a debt included, cycle {seed}");
         assert_eq!(hero.2, vec!["oath:crown".to_string()], "its obligations, cycle {seed}");
@@ -328,26 +328,26 @@ fn an_exact_cohort_is_never_redistributed_and_one_that_cannot_be_reconstructed_d
     use animus::kernel::{AnimusKernel, KernelConfig};
     use nexus::{json, ErrorCode, Value};
 
-    let mut bare = AggregateCohort::contract("cohort:bare", &holdings("food", &[7, 3, 6]));
+    let mut bare = AggregateCohort::contract("cohort:bare", &holdings("food", &[7, 3, 6])).unwrap();
     bare.retained_allocations.clear();
     assert_eq!(bare.policy, AggregationPolicy::ExactPreservation);
-    let first = bare.expand(0);
+    let first = bare.expand(0).unwrap();
     for seed in 1..4u64 {
-        assert_eq!(bare.expand(seed), first, "no seed moves anything under exact preservation");
+        assert_eq!(bare.expand(seed).unwrap(), first, "no seed moves anything under exact preservation");
     }
     assert!(first.iter().all(|(_, held, _)| held.values().all(|q| *q == 0)), "nothing retained, nothing invented: {first:?}");
     assert!(bare.check().is_err(), "and the ledger says it cannot be reconstructed");
-    let mut short = AggregateCohort::contract("cohort:short", &holdings("food", &[7, 3, 6]));
+    let mut short = AggregateCohort::contract("cohort:short", &holdings("food", &[7, 3, 6])).unwrap();
     short.retained_allocations.get_mut("a:2").unwrap().insert("food".into(), 2);
     assert!(short.check().is_err(), "retained allocations that do not sum to the conserved total");
-    let mut unprotected = AggregateCohort::contract_with_protected("cohort:p", &holdings("food", &[7, 3, 6]), AggregationPolicy::StatisticalRedistribution, ["a:1".to_string()].into(), BTreeMap::new());
+    let mut unprotected = AggregateCohort::contract_with_protected("cohort:p", &holdings("food", &[7, 3, 6]), AggregationPolicy::StatisticalRedistribution, ["a:1".to_string()].into(), BTreeMap::new()).unwrap();
     assert_eq!(unprotected.check(), Ok(()));
     unprotected.retained_allocations.clear();
     assert!(unprotected.check().is_err(), "a protected member with nothing retained");
 
     // A snapshot whose exact ledger lost its retained allocations does not load, and the kernel is left as it was.
     let mut k = AnimusKernel::new(KernelConfig::new("an10-t4", 7));
-    k.fidelity.cohorts.insert("cohort:exact".into(), AggregateCohort::contract("cohort:exact", &holdings("food", &[7, 3, 6])));
+    k.fidelity.cohorts.insert("cohort:exact".into(), AggregateCohort::contract("cohort:exact", &holdings("food", &[7, 3, 6])).unwrap());
     let good = k.export_snapshot();
     let mut body = good.get("body").cloned().unwrap();
     let ledger = match &mut body {
@@ -370,7 +370,7 @@ fn an_exact_cohort_is_never_redistributed_and_one_that_cannot_be_reconstructed_d
     assert!(refused.message.contains("cohort:exact"), "{}", refused.message);
     assert_eq!(r.state_hash(), before);
     r.restore_snapshot(&good).unwrap();
-    assert_eq!(shares("food", &r.fidelity.cohorts["cohort:exact"].expand(2)), vec![7, 3, 6]);
+    assert_eq!(shares("food", &r.fidelity.cohorts["cohort:exact"].expand(2).unwrap()), vec![7, 3, 6]);
 }
 
 /// AN-10.T3 through the kernel's own transition path (spec 12.2: "Reject stale executor commands with an old

@@ -233,7 +233,7 @@ fn fixture() -> AnimusKernel {
     // A run-time profile override and a cohort ledger (the authority map is filled by the world's registration).
     k.profiles.insert("p:trader".into(), trader());
     k.profile_overrides.insert("agent:3".into(), "p:trader".into());
-    k.fidelity.cohorts.insert("cohort:1".into(), AggregateCohort::contract("cohort:1", &[("person:1".to_string(), BTreeMap::from([("food".into(), 7)]), vec!["obl:1".into()])]));
+    k.fidelity.cohorts.insert("cohort:1".into(), AggregateCohort::contract("cohort:1", &[("person:1".to_string(), BTreeMap::from([("food".into(), 7)]), vec!["obl:1".into()])]).unwrap());
     // A routine (its first occurrence falls due at tick 2) and an activity started by hand, interrupted for urgent work.
     k.register_routine(animus::RoutineDef::new("routine:patrol", "agent:4", "patrol", 3, 2)).unwrap();
     // The configuration the saved kernel runs under: the same one the kernel it is restored into loads with.
@@ -675,6 +675,13 @@ fn a_damaged_record_anywhere_is_refused_with_the_kernel_unchanged() {
         ("a request names a profile the kernel does not know", Box::new(|b| *at(b, "life/requests/agent:3/profile") = "ghostly".into())),
         ("a provider cursor is text", Box::new(|b| *at(b, "state/provider_cursors/prov:a") = "far".into())),
         ("an assignment's status is unknown", Box::new(|b| *at(b, "state/assignments/0/status") = "maybe".into())),
+        // AN-10.T4: a cohort's policy decides whether its members' holdings may be redistributed; one the snapshot
+        // does not name, or names as nothing the kernel knows, is not read as either.
+        ("a cohort names no policy", Box::new(|b| {
+            let Value::Map(m) = at(b, "state/fidelity/cohorts/cohort:1") else { panic!() };
+            m.remove("policy");
+        })),
+        ("a cohort's policy is unknown", Box::new(|b| *at(b, "state/fidelity/cohorts/cohort:1/policy") = "averaged".into())),
     ];
     for (what, damage) in damages {
         let mut r = loaded();
@@ -798,7 +805,7 @@ fn memory_bounds_proposals_leases_and_cohorts_restore_as_saved() {
     let snapshot = k.export_snapshot();
     let mut r = roomy();
     // State the restored kernel had of its own, which the snapshot does not hold.
-    r.fidelity.cohorts.insert("cohort:old".into(), AggregateCohort::contract("cohort:old", &[("person:9".to_string(), BTreeMap::from([("food".into(), 1)]), vec![])]));
+    r.fidelity.cohorts.insert("cohort:old".into(), AggregateCohort::contract("cohort:old", &[("person:9".to_string(), BTreeMap::from([("food".into(), 1)]), vec![])]).unwrap());
     r.request_fidelity("agent:2", FidelityProfile::Embodied, Some("executor:host")).unwrap();
     assert!(r.fidelity.leases.current("agent:2").is_some());
     r.restore_snapshot(&snapshot).unwrap();

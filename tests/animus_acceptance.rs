@@ -257,13 +257,13 @@ fn v011_v012_v013_fidelity_leases_and_conservation() {
         ("a:2".into(), BTreeMap::from([("food".into(), 3), ("gold".into(), 4)]), vec![]),
         ("a:3".into(), BTreeMap::from([("food".into(), 5), ("gold".into(), 2)]), vec!["obl:2".into()]),
     ];
-    let cohort = AggregateCohort::contract("cohort:1", &members);
-    let expanded = cohort.expand(42);
+    let cohort = AggregateCohort::contract("cohort:1", &members).unwrap();
+    let expanded = cohort.expand(42).unwrap();
     let food_sum: i64 = expanded.iter().map(|(_, m, _)| m["food"]).sum();
     let gold_sum: i64 = expanded.iter().map(|(_, m, _)| m["gold"]).sum();
     assert_eq!(food_sum, 15);
     assert_eq!(gold_sum, 17);
-    assert_eq!(expanded, cohort.expand(42)); // deterministic
+    assert_eq!(expanded, cohort.expand(42).unwrap()); // deterministic
 }
 
 /// V-014, V-015, V-016, V-017, V-018, V-019, V-021:

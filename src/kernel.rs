@@ -9,7 +9,7 @@ use crate::agency::{
 use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
-use crate::fidelity::{AggregateCohort, FidelityManager};
+use crate::fidelity::{AggregateCohort, AggregationPolicy, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{select_goal, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
 use crate::types::{
@@ -3491,6 +3491,94 @@ impl AnimusKernel {
         self.provider_cursors.insert("nexus".into(), snapshot.cursor);
         self.resynchronize(&source, cursor, snapshot.cursor, &[], &snapshot, tick);
         Ok(())
+    }
+
+    /// Contracts actors into one aggregate cohort (spec 12.2: "When aggregation removes individual detail, preserve
+    /// identities and committed obligations in a ledger ... Conserve declared quantities during expansion and
+    /// contraction"; addendum A10). `holdings` gives, for each member, the declared quantities the cohort conserves
+    /// (the host's or the world's figures: the kernel holds no inventory of its own). The ledger keeps each member's
+    /// identity, the assignments it is committed to, the policy, and for each `protected` member its quantities and
+    /// its needs, preferences and location; each member moves to the `Aggregate` profile under a new lease held by
+    /// `executor`, with one `fidelity.changed` event (reason `contracted`).
+    ///
+    /// Refused with nothing changed: an existing cohort id, no members, an unknown actor, one already aggregate or in
+    /// another cohort, one pinned or inside its minimum residence, one with an open intent (A10: "Do not force
+    /// aggregation of an unconvertible action"), or totals that do not fit (BA-CAR-001 AN-10.T1, AN-10.T2).
+    pub fn contract_cohort(&mut self, cohort_id: &str, holdings: &BTreeMap<String, BTreeMap<String, i64>>, policy: AggregationPolicy, protected: BTreeSet<String>, executor: &str) -> Result<()> {
+        let refuse = |why: String| Err(NexusError::new(ErrorCode::PreconditionFailed, format!("cohort {cohort_id}: {why}")));
+        if self.fidelity.cohorts.contains_key(cohort_id) {
+            return refuse("already exists".into());
+        }
+        if holdings.is_empty() {
+            return refuse("has no members".into());
+        }
+        if let Some(p) = protected.iter().find(|p| !holdings.contains_key(*p)) {
+            return refuse(format!("{p} is protected and not a member"));
+        }
+        let now = self.tick;
+        let mut members = Vec::new();
+        let mut attributes = BTreeMap::new();
+        for (id, quantities) in holdings {
+            let a = self.agent(id)?;
+            if a.fidelity == FidelityProfile::Aggregate || self.fidelity.cohorts.values().any(|c| c.member_ids.contains(id)) {
+                return refuse(format!("{id} is already aggregate"));
+            }
+            if a.fidelity_pinned || now - a.fidelity_since_tick < self.fidelity.min_residence_ticks {
+                return refuse(format!("{id} may not change profile now"));
+            }
+            if self.open_intents_of(id) > 0 {
+                return refuse(format!("{id} has an action under way"));
+            }
+            let obligations: Vec<String> = self.assignments.values().filter(|x| &x.recipient_id == id && x.status == AssignmentStatus::Active).map(|x| x.assignment_id.clone()).collect();
+            if protected.contains(id) {
+                let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+                attributes.insert(
+                    id.clone(),
+                    BTreeMap::from([
+                        ("needs".to_string(), ints(&a.needs)),
+                        ("preferences".to_string(), ints(&a.preferences)),
+                        ("location".to_string(), a.location.as_deref().map_or(Value::Null, Value::from)),
+                    ]),
+                );
+            }
+            members.push((id.clone(), quantities.clone(), obligations));
+        }
+        let cohort = AggregateCohort::contract_with_protected(cohort_id, &members, policy, protected, attributes)?;
+        cohort.check().map_err(|e| NexusError::new(ErrorCode::InvalidSchema, e))?;
+        for id in holdings.keys() {
+            let agent = self.agents.get_mut(id).expect("checked above");
+            self.fidelity.transition(agent, FidelityProfile::Aggregate, executor, now, 0, None, Vec::new(), false)?;
+            self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "contracted");
+        }
+        self.fidelity.cohorts.insert(cohort_id.into(), cohort);
+        Ok(())
+    }
+
+    /// Expands a cohort back into its members (spec 12.2: "Use a seeded allocation rule for reproducible
+    /// reconstruction"): each member gets its quantities as the cohort's policy gives them back (exactly, or a seeded
+    /// share of what is not protected under `StatisticalRedistribution`) and its obligations, returns to the
+    /// `Individual` profile under a new lease held by `executor` with one `fidelity.changed` event (reason
+    /// `expanded`), and the ledger is closed. The allocations are returned, by member, for the world or host that
+    /// holds the quantities. Refused with nothing changed: an unknown cohort, a member pinned or inside its minimum
+    /// residence, or a ledger that cannot be expanded within an `i64`.
+    pub fn expand_cohort(&mut self, cohort_id: &str, seed: u64, executor: &str) -> Result<Vec<(String, BTreeMap<String, i64>, Vec<String>)>> {
+        let cohort = self.fidelity.cohorts.get(cohort_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown cohort {cohort_id}")))?;
+        let now = self.tick;
+        for id in &cohort.member_ids {
+            let a = self.agent(id)?;
+            if a.fidelity_pinned || now - a.fidelity_since_tick < self.fidelity.min_residence_ticks {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("cohort {cohort_id}: {id} may not change profile now")));
+            }
+        }
+        let allocations = cohort.expand(seed)?;
+        let members = cohort.member_ids.clone();
+        for id in &members {
+            let agent = self.agents.get_mut(id).expect("checked above");
+            self.fidelity.transition(agent, FidelityProfile::Individual, executor, now, 0, None, Vec::new(), false)?;
+            self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "expanded");
+        }
+        self.fidelity.cohorts.remove(cohort_id);
+        Ok(allocations)
     }
 
     /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
