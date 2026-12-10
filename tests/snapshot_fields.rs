@@ -538,3 +538,44 @@ fn a_version_1_snapshot_still_loads_under_schema_2_and_a_later_one_is_refused() 
     assert_eq!(old.restore_snapshot(&later).unwrap_err().code, ErrorCode::IncompatibleVersion);
     assert_eq!(old.export_snapshot(), before);
 }
+
+/// NX-03.T2, spec 17 and 7.2: a session saved before its first assignment loads to the same run. A fresh kernel's
+/// assignment counter is 0, so the first assignment is `assignment.0`; a snapshot that holds no `assignment.N`
+/// restores the counter it saved, and the guard (the counter is never below an id the snapshot holds) applies only
+/// when it holds one.
+#[test]
+fn a_snapshot_taken_before_any_assignment_restores_the_counter_at_zero() {
+    // With nothing of the life block to save.
+    let fresh = loaded();
+    assert_eq!(fresh.next_assignment_seq, 0, "a fresh kernel starts its assignments at 0");
+    let mut r = loaded();
+    r.restore_snapshot(&fresh.export_snapshot()).unwrap();
+    assert_eq!(r.next_assignment_seq, 0, "no assignment.N in the snapshot: the counter is the saved one");
+
+    // With the life block written (a host's observation demand) and still no assignment.
+    let mut k = loaded();
+    for id in ["agent:1", "agent:2"] {
+        k.agents.get_mut(id).unwrap().memberships.insert("guild".into());
+    }
+    k.collective_defs.push(company());
+    k.set_observation_demand("agent:1", 800).unwrap();
+    k.step(1, 100).unwrap();
+    assert!(k.assignments.is_empty(), "the collective believes in no target yet");
+    let snapshot = k.export_snapshot();
+    assert_eq!(body(&snapshot).get("life").and_then(|l| l.get("next_assignment_seq")).and_then(Value::as_int), Some(0), "the life block is written, with the counter at 0");
+    let mut r = loaded();
+    r.restore_snapshot(&snapshot).unwrap();
+    r.collective_defs.push(company());
+    assert_eq!(r.next_assignment_seq, 0, "the life block holds no assignment.N: the counter is the saved one");
+
+    // The restored session and the uninterrupted one go on as one: the first assignment is assignment.0 in both.
+    for x in [&mut k, &mut r] {
+        tell(x, "agent:1", "site:a", "unrest", true.into());
+        tell(x, "agent:1", "site:a", "notice", 3.into());
+        x.step(2, 100).unwrap();
+    }
+    assert_eq!(k.assignments.keys().collect::<Vec<_>>(), vec!["assignment.0"], "the uninterrupted session's first assignment");
+    assert_eq!(r.assignments.keys().collect::<Vec<_>>(), vec!["assignment.0"], "the loaded session's first assignment is the same one");
+    assert_eq!(r.state_hash(), k.state_hash());
+    assert_eq!(r.export_snapshot(), k.export_snapshot(), "and the two save the same snapshot");
+}

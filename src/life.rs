@@ -798,9 +798,11 @@ impl AnimusKernel {
             );
         }
         // Assignment ids are never reused (spec 7.2): the counter is not below the number of any `assignment.N` the
-        // snapshot holds, whatever a damaged snapshot says.
-        let highest = assignments.keys().filter_map(|id| id.strip_prefix("assignment.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
-        let next_assignment_seq = (int(v, "next_assignment_seq", 0).max(0) as u64).max(highest.saturating_add(1));
+        // snapshot holds, whatever a damaged snapshot says. A snapshot that holds none restores the counter it saved:
+        // a fresh kernel starts at 0, and a session saved before its first assignment loads to the same run.
+        let highest = assignments.keys().filter_map(|id| id.strip_prefix("assignment.").and_then(|n| n.parse::<u64>().ok())).max();
+        let saved = int(v, "next_assignment_seq", 0).max(0) as u64;
+        let next_assignment_seq = highest.map_or(saved, |h| saved.max(h.saturating_add(1)));
         let collective_cooldowns = v
             .get("cooldowns")
             .and_then(Value::as_list)
