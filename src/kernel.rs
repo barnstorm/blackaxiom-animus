@@ -595,8 +595,8 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("decision_profiles", "content"),
     ("decision_providers", "host"),
     ("reference", "host"),
-    ("decision_records", "diagnostic"),
-    ("goal_choices", "diagnostic"),
+    ("decision_records", "snapshot:/decision_records"),
+    ("goal_choices", "snapshot:/goal_choices"),
     ("intent_basis", "snapshot:/intent_basis"),
     ("intent_basis_order", "snapshot:/intent_basis"),
     ("intent_steps", "snapshot:/intent_steps"),
@@ -636,10 +636,10 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("provisional_tx", "snapshot:/provisional_tx"),
     ("provisional_backup", "snapshot:/provisional_before"),
     ("nexus_receipts", "snapshot:/nexus_receipts"),
-    ("belief_receipts", "diagnostic"),
-    ("belief_receipt_order", "diagnostic"),
-    ("goal_receipts", "diagnostic"),
-    ("goal_receipt_order", "diagnostic"),
+    ("belief_receipts", "snapshot:/put_receipts/beliefs/receipts"),
+    ("belief_receipt_order", "snapshot:/put_receipts/beliefs/order"),
+    ("goal_receipts", "snapshot:/put_receipts/goals/receipts"),
+    ("goal_receipt_order", "snapshot:/put_receipts/goals/order"),
     ("contract_families", "transient"),
     ("offered", "transient"),
     ("offered_ids", "transient"),
@@ -792,15 +792,18 @@ pub struct AnimusKernel {
     provisional_backup: Option<(String, Backup)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
     /// Belief updates the kernel itself put to the world for an actor (an observation or an inference that formed
-    /// or confirmed a belief): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Not
-    /// saved: the world's record is the world's, and a replay resubmits the same id (spec 17).
+    /// or confirmed a belief): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Saved
+    /// (snapshot schema 3): a put already answered is not made again after a restore (spec 17: the durable operation
+    /// journal; BA-CAR-001 AN-11: "idempotency records").
     pub belief_receipts: BTreeMap<String, nexus::Receipt>,
-    belief_receipt_order: VecDeque<String>,
+    /// The ids of `belief_receipts`, oldest first: the order the bound drops them in. Saved with them.
+    pub belief_receipt_order: VecDeque<String>,
     /// Goal updates the kernel itself put to the world for an actor (a goal it selected for the actor, or one the
-    /// actor left): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Not saved: the
-    /// world's record is the world's, and a replay resubmits the same id (spec 17).
+    /// actor left): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Saved, as
+    /// `belief_receipts` are.
     pub goal_receipts: BTreeMap<String, nexus::Receipt>,
-    goal_receipt_order: VecDeque<String>,
+    /// The ids of `goal_receipts`, oldest first. Saved with them.
+    pub goal_receipt_order: VecDeque<String>,
     /// In the composition profile (no world of the kernel's own) the state families the world the composition
     /// hands the kernel at B2 declares (NEXUS §7): set for the length of a collection, so that the beliefs and
     /// goals the kernel forms or selects are returned as intents for B3 instead of being submitted to a provider.
@@ -2505,10 +2508,11 @@ impl AnimusKernel {
         self.decision_providers.keys().map(String::as_str).collect()
     }
 
-    /// Recorded calls to non-reference decision providers (addendum A12, AN-V043).
+    /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): the accepted result ledger.
     ///
-    /// This record is a run's trace and is **not** stored in the kernel snapshot: a host persists it separately via
-    /// [`DecisionRecord::to_value`] and supplies it to [`crate::decision::RecordedProvider`] for replay.
+    /// It is saved with the kernel snapshot (`decision_records`) and given back by a restore (A12: "Extend the base
+    /// checkpoint with ... accepted result ledger"). A host that replays a run also writes the records it takes with
+    /// [`DecisionRecord::to_value`] and supplies them to [`crate::decision::RecordedProvider`].
     pub fn decision_records(&self) -> &[DecisionRecord] {
         &self.decision_records
     }
@@ -5247,6 +5251,23 @@ impl AnimusKernel {
             // checkpoint shall contain the history consumed by each dependent engine"; BA-CAR-001 AN-11: "sequence
             // counters").
             ("journal", Value::map([("head", (self.journal_seq as i64).into()), ("events", Value::List(self.event_log.iter().map(KernelEvent::to_value).collect()))])),
+            // Schema 3: the accepted result ledger (addendum A12: "Extend the base checkpoint with ... accepted result
+            // ledger"): each call a host's decision provider answered, oldest first, as `decision_records` keeps them; the
+            // bound drops the oldest from it (`decision.record_dropped`) and a host takes them (`take_decision_records`).
+            ("decision_records", Value::List(self.decision_records.iter().map(DecisionRecord::to_value).collect())),
+            // Schema 3: the world's answers to the belief and goal puts the kernel made, by put id and in the order the
+            // retention bound drops them: a put already answered is not made again (spec 17: "the durable operation
+            // journal"; BA-CAR-001 AN-11: "idempotency records").
+            (
+                "put_receipts",
+                Value::map([
+                    ("beliefs", receipts_value(&self.belief_receipts, &self.belief_receipt_order)),
+                    ("goals", receipts_value(&self.goal_receipts, &self.goal_receipt_order)),
+                ]),
+            ),
+            // Schema 3: what each actor's last goal evaluation weighed, which the explanation of the intents it sends
+            // later cites (spec 19; A12: "rejected alternatives"); kept out of the state hash with the explanations.
+            ("goal_choices", Value::Map(self.goal_choices.iter().map(|(a, c)| (a.clone(), Value::List(c.iter().map(UtilityBreakdown::to_value).collect()))).collect())),
         ]);
         if !self.decision_profiles.is_empty() {
             if let Value::Map(m) = &mut body {
@@ -5439,6 +5460,23 @@ fn given_back(saved: &Value, back: &Value, path: &str) -> Result<()> {
     }
 }
 
+/// Receipts as a snapshot writes them: the order the retention bound drops them in, and each receipt by its put id.
+fn receipts_value(receipts: &BTreeMap<String, nexus::Receipt>, order: &VecDeque<String>) -> Value {
+    Value::map([
+        ("order", Value::List(order.iter().map(|id| id.as_str().into()).collect())),
+        ("receipts", Value::Map(receipts.iter().map(|(id, r)| (id.clone(), r.to_value())).collect())),
+    ])
+}
+
+/// Reads receipts written by [`receipts_value`]; none when the snapshot has none (schema 2 or before).
+fn receipts_from(v: Option<&Value>) -> Result<(BTreeMap<String, nexus::Receipt>, VecDeque<String>)> {
+    let Some(v) = v else { return Ok(Default::default()) };
+    let bad = || NexusError::new(ErrorCode::InvalidSchema, "the put receipts do not read");
+    let order = v.get("order").and_then(Value::as_list).ok_or_else(bad)?.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<VecDeque<_>>>()?;
+    let receipts = v.get("receipts").and_then(Value::as_map).ok_or_else(bad)?.iter().map(|(id, r)| Ok((id.clone(), nexus::Receipt::from_value(r)?))).collect::<Result<BTreeMap<_, _>>>()?;
+    Ok((receipts, order))
+}
+
 /// An intent as a snapshot writes it (spec 11.1, 17).
 fn intent_from_value(id: &str, iv: &Value) -> Result<ActionIntent> {
                 // Each intent comes back in the state it was saved in. A name the kernel does not know is refused, not read
@@ -5465,13 +5503,15 @@ fn intent_from_value(id: &str, iv: &Value) -> Result<ActionIntent> {
     })
 }
 
-/// The parts of a snapshot body the state hash leaves out (`AnimusKernel::state_hash`): the explanations of intents
-/// and the decision journal. Saved and restored with the rest.
-pub const UNHASHED: &[&str] = &["intent_basis", "journal"];
+/// The parts of a snapshot body the state hash leaves out (`AnimusKernel::state_hash`): the explanations of intents,
+/// the goal evaluations they cite, and the decision journal. Saved and restored with the rest.
+pub const UNHASHED: &[&str] = &["intent_basis", "journal", "goal_choices"];
 
 /// The snapshot schema this kernel writes (spec 17: "schema versions"). Schema 3 adds the decision journal (its head
-/// and the events the bound keeps); a snapshot of schema 2 or before has none, and a kernel restored from it keeps
-/// the head it had and starts an empty journal there, so no sequence is issued twice. Schema 2 carries what 1 did not: the
+/// and the events the bound keeps), the accepted result ledger (`decision_records`), the receipts of the belief and
+/// goal puts (`put_receipts`) and the goal evaluations (`goal_choices`); a snapshot of schema 2 or before has none of
+/// them and restores them empty, except that a kernel restored from one keeps the journal head it had and starts an
+/// empty journal there, so no sequence is issued twice. Schema 2 carries what 1 did not: the
 /// cohort ledgers, the collectives, the adaptation estimates and applied keys, the authority map, the profile
 /// overrides, an intent's expected revisions and reservations, an activity's goal, commitment, intent and
 /// reservation references and its interruption cause, the content block and the configuration hash. Every one of
@@ -5570,6 +5610,13 @@ struct Restored {
     provisional_before: Option<(String, Value)>,
     /// The decision journal's head and kept events; `None` when the snapshot has no journal (schema 2 or before).
     journal: Option<(u64, VecDeque<KernelEvent>)>,
+    /// The accepted result ledger (A12).
+    decision_records: Vec<DecisionRecord>,
+    /// The receipts of the belief puts and the goal puts, each with the order the bound drops them in.
+    belief_receipts: (BTreeMap<String, nexus::Receipt>, VecDeque<String>),
+    goal_receipts: (BTreeMap<String, nexus::Receipt>, VecDeque<String>),
+    /// What each actor's last goal evaluation weighed.
+    goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
 }
 
 impl Restored {
@@ -5819,7 +5866,20 @@ impl Restored {
                 Some((head, events.iter().map(KernelEvent::from_value).collect::<Result<VecDeque<_>>>()?))
             }
         };
+        let decision_records = list_of(body, "decision_records").iter().map(DecisionRecord::from_value).collect::<Result<Vec<_>>>()?;
+        let puts = body.get("put_receipts");
+        let belief_receipts = receipts_from(puts.and_then(|p| p.get("beliefs")))?;
+        let goal_receipts = receipts_from(puts.and_then(|p| p.get("goals")))?;
+        let mut goal_choices = BTreeMap::new();
+        for (agent, choices) in body.get("goal_choices").and_then(Value::as_map).into_iter().flatten() {
+            let list = choices.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{agent}'s goal choices are a list")))?;
+            goal_choices.insert(agent.clone(), list.iter().map(UtilityBreakdown::from_value).collect::<Result<Vec<_>>>()?);
+        }
         Ok(Restored {
+            decision_records,
+            belief_receipts,
+            goal_receipts,
+            goal_choices,
             journal,
             tick,
             agents,
@@ -5908,7 +5968,13 @@ impl Restored {
             cancel_requests,
             provisional_before,
             journal,
+            decision_records,
+            belief_receipts,
+            goal_receipts,
+            goal_choices,
         } = self;
+        k.decision_records = decision_records;
+        k.goal_choices = goal_choices;
         k.tick = tick;
         // The decision journal goes on from the saved head (NEXUS §10). A snapshot without one leaves the head where this
         // kernel had it and the journal empty from there: a sequence is never issued twice.
@@ -5926,12 +5992,9 @@ impl Restored {
         k.deferred_observations = deferred_observations;
         k.host_inbox = host_inbox;
         k.host_offered_in_tx = host_offered_in_tx;
-        // What the kernel put to the world for an actor's beliefs and goals belongs to the state being replaced; the
-        // replay resubmits each id, and the world answers from its receipts (NEXUS §9).
-        k.belief_receipts.clear();
-        k.belief_receipt_order.clear();
-        k.goal_receipts.clear();
-        k.goal_receipt_order.clear();
+        // What the world answered to the kernel's belief and goal puts: a put already answered is not made again.
+        (k.belief_receipts, k.belief_receipt_order) = belief_receipts;
+        (k.goal_receipts, k.goal_receipt_order) = goal_receipts;
         // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
         k.provisional_backup = provisional_before.map(|(tx, body)| (tx, Backup::Snapshot(body)));
         k.provisional_tx = provisional_tx;

@@ -477,8 +477,8 @@ impl DecisionStage {
 /// One recorded call to a non-reference decision provider (addendum A12, AN-V043): the tick, subject, provider,
 /// stage, request hash, result hash, and serialized result (or error).
 ///
-/// The record is a run's trace and is **not** in the kernel snapshot: a host reads it via
-/// [`crate::kernel::AnimusKernel::decision_records`], writes it with [`DecisionRecord::to_value`], and feeds it
+/// The records are the kernel's accepted result ledger and are saved with its snapshot (A12). A host reads them via
+/// [`crate::kernel::AnimusKernel::decision_records`], writes them with [`DecisionRecord::to_value`], and feeds them
 /// back through [`RecordedProvider`] when replaying without a live provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionRecord {

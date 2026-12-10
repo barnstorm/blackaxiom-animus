@@ -113,6 +113,45 @@ pub struct UtilityBreakdown {
     pub beliefs: Vec<Value>,
 }
 
+impl UtilityBreakdown {
+    /// The breakdown as a snapshot writes it: each term as `[label, contribution]`, the contribution `null` when its
+    /// input was unknown.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("goal_id", self.goal_id.as_str().into()),
+            ("eligible", self.eligible.into()),
+            ("utility", self.utility.into()),
+            ("terms", Value::List(self.terms.iter().map(|(label, c)| Value::List(vec![label.as_str().into(), c.map_or(Value::Null, Value::from)])).collect())),
+            ("beliefs", Value::List(self.beliefs.clone())),
+        ])
+    }
+
+    /// Reads a breakdown written by [`UtilityBreakdown::to_value`].
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let bad = |what: &str| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("a goal choice's {what} does not read"));
+        let terms = v
+            .get("terms")
+            .and_then(Value::as_list)
+            .ok_or_else(|| bad("terms"))?
+            .iter()
+            .map(|t| match t.as_list() {
+                Some([label, c]) => Ok((label.as_str().ok_or_else(|| bad("term label"))?.to_string(), match c {
+                    Value::Null => None,
+                    c => Some(c.as_int().ok_or_else(|| bad("term contribution"))?),
+                })),
+                _ => Err(bad("term")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(UtilityBreakdown {
+            goal_id: v.get("goal_id").and_then(Value::as_str).ok_or_else(|| bad("goal"))?.to_string(),
+            eligible: v.get("eligible").and_then(Value::as_bool).ok_or_else(|| bad("eligibility"))?,
+            utility: v.get("utility").and_then(Value::as_int).ok_or_else(|| bad("utility"))?,
+            terms,
+            beliefs: v.get("beliefs").and_then(Value::as_list).ok_or_else(|| bad("beliefs"))?.to_vec(),
+        })
+    }
+}
+
 impl GoalDef {
     /// Reference utility formula (spec 9.2):
     /// `utility = urgency + preference + obligation + expected_benefit - estimated_cost - risk + need trigger level

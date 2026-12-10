@@ -211,8 +211,14 @@ Tests: `tests/journal.rs`.
   nothing still writes to it. Compare journals by reading them.
 - A snapshot of schema 2 or before has no journal. A kernel restored from one keeps the head it had and starts an
   empty journal there.
+- Schema 3 also saves the accepted result ledger (`decision_records`: each call a host's decision provider answered,
+  addendum A12), the world's answers to the belief and goal puts the kernel made (`put_receipts`: a put already
+  answered is not made again after a load), and each actor's last goal evaluation (`goal_choices`, which the
+  explanation of a later intent cites; out of the state hash). A host still takes the records with
+  `take_decision_records` to write them beside a run for replay.
 
 Tests: `tests/resume.rs` (`a_restored_kernel_continues_its_decision_journal_under_the_same_ids_and_sequences`),
+`tests/decision_profiles.rs` (`the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_before`),
 `tests/snapshot_fields.rs`.
 
 ## The order observations are delivered in (`src/kernel.rs`)

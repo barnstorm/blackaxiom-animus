@@ -19,8 +19,12 @@
 //! hashed state (tests/reservations.rs runs a restored kernel on beside the saved one); and a shared plan step's
 //! intent_id (tests/collective_lifecycle.rs). fidelity.transitions is history, not state (spec 12.2 step 9 publishes each transition as a
 //! kernel event, and nothing reads the list back): its count left the hashed state, so a restored kernel's state hash
-//! equals the saved one after a transition. Still not carried, by ruling or by class: the decision journal (spec 19
-//! diagnostics; its place in a snapshot is Bill's ruling, task 563); InstanceState (the lifecycle of this instance:
+//! equals the saved one after a transition. Schema 3 adds the decision journal (head and kept events), the accepted
+//! result ledger (decision_records, A12), the receipts of the kernel's belief and goal puts (idempotency records) and
+//! the goal evaluations the intent explanations cite; the journal and the evaluations stay out of the state hash
+//! (kernel::UNHASHED). The inventory test checks the classes as well as their presence: whatever the contract's
+//! journal reads, what A12 lists, and every sequence counter and idempotency record is saved, and what is left as a
+//! trace is only written. Still not carried, by class: InstanceState (the lifecycle of this instance:
 //! a loaded kernel is started again by its host); external_authorized_tick (the external clock's grant, which the
 //! host gives again). AgentRecord.active_intents, which nothing wrote, is gone: an actor's open intents are the
 //! journal's (`open_intent_counts`). journal_closed (the tick each closed intent was closed at and by which outcome,
@@ -75,8 +79,36 @@ fn foraging() -> AgentPackage {
 fn loaded() -> AnimusKernel {
     let mut k = foraging().instantiate().unwrap();
     k.profiles.insert("p:trader".into(), trader());
+    decide(&mut k);
     configure(&mut k);
     k
+}
+
+/// The decision profile of the content: agent:5's goal stage goes to the host's provider `host:pick` (addendum A6.1),
+/// whose answers the kernel records in its accepted result ledger (A12).
+fn decide(k: &mut AnimusKernel) {
+    let profile = animus::content::DecisionProfile {
+        id: "profile:pick".into(),
+        agent: Some("agent:5".into()),
+        goal: Some(animus::content::StageSetting { provider: "host:pick".into(), budget: 10, version: None }),
+        ..Default::default()
+    };
+    k.decision_profiles.insert(profile.id.clone(), profile);
+}
+
+/// A host goal stage: the first candidate.
+struct Pick;
+
+impl animus::decision::DecisionProvider for Pick {
+    fn name(&self) -> &str {
+        "host:pick"
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> Result<animus::decision::GoalResult> {
+        Ok(request.candidates.first().map_or(animus::decision::GoalResult::None, |c| animus::decision::GoalResult::Selected(c.goal_id.clone())))
+    }
+    fn plan(&mut self, _request: &animus::decision::PlanRequest) -> Result<animus::decision::PlanOutcome> {
+        Err(NexusError::new(ErrorCode::Unsupported, "goals only"))
+    }
 }
 
 /// The profile the fixture's run-time override names: content, loaded with the rest.
@@ -238,7 +270,10 @@ fn fixture() -> AnimusKernel {
     k.fidelity.cohorts.insert("cohort:1".into(), AggregateCohort::contract("cohort:1", &[("person:1".to_string(), BTreeMap::from([("food".into(), 7)]), vec!["obl:1".into()])]).unwrap());
     // A routine (its first occurrence falls due at tick 2) and an activity started by hand, interrupted for urgent work.
     k.register_routine(animus::RoutineDef::new("routine:patrol", "agent:4", "patrol", 3, 2)).unwrap();
-    // The configuration the saved kernel runs under: the same one the kernel it is restored into loads with.
+    // The configuration the saved kernel runs under: the same one the kernel it is restored into loads with; and the
+    // decision profile with the host's provider it names.
+    decide(&mut k);
+    k.register_decision_provider("host:pick", Box::new(Pick)).unwrap();
     configure(&mut k);
     // A world with a scope and a cursor.
     let feed = Feed::new(41);
@@ -355,6 +390,15 @@ fn fixture() -> AnimusKernel {
     k.negotiations.next_proposal_seq = 1;
     // A host's word waiting in its lane, offered while the transaction is prepared.
     tell(&mut k, "agent:3", "well", "dry", true.into());
+    // The world's answers to a belief put and a goal put the kernel made for agent:1 (NEXUS §9): idempotency records.
+    let belief_put = "fixture:belief:agent:1:market:has_food:3".to_string();
+    k.belief_receipts.insert(belief_put.clone(), Receipt::new(&belief_put, Status::Completed));
+    k.belief_receipt_order.push_back(belief_put);
+    let goal_put = "fixture:goal:agent:1:acquire_food:set:3".to_string();
+    k.goal_receipts.insert(goal_put.clone(), Receipt::new(&goal_put, Status::Accepted));
+    k.goal_receipt_order.push_back(goal_put);
+    assert!(!k.decision_records().is_empty(), "the host's provider answered agent:5's goal stage and the ledger holds it");
+    assert!(!k.goal_choices.is_empty(), "the actors' goal evaluations are kept");
     k
 }
 
@@ -483,6 +527,8 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     let mut r2 = loaded();
     r2.restore_snapshot(&snapshot).unwrap();
     r2.collective_defs.push(company());
+    // The host registers its decision provider again, as it does after any load.
+    r2.register_decision_provider("host:pick", Box::new(Pick)).unwrap();
     for x in [&mut k, &mut r2] {
         outcome(x, "intent:hand", true);
         x.update_assignment_status("assignment.3", AssignmentStatus::Revoked).unwrap();
@@ -877,6 +923,54 @@ fn the_state_inventory_names_every_field_and_every_persistent_one_is_saved_and_h
     assert_eq!(fields, listed, "every field of AnimusKernel is in the inventory, and nothing else");
     for class in inventory.values() {
         assert!(class.starts_with("snapshot:/") || ["content", "configuration", "host", "rebuilt", "transient", "diagnostic"].contains(class), "{class}");
+    }
+    // The classes are right, not only present (BA-CAR-001 AN-11.T4: "cover all state identified as behaviorally
+    // relevant"). What the kernel serves on the NEXUS contract as its decision journal and frontier is state: every
+    // field `read_events` and `get_frontier` read is saved, or is an immutable dependency a restore validates.
+    let kept = |class: &str| class.starts_with("snapshot:/") || class == "content" || class == "configuration";
+    let provider_impl = &source[source.find("impl nexus::Provider for AnimusKernel").expect("the contract")..];
+    for name in ["fn get_frontier(", "fn read_events("] {
+        let body = &provider_impl[provider_impl.find(name).expect(name)..];
+        let body = &body[..body.find("\n    fn ").unwrap_or(body.len())];
+        let read: BTreeSet<&str> = body.split("self.").skip(1).map(|r| r.split(|c: char| !(c.is_ascii_lowercase() || c == '_')).next().unwrap()).filter(|f| inventory.contains_key(f)).collect();
+        assert!(read.contains("journal_seq"), "{name} reads the journal head");
+        for f in read {
+            assert!(kept(inventory[f]), "{name} reads {f}, classed {}: the contract would answer differently after a restore", inventory[f]);
+        }
+    }
+    // What addendum A12 says a checkpoint holds, by the fields that hold it in this kernel: each is saved, or is content
+    // a restore validates (the decision profiles and their versions, `check_dependencies`).
+    let a12: &[(&str, &[&str])] = &[
+        ("activities", &["activities"]),
+        ("routines and recurrence cursors", &["routines"]),
+        ("assignment ledgers", &["assignments", "assignment_targets", "next_assignment_seq"]),
+        ("collective records", &["collectives"]),
+        ("adaptation keys", &["adaptation"]),
+        ("controller scopes and epochs", &["fidelity", "authority_map", "profile_overrides"]),
+        ("provider versions", &["decision_records", "decision_profiles"]),
+        ("decision profiles", &["decision_profiles", "profile_overrides"]),
+        ("continuations", &["plans", "intent_steps", "intents"]),
+        ("accepted result ledger", &["decision_records"]),
+        ("random stream counters", &["cfg", "tick"]),
+        ("provisional transaction status", &["provisional_tx", "provisional_backup", "host_offered_in_tx"]),
+    ];
+    for (item, fields) in a12 {
+        for f in *fields {
+            assert!(kept(inventory[f]), "A12 {item}: {f} is classed {}", inventory[f]);
+        }
+    }
+    // Spec 17 and AN-11's correction: sequence counters and idempotency records are state.
+    for f in ["journal_seq", "next_intent_seq", "next_sched_token", "next_activity_seq", "next_assignment_seq", "next_reservation_seq", "applied_outcomes", "nexus_receipts", "belief_receipts", "goal_receipts"] {
+        assert!(inventory[f].starts_with("snapshot:/"), "{f} is classed {}", inventory[f]);
+    }
+    // What is left as a trace is named here, so a field is moved there only on purpose: counters and lists the kernel
+    // writes and never decides by (spec 19).
+    let traces: BTreeSet<&str> = inventory.iter().filter(|(_, c)| **c == "diagnostic").map(|(f, _)| *f).collect();
+    assert_eq!(traces, BTreeSet::from(["executed_scheduled", "resync_count", "backpressure_rejections"]));
+    for f in &traces {
+        let reads = source.matches(&format!("self.{f}")).count();
+        let writes = source.matches(&format!("self.{f}.push(")).count() + source.matches(&format!("self.{f} += 1")).count() + source.matches(&format!("{f}: self.{f}")).count();
+        assert_eq!(reads, writes, "{f} is only written (or reported by inspect), never read to decide");
     }
 
     let mut k = fixture();

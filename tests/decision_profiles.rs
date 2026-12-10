@@ -699,8 +699,10 @@ fn recorded_results_replay_to_the_same_state_hash_with_no_live_dispatch() {
     live.step(1, 100).unwrap();
     commit_all(&mut live, 1);
     let snap_t1 = live.export_snapshot();
-    // The record is a run's trace and is not in the snapshot.
-    assert!(snap_t1.get("body").and_then(|b| b.get("decision_records")).is_none(), "decision records are not in the snapshot");
+    // The record is the accepted result ledger of the checkpoint (A12): in the snapshot, and given back by a restore.
+    let saved: Vec<Value> = live.decision_records().iter().map(animus::decision::DecisionRecord::to_value).collect();
+    assert!(!saved.is_empty(), "tick 1 recorded calls");
+    assert_eq!(snap_t1.get("body").and_then(|b| b.get("decision_records")), Some(&Value::List(saved)), "the records are in the snapshot");
     for tick in 2..=5 {
         live.step(tick, 100).unwrap();
         commit_all(&mut live, tick);
@@ -718,6 +720,7 @@ fn recorded_results_replay_to_the_same_state_hash_with_no_live_dispatch() {
     // Replay run: restore snapshot at tick 1, register RecordedProvider (no live provider!), step ticks 2..=5.
     let mut replay = pkg.instantiate().unwrap();
     replay.restore_snapshot(&snap_t1).unwrap();
+    assert_eq!(replay.decision_records(), &records[..records.iter().filter(|r| r.tick == 1).count()], "the restored kernel holds the ledger as saved");
     replay.register_decision_provider("host:det", Box::new(animus::decision::RecordedProvider::new("host:det", reloaded.clone()))).unwrap();
     let live_calls_before_replay = *live_calls.borrow();
     for tick in 2..=5 {
@@ -973,4 +976,40 @@ fn a_host_decided_cycle_aborts_without_residue_and_the_record_is_bounded() {
     let taken = k.take_decision_records();
     assert_eq!(taken.len() as i64, max);
     assert!(k.decision_records().is_empty());
+}
+
+/// BA-CAR-001 AN-11.T4 ("The field inventory and round-trip tests cover all state identified as behaviorally relevant")
+/// and addendum A12 ("Extend the base checkpoint with ... accepted result ledger"): the record of what the host's
+/// providers answered is saved with the kernel and given back by a restore into a new kernel, and the restored kernel
+/// goes on with it as the saved one does: at the bound it drops the same oldest records with the same
+/// decision.record_dropped events, and a host that takes the records takes the same ones. Before, the record was not
+/// in the snapshot, so a restored kernel started it empty, dropped nothing at the bound, and a host taking the
+/// records after a load lost the calls made before the save.
+#[test]
+fn the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_before() {
+    let pkg = checked_package();
+    let script = Script::new();
+    *script.no_goal.borrow_mut() = true;
+    let max = animus::kernel::MAX_DECISION_RECORDS as i64;
+    let mut k = pkg.instantiate().unwrap();
+    k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    // One goal-stage call a tick, none dropped yet: the ledger is full.
+    k.step(max, max as usize).unwrap();
+    assert_eq!(k.decision_records().len() as i64, max);
+    assert!(k.filter_events(None, Some(event::DECISION_RECORD_DROPPED)).is_empty());
+    let snapshot = k.export_snapshot();
+    let mut r = pkg.instantiate().unwrap();
+    r.restore_snapshot(&snapshot).unwrap();
+    r.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
+    assert_eq!(r.decision_records(), k.decision_records(), "the ledger comes back as saved");
+    assert_eq!(r.state_hash(), k.state_hash());
+    for kx in [&mut k, &mut r] {
+        kx.step(max + 2, 2).unwrap();
+    }
+    let dropped = |kx: &animus::kernel::AnimusKernel| kx.filter_events(None, Some(event::DECISION_RECORD_DROPPED)).iter().map(|e| (e.tick, e.correlation_id.clone())).collect::<Vec<_>>();
+    assert_eq!(dropped(&r), vec![(max + 1, "agent:a@1/goal".to_string()), (max + 2, "agent:a@2/goal".to_string())], "the restored kernel drops the two oldest at the bound");
+    assert_eq!(dropped(&r), dropped(&k));
+    assert_eq!(r.decision_records(), k.decision_records());
+    assert_eq!(r.state_hash(), k.state_hash());
+    assert_eq!(r.take_decision_records(), k.take_decision_records(), "a host takes the same records from either");
 }
