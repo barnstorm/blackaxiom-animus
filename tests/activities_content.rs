@@ -192,7 +192,7 @@ fn a_committed_outcome_of_the_activity_counts_toward_its_progress() {
         k.activities.get_mut("activity.round").unwrap().active_intent_ids.push(mine.clone());
         for i in &sent {
             let status = if i.intent_id == mine && !commit { IntentStatus::Failed } else { IntentStatus::Committed };
-            k.apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None, intent_id: i.intent_id.clone(), outcome_id: format!("outcome:{}", i.intent_id), status, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: if status == IntentStatus::Committed { "OK".into() } else { "REFUSED".into() } }).unwrap();
+            k.apply_outcome(animus::ActionOutcome { intent_id: i.intent_id.clone(), outcome_id: format!("outcome:{}", i.intent_id), status, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: if status == IntentStatus::Committed { "OK".into() } else { "REFUSED".into() } }).unwrap();
         }
         mine
     };
@@ -215,7 +215,7 @@ fn a_committed_outcome_of_the_activity_counts_toward_its_progress() {
     let round = &k.activities["activity.round"];
     assert_eq!((round.confirmed_units, round.status), (3, ActivityStatus::Completed), "three committed effects complete a three-unit round");
     // A fourth cannot count twice: the same outcome again applies once (V-009).
-    assert_eq!(k.apply_outcome(animus::ActionOutcome { executor_id: None, execution_epoch: None, intent_id: first.clone(), outcome_id: format!("outcome:{first}"), status: IntentStatus::Committed, completion_tick: 1, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap(), false);
+    assert_eq!(k.apply_outcome(animus::ActionOutcome { intent_id: first.clone(), outcome_id: format!("outcome:{first}"), status: IntentStatus::Committed, completion_tick: 1, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap(), false);
 }
 
 #[test]

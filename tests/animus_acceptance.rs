@@ -200,7 +200,7 @@ fn v008_v009_v010_v022_contention_idempotency_reconcile_and_trade() {
     assert_eq!(k.intents["intent:1"].status, IntentStatus::Committed);
 
     // V-009: Duplicate outcome delivery applies only once
-    let dup = ActionOutcome { executor_id: None, execution_epoch: None,
+    let dup = ActionOutcome {
         intent_id: "intent:1".into(),
         outcome_id: "reconciled:c1".into(),
         status: IntentStatus::Committed,

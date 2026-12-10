@@ -61,7 +61,7 @@ fn step_once(k: &mut AnimusKernel) {
 }
 
 fn outcome(intent_id: &str) -> ActionOutcome {
-    ActionOutcome { executor_id: None, execution_epoch: None, intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status: IntentStatus::Committed, completion_tick: 0, effects: Value::Null, event_refs: Vec::new(), reason_code: "OK".into() }
+    ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status: IntentStatus::Committed, completion_tick: 0, effects: Value::Null, event_refs: Vec::new(), reason_code: "OK".into() }
 }
 
 /// One tick, and every intent it dispatched closed by its executor.

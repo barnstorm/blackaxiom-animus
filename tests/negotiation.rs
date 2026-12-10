@@ -100,7 +100,7 @@ fn logged(k: &AnimusKernel, kind: &str) -> Vec<(String, String, String)> {
 }
 
 fn outcome(intent_id: &str, status: IntentStatus, reason: &str) -> ActionOutcome {
-    ActionOutcome { executor_id: None, execution_epoch: None, intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: 0, effects: Value::Null, event_refs: vec!["world:event:9".into()], reason_code: reason.into() }
+    ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: 0, effects: Value::Null, event_refs: vec!["world:event:9".into()], reason_code: reason.into() }
 }
 
 fn did(agent: &str, action: &str) -> (String, String, IntentStatus) {

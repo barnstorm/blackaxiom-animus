@@ -234,7 +234,10 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
             // `execution_epoch`, read with the outcome) is checked against the actor's lease; one that does not is
             // taken as the executor the intent went to; one of the two alone is malformed.
             let outcome = ActionOutcome::from_value(&v)?;
-            (*i).kernel.apply_outcome(outcome)?;
+            match ActionOutcome::reporter_of(&v)? {
+                Some((executor, epoch)) => (*i).kernel.apply_outcome_from(outcome, &executor, epoch)?,
+                None => (*i).kernel.apply_outcome(outcome)?,
+            };
         } else {
             // Nothing is accepted and dropped.
             return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, observation and outcome; not {mtype}")));

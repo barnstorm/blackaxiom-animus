@@ -316,11 +316,6 @@ pub struct ActionOutcome {
     pub effects: Value,
     pub event_refs: Vec<String>,
     pub reason_code: String,
-    /// The executor that reports the outcome and the execution epoch of the lease it acted under (spec 12.2,
-    /// "Reject stale executor commands with an old epoch"; I-14). Named together or not at all: an outcome that
-    /// names neither is the word of the intent's executor of record, as the world's receipt through the contract is.
-    pub executor_id: Option<String>,
-    pub execution_epoch: Option<u64>,
 }
 
 impl ActionOutcome {
@@ -328,7 +323,7 @@ impl ActionOutcome {
     /// status, completion tick, actual effects or committed event references, consumed resources, and reason
     /// code"). What an executor consumed is among the effects it reports.
     pub fn to_value(&self) -> Value {
-        let mut v = Value::map([
+        Value::map([
             ("intent_id", self.intent_id.as_str().into()),
             ("outcome_id", self.outcome_id.as_str().into()),
             ("status", self.status.as_str().into()),
@@ -336,12 +331,34 @@ impl ActionOutcome {
             ("effects", self.effects.clone()),
             ("event_refs", Value::List(self.event_refs.iter().map(|s| s.as_str().into()).collect())),
             ("reason_code", self.reason_code.as_str().into()),
-        ]);
-        if let (Value::Map(m), Some(executor), Some(epoch)) = (&mut v, &self.executor_id, self.execution_epoch) {
-            m.insert(crate::vocabulary::message::EXECUTOR_ID.into(), executor.as_str().into());
-            m.insert(crate::vocabulary::message::EXECUTION_EPOCH.into(), (epoch as i64).into());
+        ])
+    }
+
+    /// The outcome as an executor reports it: the message with the executor that reports it and the execution epoch
+    /// of the lease it acted under (spec 12.2, "Reject stale executor commands with an old epoch"; I-14).
+    pub fn to_value_from(&self, executor_id: &str, execution_epoch: u64) -> Value {
+        let mut v = self.to_value();
+        if let Value::Map(m) = &mut v {
+            m.insert(crate::vocabulary::message::EXECUTOR_ID.into(), executor_id.into());
+            m.insert(crate::vocabulary::message::EXECUTION_EPOCH.into(), (execution_epoch as i64).into());
         }
         v
+    }
+
+    /// Who an outcome message says reported it: the executor and the epoch it acted under, named together or not at
+    /// all. `None` when it names neither: the word of the intent's executor of record, as the world's receipt through
+    /// the contract is. One of the two alone, or an epoch below zero, is malformed (`InvalidSchema`).
+    pub fn reporter_of(v: &Value) -> Result<Option<(String, u64)>> {
+        let executor = v.get(crate::vocabulary::message::EXECUTOR_ID);
+        let epoch = v.get(crate::vocabulary::message::EXECUTION_EPOCH);
+        match (executor, epoch) {
+            (None, None) => Ok(None),
+            (Some(e), Some(n)) => match (e.as_str(), n.as_int().and_then(|n| u64::try_from(n).ok())) {
+                (Some(e), Some(n)) => Ok(Some((e.to_string(), n))),
+                _ => Err(NexusError::new(ErrorCode::InvalidSchema, "an outcome's executor is a name and its epoch a count")),
+            },
+            _ => Err(NexusError::new(ErrorCode::InvalidSchema, "an outcome names its executor and its epoch together or not at all")),
+        }
     }
 
     /// Reads an outcome. The intent, the outcome's own id and a known status are required of every one; a
@@ -362,8 +379,6 @@ impl ActionOutcome {
             effects: v.get("effects").cloned().unwrap_or(Value::Null),
             event_refs: v.get("event_refs").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             reason_code,
-            executor_id: v.get(crate::vocabulary::message::EXECUTOR_ID).and_then(Value::as_str).map(str::to_string),
-            execution_epoch: v.get(crate::vocabulary::message::EXECUTION_EPOCH).and_then(Value::as_int).and_then(|e| u64::try_from(e).ok()),
         })
     }
 }

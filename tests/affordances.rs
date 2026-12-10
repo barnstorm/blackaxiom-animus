@@ -54,7 +54,7 @@ fn targets(k: &mut AnimusKernel) -> Vec<Value> {
 /// The world's answer to each outstanding intent is reported, so the actor may decide again.
 fn settle(k: &mut AnimusKernel, tick: i64, tag: &str) {
     for i in k.intents.values().filter(|i| !i.status.is_terminal()).map(|i| i.intent_id.clone()).collect::<Vec<_>>() {
-        k.apply_outcome(ActionOutcome { executor_id: None, execution_epoch: None, intent_id: i.clone(), outcome_id: format!("{tag}:{i}"), status: IntentStatus::Committed, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap();
+        k.apply_outcome(ActionOutcome { intent_id: i.clone(), outcome_id: format!("{tag}:{i}"), status: IntentStatus::Committed, completion_tick: tick, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }).unwrap();
     }
 }
 

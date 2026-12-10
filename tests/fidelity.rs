@@ -185,7 +185,7 @@ fn stale_executor_outcomes_are_rejected_without_state_change() {
     assert_eq!(k.fidelity.leases.current("agent:a").unwrap().holder, "executor:new");
 
     // Stale outcome from executor:old (epoch 1) via apply_outcome is rejected without mutating intent or applied_outcomes.
-    let stale = ActionOutcome { executor_id: None, execution_epoch: None,
+    let stale = ActionOutcome {
         intent_id: "intent.1".into(),
         outcome_id: "out.stale.1".into(),
         status: IntentStatus::Committed,
@@ -224,7 +224,7 @@ fn stale_executor_outcomes_are_rejected_without_state_change() {
 
     let err2 = k
         .apply_outcome_from(
-            ActionOutcome { executor_id: None, execution_epoch: None,
+            ActionOutcome {
                 intent_id: "intent.2".into(),
                 outcome_id: "out.stale.2".into(),
                 status: IntentStatus::Committed,
@@ -243,7 +243,7 @@ fn stale_executor_outcomes_are_rejected_without_state_change() {
     // Current executor at ep2 succeeds.
     assert!(k
         .apply_outcome_from(
-            ActionOutcome { executor_id: None, execution_epoch: None,
+            ActionOutcome {
                 intent_id: "intent.2".into(),
                 outcome_id: "out.valid.2".into(),
                 status: IntentStatus::Committed,
@@ -416,7 +416,7 @@ fn a_fidelity_transition_leaves_one_execution_authority_and_fences_the_one_befor
         interruptible: true,
         parameters: Vec::new(),
     });
-    let report = |intent: &ActionIntent, n: u32| ActionOutcome { executor_id: None, execution_epoch: None,
+    let report = |intent: &ActionIntent, n: u32| ActionOutcome {
         intent_id: intent.intent_id.clone(),
         outcome_id: format!("outcome:{}:{n}", intent.intent_id),
         status: IntentStatus::Committed,

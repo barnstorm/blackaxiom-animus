@@ -121,7 +121,7 @@ fn tell(k: &mut AnimusKernel, recipient: &str, subject: &str, predicate: &str, v
 }
 
 fn outcome(intent_id: &str, status: IntentStatus, reason: &str, tick: i64) -> ActionOutcome {
-    ActionOutcome { executor_id: None, execution_epoch: None,
+    ActionOutcome {
         intent_id: intent_id.into(),
         outcome_id: format!("outcome:{intent_id}"),
         status,
