@@ -4493,11 +4493,16 @@ impl Restored {
                 .collect()
         });
         // The cohort ledgers, as the snapshot writes them under the fidelity block (schema 2; absent before).
-        let cohorts = st
+        let cohorts: Option<BTreeMap<String, AggregateCohort>> = st
             .get("fidelity")
             .and_then(|f| f.get("cohorts"))
             .and_then(Value::as_map)
             .map(|m| m.iter().filter_map(|(id, cv)| Some((id.clone(), AggregateCohort::from_value(cv)?))).collect());
+        // A ledger that cannot give its members back as its policy says does not load (addendum A10; AN-10.T4):
+        // an exact cohort without what it retained would otherwise expand to nothing.
+        for cohort in cohorts.iter().flat_map(|c| c.values()) {
+            cohort.check().map_err(|why| NexusError::new(ErrorCode::InvalidSchema, why))?;
+        }
         let collectives: BTreeMap<String, CollectiveAgent> = st
             .get("collectives")
             .and_then(Value::as_map)

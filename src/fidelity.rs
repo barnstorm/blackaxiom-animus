@@ -218,8 +218,33 @@ impl AggregateCohort {
         })
     }
 
+    /// Whether the ledger holds what its policy needs to give every member back (addendum A10: "An aggregate
+    /// ledger must preserve individual obligations and conserved quantities. If individual detail cannot be
+    /// reconstructed exactly, declare the reconstruction policy and retained information"). Under
+    /// `ExactPreservation` every member has a retained allocation and the retained allocations sum to each
+    /// conserved total. Under `StatisticalRedistribution` every protected member has one. `Err` says what is
+    /// missing.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let exact = self.policy == AggregationPolicy::ExactPreservation;
+        for id in self.member_ids.iter().filter(|id| exact || self.protected_members.contains(*id)) {
+            if !self.retained_allocations.contains_key(id) {
+                return Err(format!("cohort {} retains no allocation for {id}", self.cohort_id));
+            }
+        }
+        if exact {
+            for (resource, total) in &self.conserved_totals {
+                let retained: i64 = self.retained_allocations.values().filter_map(|a| a.get(resource)).sum();
+                if retained != *total {
+                    return Err(format!("cohort {} retains {retained} of {resource} and declares {total}", self.cohort_id));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Expands the cohort back into per-member allocations, conserving every declared quantity exactly (V-013).
-    /// Under `ExactPreservation`, restores retained per-member allocations without redistribution.
+    /// Under `ExactPreservation`, restores retained per-member allocations without redistribution: a member with
+    /// nothing retained is given nothing, never a share by seed (`check` says when a ledger is in that state).
     /// Under `StatisticalRedistribution`, preserves protected members' exact ownership and redistributes only
     /// the remaining pool across unprotected members using seeded Euclidean division (AN-10.T2, AN-10.T4).
     pub fn expand(&self, seed: u64) -> Vec<(String, BTreeMap<String, i64>, Vec<String>)> {
@@ -232,7 +257,7 @@ impl AggregateCohort {
             .map(|id| (id.clone(), BTreeMap::new(), self.member_obligations.get(id).cloned().unwrap_or_default()))
             .collect();
 
-        if self.policy == AggregationPolicy::ExactPreservation && !self.retained_allocations.is_empty() {
+        if self.policy == AggregationPolicy::ExactPreservation {
             for (id, alloc, _) in &mut out {
                 if let Some(exact) = self.retained_allocations.get(id) {
                     *alloc = exact.clone();

@@ -283,3 +283,204 @@ fn statistical_redistribution_occurs_only_when_policy_permits_it() {
     assert_eq!(shares("food", &stats.expand(1)), vec![5, 6, 5]);
     assert_eq!(shares("food", &stats.expand(2)), vec![5, 5, 6]);
 }
+
+/// AN-10.T2 over repeated transitions: the cohort is expanded and contracted again, five times over, each time
+/// with another seed, and the protected subject comes out of every cycle with what it went in with, while the
+/// unprotected members' shares move and the totals do not.
+#[test]
+fn a_protected_subject_keeps_what_is_its_own_over_repeated_contraction_and_expansion() {
+    use animus::fidelity::AggregationPolicy;
+    use nexus::Value;
+    use std::collections::BTreeSet;
+
+    let mut members: Ledger = vec![
+        ("hero:1".to_string(), BTreeMap::from([("gold".into(), 100), ("food".into(), -3)]), vec!["oath:crown".into()]),
+        ("villager:1".to_string(), BTreeMap::from([("gold".into(), 5), ("food".into(), 4)]), vec!["tax:1".into()]),
+        ("villager:2".to_string(), BTreeMap::from([("gold".into(), 8), ("food".into(), 2)]), vec![]),
+    ];
+    let protected = BTreeSet::from(["hero:1".to_string()]);
+    let attributes = BTreeMap::from([("hero:1".to_string(), BTreeMap::from([("title".to_string(), Value::from("marshal")), ("rank".to_string(), Value::Int(9))]))]);
+    let mut seen = BTreeSet::new();
+    for seed in 0..5u64 {
+        let cohort = AggregateCohort::contract_with_protected("cohort:mixed", &members, AggregationPolicy::StatisticalRedistribution, protected.clone(), attributes.clone());
+        assert_eq!(cohort.check(), Ok(()));
+        // Through the ledger a snapshot writes, as a save between the two transitions would.
+        let cohort = AggregateCohort::from_value(&cohort.to_value()).unwrap();
+        assert_eq!(cohort.protected_attributes, attributes, "its attributes, cycle {seed}");
+        members = cohort.expand(seed);
+        let hero = members.iter().find(|(id, _, _)| id == "hero:1").unwrap();
+        assert_eq!(hero.1, BTreeMap::from([("gold".to_string(), 100), ("food".to_string(), -3)]), "its ownership, a debt included, cycle {seed}");
+        assert_eq!(hero.2, vec!["oath:crown".to_string()], "its obligations, cycle {seed}");
+        assert_eq!(members.iter().find(|(id, _, _)| id == "villager:1").unwrap().2, vec!["tax:1".to_string()], "everyone's obligations stay their own");
+        assert_eq!((members.iter().map(|(_, m, _)| m["gold"]).sum::<i64>(), members.iter().map(|(_, m, _)| m["food"]).sum::<i64>()), (113, 3), "cycle {seed}");
+        seen.insert(shares("gold", &members));
+    }
+    assert!(seen.len() > 1, "the unprotected shares were redistributed: {seen:?}");
+}
+
+/// AN-10.T4, the cases the policy alone does not settle. An exact cohort expands by what it retained and nothing
+/// else: one built without retained allocations gives no member a share by seed. A ledger that says
+/// `exact_preservation` and cannot reconstruct its members exactly (A10: "An aggregate ledger must preserve
+/// individual obligations and conserved quantities") is refused when a snapshot holding it is restored.
+#[test]
+fn an_exact_cohort_is_never_redistributed_and_one_that_cannot_be_reconstructed_does_not_load() {
+    use animus::fidelity::AggregationPolicy;
+    use animus::kernel::{AnimusKernel, KernelConfig};
+    use nexus::{json, ErrorCode, Value};
+
+    let mut bare = AggregateCohort::contract("cohort:bare", &holdings("food", &[7, 3, 6]));
+    bare.retained_allocations.clear();
+    assert_eq!(bare.policy, AggregationPolicy::ExactPreservation);
+    let first = bare.expand(0);
+    for seed in 1..4u64 {
+        assert_eq!(bare.expand(seed), first, "no seed moves anything under exact preservation");
+    }
+    assert!(first.iter().all(|(_, held, _)| held.values().all(|q| *q == 0)), "nothing retained, nothing invented: {first:?}");
+    assert!(bare.check().is_err(), "and the ledger says it cannot be reconstructed");
+    let mut short = AggregateCohort::contract("cohort:short", &holdings("food", &[7, 3, 6]));
+    short.retained_allocations.get_mut("a:2").unwrap().insert("food".into(), 2);
+    assert!(short.check().is_err(), "retained allocations that do not sum to the conserved total");
+    let mut unprotected = AggregateCohort::contract_with_protected("cohort:p", &holdings("food", &[7, 3, 6]), AggregationPolicy::StatisticalRedistribution, ["a:1".to_string()].into(), BTreeMap::new());
+    assert_eq!(unprotected.check(), Ok(()));
+    unprotected.retained_allocations.clear();
+    assert!(unprotected.check().is_err(), "a protected member with nothing retained");
+
+    // A snapshot whose exact ledger lost its retained allocations does not load, and the kernel is left as it was.
+    let mut k = AnimusKernel::new(KernelConfig::new("an10-t4", 7));
+    k.fidelity.cohorts.insert("cohort:exact".into(), AggregateCohort::contract("cohort:exact", &holdings("food", &[7, 3, 6])));
+    let good = k.export_snapshot();
+    let mut body = good.get("body").cloned().unwrap();
+    let ledger = match &mut body {
+        Value::Map(b) => match b.get_mut("state").and_then(|s| if let Value::Map(s) = s { s.get_mut("fidelity") } else { None }) {
+            Some(Value::Map(f)) => match f.get_mut("cohorts") {
+                Some(Value::Map(c)) => c.get_mut("cohort:exact"),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(Value::Map(ledger)) = ledger else { panic!("the snapshot holds the cohort ledger") };
+    assert!(ledger.remove("retained_allocations").is_some());
+    let damaged = Value::Map(BTreeMap::from([("body".to_string(), body.clone()), ("checksum".to_string(), json::hash(&body).into())]));
+    let mut r = AnimusKernel::new(KernelConfig::new("an10-t4", 7));
+    let before = r.state_hash();
+    let refused = r.restore_snapshot(&damaged).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidSchema);
+    assert!(refused.message.contains("cohort:exact"), "{}", refused.message);
+    assert_eq!(r.state_hash(), before);
+    r.restore_snapshot(&good).unwrap();
+    assert_eq!(shares("food", &r.fidelity.cohorts["cohort:exact"].expand(2)), vec![7, 3, 6]);
+}
+
+/// AN-10.T3 through the kernel's own transition path (spec 12.2: "Reject stale executor commands with an old
+/// epoch"): each fidelity transition, asked for by a host and given back, leaves the actor with one execution
+/// lease at a higher epoch; the executor that held it before can neither submit an intent nor report an outcome,
+/// and the one that holds it now can.
+#[test]
+fn a_fidelity_transition_leaves_one_execution_authority_and_fences_the_one_before() {
+    use animus::kernel::{AnimusKernel, KernelConfig};
+    use animus::motivation::{AgentActionDef, GoalDef};
+    use animus::types::{ActionIntent, ActionOutcome, AgentRecord, FidelityProfile, IntentStatus};
+    use animus::vocabulary::event;
+    use nexus::{ErrorCode, Value};
+    use std::collections::BTreeSet;
+
+    let mut k = AnimusKernel::new(KernelConfig::new("an10-t3-path", 9));
+    k.start().unwrap();
+    k.create_agent(AgentRecord::new("agent:a", "scout")).unwrap();
+    k.goals.push(GoalDef {
+        id: "goal:scout".into(),
+        priority_class: 1,
+        urgency: 100,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        min_commitment_ticks: 0,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: BTreeMap::new(),
+        terms: Vec::new(),
+    });
+    k.actions.push(AgentActionDef {
+        id: "scout_ridge".into(),
+        preconditions: BTreeMap::new(),
+        predicted_effects: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: Vec::new(),
+        interruptible: true,
+        parameters: Vec::new(),
+    });
+    let report = |intent: &ActionIntent, n: u32| ActionOutcome {
+        intent_id: intent.intent_id.clone(),
+        outcome_id: format!("outcome:{}:{n}", intent.intent_id),
+        status: IntentStatus::Committed,
+        completion_tick: 0,
+        effects: Value::Null,
+        event_refs: Vec::new(),
+        reason_code: "OK".into(),
+    };
+    let by_hand = |id: &str, executor: &str, epoch: u64| ActionIntent {
+        intent_id: id.into(),
+        agent_id: "agent:a".into(),
+        action_type: "scout_ridge".into(),
+        parameters: Value::Null,
+        requested_tick: 0,
+        deadline_tick: None,
+        expected_revisions: BTreeMap::new(),
+        idempotency_key: format!("an10-t3-path/{id}"),
+        execution_epoch: epoch,
+        status: IntentStatus::Proposed,
+        executor_id: executor.into(),
+        progress: 0,
+        reservations: Vec::new(),
+    };
+    let tick = |k: &mut AnimusKernel| {
+        let next = k.tick() + 1;
+        k.step(next, 100).unwrap();
+        let mut taken = k.take_dispatched();
+        assert_eq!(taken.len(), 1, "the actor's intent of this tick");
+        taken.remove(0)
+    };
+
+    // Under its first executor.
+    let first = tick(&mut k);
+    let (executor1, epoch1) = (first.executor_id.clone(), first.execution_epoch);
+    assert!(k.apply_outcome_from(report(&first, 1), &executor1, epoch1).unwrap());
+
+    // The host takes the actor: at its safe point, now. One lease, the host's, at a higher epoch.
+    let checkpoint = k.request_fidelity("agent:a", FidelityProfile::Embodied, Some("executor:host")).unwrap().expect("at a safe point the transition is made at once");
+    let lease = k.fidelity.leases.current("agent:a").unwrap().clone();
+    assert_eq!((lease.holder.as_str(), lease.epoch), ("executor:host", checkpoint.execution_epoch));
+    assert!(lease.epoch > epoch1);
+    assert!(k.fidelity.validate_epoch("agent:a", &executor1, epoch1).is_err(), "the lease before is not a second authority");
+    // The executor before cannot act for the actor ...
+    assert_eq!(k.submit_intent(by_hand("stale:1", &executor1, epoch1)).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(!k.intents.contains_key("stale:1"));
+    // ... nor report what the actor does next, which is the host's to carry out.
+    let second = tick(&mut k);
+    assert_eq!((second.executor_id.as_str(), second.execution_epoch), ("executor:host", lease.epoch));
+    let before = k.state_hash();
+    assert_eq!(k.apply_outcome_from(report(&second, 1), &executor1, epoch1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.apply_outcome_from(report(&second, 2), "executor:host", epoch1).unwrap_err().code, ErrorCode::NotAuthorised, "the right name under the old epoch");
+    assert_eq!(k.apply_outcome_from(report(&second, 3), &executor1, lease.epoch).unwrap_err().code, ErrorCode::NotAuthorised, "the old name under the new epoch");
+    assert_eq!(k.state_hash(), before, "a refused report changes nothing");
+    assert_eq!(k.intents[&second.intent_id].status, IntentStatus::Running);
+    assert_eq!(k.filter_events(Some("agent:a"), Some(event::OUTCOME_REJECTED)).iter().filter(|e| e.reason_code == "STALE_EPOCH").count(), 3);
+    assert!(k.apply_outcome_from(report(&second, 4), "executor:host", lease.epoch).unwrap());
+
+    // The host gives the actor back: again one lease, at a higher epoch still, and the host is the one fenced.
+    k.withdraw_fidelity_request("agent:a").unwrap().expect("at a safe point");
+    let back = k.fidelity.leases.current("agent:a").unwrap().clone();
+    assert!(back.epoch > lease.epoch && back.holder != "executor:host");
+    assert_eq!(k.submit_intent(by_hand("stale:2", "executor:host", lease.epoch)).unwrap_err().code, ErrorCode::NotAuthorised);
+    let third = tick(&mut k);
+    assert_eq!((third.executor_id.as_str(), third.execution_epoch), (back.holder.as_str(), back.epoch));
+    assert_eq!(k.apply_outcome_from(report(&third, 1), "executor:host", lease.epoch).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(k.apply_outcome_from(report(&third, 2), &back.holder, back.epoch).unwrap());
+}
