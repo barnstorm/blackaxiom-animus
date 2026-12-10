@@ -199,6 +199,20 @@ Tests: `tests/life.rs`.
 
 Tests: `tests/journal.rs`.
 
+## The order observations are delivered in (`src/kernel.rs`)
+
+- What the kernel has taken and could not deliver yet is carried: committed events it has read
+  (`deferred_events`) and observations it made itself (`deferred_observations`). Carried work is delivered in
+  the order it happened, before anything newer.
+- `push_observation` (and an `observation` message through the C ABI) is refused with backpressure when the queue
+  is at `max_queue_depth`, and also while any carried work waits. A host offers the observation again once
+  `inspect()` shows no backlog. So a host that offers an observation every tick cannot overtake or starve
+  carried work.
+- With `max_queue_depth` 0 every offered observation is refused; the kernel's own carried work still goes
+  through in order, one event's worth a tick.
+
+Tests: `tests/gap.rs`.
+
 ## Decision transactions (`src/kernel.rs`)
 
 What a decision collection changes is provisional under its transaction id until `commit_decisions`

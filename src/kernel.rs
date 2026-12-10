@@ -33,6 +33,9 @@ pub struct KernelConfig {
     pub max_agents: usize,
     pub max_planning_expansions: u64,
     pub max_outstanding_requests: usize,
+    /// The bound on observations offered to the kernel and not yet delivered (spec 18). At the bound an offered
+    /// observation is refused. What the kernel has already taken (a committed event it reads, an observation it
+    /// makes itself) is carried instead and delivered in order; with a bound of 0 that is one event's worth a tick.
     pub max_queue_depth: usize,
     pub min_fidelity_residence_ticks: Tick,
     pub goal_hysteresis: i64,
@@ -2363,9 +2366,14 @@ impl AnimusKernel {
         Ok(())
     }
 
-    /// Enqueues an observation with bounded queue backpressure (V-021).
+    /// Enqueues an observation a host offers, with bounded queue backpressure (V-021). It is refused when the
+    /// queue is at its bound, and also while the kernel carries work it has not yet delivered (committed events or
+    /// observations that did not fit): that work is older and goes first (spec 13: "Carry deferred work forward.
+    /// Record backlog and oldest-event age. Apply aging or a fair queue to prevent starvation."), so nothing
+    /// offered meanwhile is put ahead of it or takes the room it waits for. The host offers again once the backlog
+    /// (`deferred_events`, `deferred_observations`) is gone.
     pub fn push_observation(&mut self, obs: Observation) -> Result<()> {
-        if self.observation_queue.len() >= self.cfg.max_queue_depth {
+        if self.observation_queue.len() >= self.cfg.max_queue_depth || !self.deferred_events.is_empty() || !self.deferred_observations.is_empty() {
             self.backpressure_rejections += 1;
             return Err(NexusError::new(ErrorCode::WorkLimitReached, "observation queue backpressure"));
         }

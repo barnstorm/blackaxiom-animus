@@ -371,3 +371,110 @@ fn a_gap_resynchronizes_the_affected_scope() {
     assert_eq!(cursor_of(&k), 4);
     assert_eq!(k.resync_count, 1, "and nothing was taken for a second gap");
 }
+
+fn told(k: &mut AnimusKernel, agent: &str, note: i64, tick: i64) -> Result<()> {
+    k.push_observation(Observation { recipient: agent.into(), subject: "counter".into(), predicate: "news".into(), value: note.into(), tick, source: "host".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null })
+}
+
+/// Spec 13: "Carry deferred work forward. Record backlog and oldest-event age. Apply aging or a fair queue to
+/// prevent starvation." Spec 6.3: "Detect missing sequences within each ordered stream." Work the kernel carries is
+/// older than anything offered to it afterwards, and is delivered first: while committed events or observations
+/// wait, an observation a host offers is refused with the queue's backpressure (V-021), as it is when the queue is
+/// full, and is taken once the backlog is gone. Before, the queue had room between ticks while events still
+/// waited, so the host's observation was delivered ahead of them.
+#[test]
+fn a_host_observation_offered_while_work_is_carried_waits_its_turn() {
+    let mut cfg = KernelConfig::new("order", 1);
+    cfg.max_queue_depth = 4;
+    let mut k = AnimusKernel::new(cfg);
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    k.perception_rules = vec![news_rule()];
+    let feed = Feed::default();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    for i in 1..=10u64 {
+        feed.commit(i, "x", Value::map([("note", (i as i64).into())]), None);
+    }
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events()), (Value::Int(4), 6));
+
+    // Six events wait. The host's word is newer than all of them: it is not taken ahead of them.
+    assert_eq!(told(&mut k, "agent:a", 999, 1).unwrap_err().code, ErrorCode::WorkLimitReached);
+    assert_eq!(k.backpressure_rejections, 1);
+    k.step(2, 10).unwrap();
+    assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events()), (Value::Int(8), 2), "the tick delivered carried work alone");
+    assert_eq!(told(&mut k, "agent:a", 999, 2).unwrap_err().code, ErrorCode::WorkLimitReached);
+    k.step(3, 10).unwrap();
+    assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events(), k.deferred_observations()), (Value::Int(10), 0, 0));
+    // Nothing waits: the host's observation is taken, and is the last thing the actor learns.
+    told(&mut k, "agent:a", 999, 3).unwrap();
+    k.step(4, 10).unwrap();
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(999));
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    assert_eq!(notes, (1..=10).chain([999]).collect::<Vec<i64>>(), "in the order it happened");
+    assert_eq!(k.backpressure_rejections, 2);
+}
+
+/// A carried event that needs the whole queue is not starved by a host that offers an observation every tick
+/// (spec 13: "Apply aging or a fair queue to prevent starvation"). Before, the host's observation took a place in
+/// the empty queue between ticks, the carried event no longer fitted, and it waited for as long as the host kept
+/// talking.
+#[test]
+fn carried_work_is_not_starved_by_a_host_that_keeps_offering() {
+    let mut cfg = KernelConfig::new("starve", 1);
+    cfg.max_queue_depth = 2;
+    let mut k = AnimusKernel::new(cfg);
+    for id in ["agent:a", "agent:b"] {
+        k.create_agent(AgentRecord::new(id, "watcher")).unwrap();
+    }
+    k.perception_rules = vec![news_rule()];
+    let feed = Feed::default();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    // Each event teaches both actors: one event fills the queue.
+    feed.commit(1, "x", Value::map([("note", 1.into())]), None);
+    feed.commit(2, "x", Value::map([("note", 2.into())]), None);
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!((held(&k, "agent:b", "counter.news"), k.deferred_events()), (Value::Int(1), 1));
+    let mut refused = 0;
+    for tick in 2..=4 {
+        if told(&mut k, "agent:a", 100 + tick, tick - 1).is_err() {
+            refused += 1;
+        }
+        k.step(tick, 10).unwrap();
+        if tick == 2 {
+            assert_eq!((held(&k, "agent:b", "counter.news"), k.deferred_events()), (Value::Int(2), 0), "the carried event was delivered at the next tick");
+        }
+    }
+    assert_eq!(refused, 1, "the host was held back once, while the event waited");
+    assert_eq!(held(&k, "agent:a", "counter.news"), Value::Int(104));
+    assert_eq!(held(&k, "agent:b", "counter.news"), Value::Int(2));
+}
+
+/// The queue's bound is on what is offered to the kernel (spec 18: "Reject new work when a hard limit is
+/// reached"). With a bound of 0 every observation a host offers is refused. What the kernel has already taken (a
+/// committed event of a world it reads) is not new work and is never refused: it is carried and delivered in
+/// order, one event's worth a tick, and nothing is lost.
+#[test]
+fn a_queue_bound_of_zero_refuses_what_a_host_offers_and_carries_the_kernels_own_in_order() {
+    let mut cfg = KernelConfig::new("zero", 1);
+    cfg.max_queue_depth = 0;
+    let mut k = AnimusKernel::new(cfg);
+    k.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    k.perception_rules = vec![news_rule()];
+    let feed = Feed::default();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    for i in 1..=3u64 {
+        feed.commit(i, "x", Value::map([("note", (i as i64).into())]), None);
+    }
+    k.start().unwrap();
+    assert_eq!(told(&mut k, "agent:a", 999, 0).unwrap_err().code, ErrorCode::WorkLimitReached);
+    for tick in 1..=3 {
+        k.step(tick, 10).unwrap();
+        assert_eq!((held(&k, "agent:a", "counter.news"), k.deferred_events()), (Value::Int(tick), 3 - tick as usize));
+        assert_eq!(told(&mut k, "agent:a", 999, tick).unwrap_err().code, ErrorCode::WorkLimitReached, "refused with nothing waiting too: the bound is 0");
+    }
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    assert_eq!(notes, [1, 2, 3]);
+    assert_eq!(k.backpressure_rejections, 4, "the host's four offers, and nothing of the kernel's own");
+}
