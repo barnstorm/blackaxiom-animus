@@ -4730,9 +4730,9 @@ impl nexus::ActivityHandoff for AnimusKernel {
     /// refusal leaves the prior executor's lease as it was. The actor's intents from here carry the new epoch,
     /// so a late result from the old executor is fenced when it comes (I-14).
     ///
-    /// An intent of the actor that is open at the hand-over goes with it (NEXUS §13: "Preserve the actor ID,
-    /// activity ID, action ID, elapsed logical time, progress, reservations, resource claims, causal references,
-    /// and operation ID"; spec 12.2 step 8: "Resume execution from the checkpoint"): it keeps its id, its state,
+    /// An intent of the actor that is open at the hand-over goes with it (NEXUS §13: "Preserve entity identity,
+    /// progress, resource claims, and operation ID"; spec 12.2 step 8: "Resume execution from the checkpoint"; I-14:
+    /// "Revoked epoch cannot commit effects"): it keeps its id, its state,
     /// its progress and its reservations, and its executor and epoch of record become the new lease's. The new
     /// executor reports its outcome; a report under an earlier executor or epoch is refused
     /// (`apply_outcome_from`). The receipt lists the intents that moved under `intents`.

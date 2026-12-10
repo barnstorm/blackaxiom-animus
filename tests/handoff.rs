@@ -173,9 +173,9 @@ fn report(intent_id: &str, outcome_id: &str) -> animus::types::ActionOutcome {
     animus::types::ActionOutcome { intent_id: intent_id.into(), outcome_id: outcome_id.into(), status: IntentStatus::Committed, completion_tick: 1, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }
 }
 
-/// NEXUS 13: "Preserve the actor ID, activity ID, action ID, elapsed logical time, progress, reservations, resource
-/// claims, causal references, and operation ID"; "Reject a late result from the prior executor"; ANIMUS 12.2 step 8:
-/// "Resume execution from the checkpoint". An intent that is open at a hand-over goes with the actor: it keeps its
+/// NEXUS 13: "Preserve entity identity, progress, resource claims, and operation ID"; I-14: "Revoked epoch cannot
+/// commit effects"; ANIMUS 12.2 step 8: "Resume execution from the checkpoint", and "Reject stale executor commands
+/// with an old epoch". An intent that is open at a hand-over goes with the actor: it keeps its
 /// id, its state and its progress and belongs to the new executor at the granted epoch, so that executor reports its
 /// outcome and every earlier one is fenced. A claim, a second claim, the outcome under the new executor, a release.
 #[test]
