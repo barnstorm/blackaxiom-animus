@@ -458,6 +458,14 @@ impl CycleState {
     }
 }
 
+/// What a prepared transaction goes back to when the world aborts it (addendum A11). The kernel keeps the cycle's
+/// state as it found it; a kernel restored from a snapshot taken while the transaction was prepared has the
+/// snapshot of that state instead (A12: "provisional transaction status"), which an abort restores.
+enum Backup {
+    Cycle(Box<CycleState>),
+    Snapshot(Value),
+}
+
 /// The content a kernel was instantiated from (A12: "Save content and provider hashes"): the package's id, its
 /// version and its hash. Set by `AgentPackage::instantiate`; a host that builds a kernel by hand may set it; written
 /// with the snapshot, never taken from one (a restored kernel knows the content it loaded).
@@ -467,6 +475,103 @@ pub struct ContentIdentity {
     pub version: String,
     pub hash: String,
 }
+
+/// The kernel's state inventory (BA-CAR-001 AN-11.T4; spec 17; addendum A12): every field of [`AnimusKernel`], by
+/// how it survives a save. `snapshot:<path>` is persistent and written at that path of the snapshot body (and so in
+/// the state hash, `intent_basis` excepted); `content` and `configuration` are immutable dependencies, which a host loads
+/// again and a restore validates by the content identity, the decision profile versions and the configuration hash;
+/// `host` is registered again by the host after a restore (providers, executors, deciders, the clock's grant, the
+/// instance's lifecycle); `rebuilt` is derived again from persistent state; `transient` is empty between steps;
+/// `diagnostic` is a trace (spec 19) that nothing decides by. `tests/snapshot_fields.rs` checks the list against the
+/// struct and every persistent field against a fixture's snapshot.
+pub const STATE_INVENTORY: &[(&str, &str)] = &[
+    ("cfg", "configuration"),
+    ("content", "content"),
+    ("state", "host"),
+    ("tick", "snapshot:/state/tick"),
+    ("external_authorized_tick", "host"),
+    ("authority_map", "snapshot:/authority_map"),
+    ("providers", "host"),
+    ("decision_point", "host"),
+    ("provider_cursors", "snapshot:/state/provider_cursors"),
+    ("failed_providers", "rebuilt"),
+    ("executors", "host"),
+    ("modules", "host"),
+    ("agents", "snapshot:/state/agents"),
+    ("retired_ids", "rebuilt"),
+    ("beliefs", "snapshot:/state/beliefs"),
+    ("plans", "snapshot:/state/plans"),
+    ("need_rules", "content"),
+    ("goals", "content"),
+    ("actions", "content"),
+    ("inference_rules", "content"),
+    ("belief_decay", "content"),
+    ("perception_rules", "content"),
+    ("profiles", "content"),
+    ("profile_overrides", "snapshot:/profile_overrides"),
+    ("decision_profiles", "content"),
+    ("decision_providers", "host"),
+    ("reference", "host"),
+    ("decision_records", "diagnostic"),
+    ("goal_choices", "diagnostic"),
+    ("intent_basis", "snapshot:/intent_basis"),
+    ("intent_basis_order", "snapshot:/intent_basis"),
+    ("intent_steps", "snapshot:/intent_steps"),
+    ("failure_cooldowns", "snapshot:/failure_cooldowns"),
+    ("action_failure_cooldowns", "content"),
+    ("fidelity", "snapshot:/state/fidelity"),
+    ("intents", "snapshot:/state/intents"),
+    ("observation_proposals", "snapshot:/observation_proposals"),
+    ("applied_outcomes", "snapshot:/applied_outcomes"),
+    ("journal_closed", "snapshot:/journal_closed"),
+    ("observation_queue", "snapshot:/observation_queue"),
+    ("deferred_events", "snapshot:/deferred_events"),
+    ("deferred_observations", "snapshot:/deferred_observations"),
+    ("scheduled_events", "snapshot:/scheduled_events"),
+    ("cancelled_tokens", "snapshot:/cancelled_tokens"),
+    ("executed_scheduled", "diagnostic"),
+    ("event_log", "diagnostic"),
+    ("max_event_log", "configuration"),
+    ("journal_seq", "diagnostic"),
+    ("activities", "snapshot:/state/activities"),
+    ("routines", "snapshot:/state/routines"),
+    ("activity_defs", "content"),
+    ("collectives", "snapshot:/state/collectives"),
+    ("assignments", "snapshot:/state/assignments"),
+    ("collective_defs", "content"),
+    ("assignment_targets", "snapshot:/life/assignments"),
+    ("next_assignment_seq", "snapshot:/life/next_assignment_seq"),
+    ("collective_cooldowns", "snapshot:/life/cooldowns"),
+    ("fidelity_policy", "content"),
+    ("observation_demand", "snapshot:/life/demand"),
+    ("fidelity_requests", "snapshot:/life/requests"),
+    ("fidelity_released", "snapshot:/life/released"),
+    ("adaptation", "snapshot:/state/adaptation"),
+    ("provisional_tx", "snapshot:/provisional_tx"),
+    ("provisional_backup", "snapshot:/provisional_before"),
+    ("nexus_receipts", "snapshot:/nexus_receipts"),
+    ("belief_receipts", "diagnostic"),
+    ("belief_receipt_order", "diagnostic"),
+    ("goal_receipts", "diagnostic"),
+    ("goal_receipt_order", "diagnostic"),
+    ("contract_families", "transient"),
+    ("offered", "transient"),
+    ("offered_ids", "transient"),
+    ("belief_offers", "transient"),
+    ("belief_offer_ids", "transient"),
+    ("resync_count", "diagnostic"),
+    ("backpressure_rejections", "diagnostic"),
+    ("next_intent_seq", "snapshot:/next_intent_seq"),
+    ("next_sched_token", "snapshot:/next_sched_token"),
+    ("next_activity_seq", "snapshot:/next_activity_seq"),
+    ("goal_temporal_constraints", "snapshot:/state/temporal/goals"),
+    ("agent_goal_temporal_constraints", "snapshot:/state/temporal/agents"),
+    ("resource_capacities", "snapshot:/state/reservations/resource_capacities"),
+    ("scope_capacities", "snapshot:/state/reservations/scope_capacities"),
+    ("active_reservations", "snapshot:/state/reservations/held"),
+    ("next_reservation_seq", "snapshot:/state/reservations/next_seq"),
+    ("negotiations", "snapshot:/state/negotiations"),
+];
 
 pub struct AnimusKernel {
     pub cfg: KernelConfig,
@@ -587,7 +692,7 @@ pub struct AnimusKernel {
     /// cycle changes is the kernel's own, kept as it was in `provisional_backup` until the world's tick commits.
     pub provisional_tx: BTreeMap<String, Tick>,
     /// Same-tick provisional transaction snapshot (A11, AN-V039): the kernel's state as the cycle found it.
-    provisional_backup: Option<(String, Box<CycleState>)>,
+    provisional_backup: Option<(String, Backup)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
     /// Belief updates the kernel itself put to the world for an actor (an observation or an inference that formed
     /// or confirmed a belief): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Not
@@ -1455,7 +1560,7 @@ impl AnimusKernel {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("collective {} already registered", collective.subject_id)));
         }
         if collective.autonomous {
-            self.beliefs.entry(collective.subject_id.clone()).or_default();
+            self.beliefs.entry(collective.subject_id.clone()).or_insert_with(|| BeliefStore::new(64));
         }
         self.collectives.insert(collective.subject_id.clone(), collective);
         Ok(())
@@ -1914,7 +2019,7 @@ impl AnimusKernel {
             self.record_event(&instance, event::TRANSACTION_DISCARDED, &old, "UNDECIDED");
         }
         self.provisional_tx.insert(tx_id.into(), self.tick);
-        self.provisional_backup = Some((tx_id.into(), Box::new(CycleState::capture(self))));
+        self.provisional_backup = Some((tx_id.into(), Backup::Cycle(Box::new(CycleState::capture(self)))));
         Ok(())
     }
 
@@ -1932,15 +2037,34 @@ impl AnimusKernel {
         if self.provisional_tx.remove(tx_id).is_none() {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
         }
-        if let Some((id, state)) = self.provisional_backup.take() {
+        if let Some((id, backup)) = self.provisional_backup.take() {
             if id == tx_id {
                 // What the aborted cycle acquired from a world goes back to it: the kernel's record of it is about
                 // to be undone, and the world's would otherwise outlive it.
-                let acquired: Vec<String> = self.active_reservations.keys().filter(|id| !state.active_reservations.contains_key(*id)).cloned().collect();
+                let held_before: BTreeSet<String> = match &backup {
+                    Backup::Cycle(state) => state.active_reservations.keys().cloned().collect(),
+                    Backup::Snapshot(body) => body
+                        .get("state")
+                        .and_then(|st| st.get("reservations"))
+                        .and_then(|r| r.get("held"))
+                        .and_then(Value::as_list)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(HeldReservation::from_value)
+                        .map(|h| h.reservation.reservation_id)
+                        .collect(),
+                };
+                let acquired: Vec<String> = self.active_reservations.keys().filter(|id| !held_before.contains(*id)).cloned().collect();
                 for id in acquired {
                     self.release_reservation(&id);
                 }
-                state.restore(self);
+                match backup {
+                    Backup::Cycle(state) => state.restore(self),
+                    Backup::Snapshot(body) => {
+                        let checksum = json::hash(&body);
+                        self.restore_snapshot(&Value::map([("body", body), ("checksum", checksum.as_str().into())]))?;
+                    }
+                }
             }
         }
         Ok(())
@@ -3389,7 +3513,7 @@ impl AnimusKernel {
             let key = (obs.subject.clone(), obs.predicate.clone());
             let mut formed_or_confirmed = false;
             if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
-                self.beliefs.insert(obs.recipient.clone(), BeliefStore::default());
+                self.beliefs.insert(obs.recipient.clone(), BeliefStore::new(64));
             }
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
                 let before = bs.beliefs.get(&key).cloned();
@@ -3920,7 +4044,13 @@ impl AnimusKernel {
     }
 
     /// The goals and actions an agent uses: its override profile, else its archetype's, else everything registered.
+    ///
+    /// An override that names a profile the kernel has not loaded gives the actor nothing to choose from: it fails
+    /// closed (addendum A6.1; BA-CAR-001 AN-04.T1, AN-11.T3), and a restore refuses a snapshot whose override names one.
     pub fn profile_for(&self, agent_id: &str) -> (Vec<GoalDef>, Vec<AgentActionDef>) {
+        if self.profile_overrides.get(agent_id).map_or(false, |pid| !self.profiles.contains_key(pid)) {
+            return (Vec::new(), Vec::new());
+        }
         let profile = self
             .profile_overrides
             .get(agent_id)
@@ -4209,12 +4339,38 @@ impl AnimusKernel {
         ])
     }
 
+    /// The hash of everything a snapshot keeps that bears on what the kernel does next (spec 22 V-014: "identical
+    /// canonical state hashes"; BA-CAR-001 AN-11.T4): the hashed state, and beside it the journal's applied outcomes
+    /// and closing record, the plan step behind each open intent, the cooldowns, the scheduler, the queues and carried
+    /// work, the counters, the receipts, the transaction in progress, the authority map, the overrides, the host's
+    /// fidelity requests and demand, and the identity of the content and configuration. Left out: `intent_basis`,
+    /// the explanation of each intent (spec 19 diagnostics).
     pub fn state_hash(&self) -> String {
-        json::hash(&self.canonical_state())
+        let mut body = self.snapshot_body();
+        if let Value::Map(m) = &mut body {
+            m.remove("intent_basis");
+        }
+        json::hash(&body)
     }
 
     /// Exports a checksummed kernel snapshot (spec 17, V-015).
     pub fn export_snapshot(&self) -> Value {
+        let body = self.snapshot_body();
+        let checksum = json::hash(&body);
+        Value::map([("body", body), ("checksum", checksum.as_str().into())])
+    }
+
+    /// A kernel with this one's configuration, content identity and profiles, and no state: what a snapshot body is
+    /// read into to see what it gives back, and what the state before a prepared transaction is written from.
+    fn scratch(&self) -> AnimusKernel {
+        let mut k = AnimusKernel::new(self.cfg.clone());
+        k.content = self.content.clone();
+        k.decision_profiles = self.decision_profiles.clone();
+        k.profiles = self.profiles.clone();
+        k
+    }
+
+    fn snapshot_body(&self) -> Value {
         let mut body = Value::map([
             ("schema_version", SCHEMA_VERSION.into()),
             ("state", self.canonical_state()),
@@ -4297,8 +4453,32 @@ impl AnimusKernel {
         if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
             m.insert("life".into(), life);
         }
-        let checksum = json::hash(&body);
-        Value::map([("body", body), ("checksum", checksum.as_str().into())])
+        if let Value::Map(m) = &mut body {
+            // Proposals an Observation deployment emitted and the host has not taken (V-003): written when there are any.
+            if !self.observation_proposals.is_empty() {
+                m.insert("observation_proposals".into(), Value::List(self.observation_proposals.iter().map(ActionIntent::to_value).collect()));
+            }
+            // The state a prepared transaction goes back to when the world aborts it (addendum A11; A12: "provisional
+            // transaction status"): the snapshot of the kernel as the cycle found it.
+            if let Some((tx, backup)) = &self.provisional_backup {
+                let before = match backup {
+                    Backup::Snapshot(before) => before.clone(),
+                    Backup::Cycle(state) => {
+                        let mut k = self.scratch();
+                        k.authority_map = self.authority_map.clone();
+                        k.profile_overrides = self.profile_overrides.clone();
+                        k.retired_ids = self.retired_ids.clone();
+                        k.nexus_receipts = self.nexus_receipts.clone();
+                        k.observation_demand = self.observation_demand.clone();
+                        k.fidelity_requests = self.fidelity_requests.clone();
+                        (**state).clone().restore(&mut k);
+                        k.snapshot_body()
+                    }
+                };
+                m.insert("provisional_before".into(), Value::map([("tx", tx.as_str().into()), ("body", before)]));
+            }
+        }
+        body
     }
 
     /// Restores kernel state from a checksummed snapshot, applying schema migrations when needed (spec 17, V-015).
@@ -4315,7 +4495,15 @@ impl AnimusKernel {
         if ver > SCHEMA_VERSION || ver < 0 {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("unsupported snapshot schema_version {ver}")));
         }
-        Restored::read(&migrate_snapshot(body, ver)?)?.apply(self);
+        let body = migrate_snapshot(body, ver)?;
+        self.check_dependencies(&body)?;
+        // Read into a kernel of the same configuration, a sound snapshot gives back what it holds: a record dropped or
+        // defaulted on the way in (a damaged one) shows as a difference, and the snapshot is refused with this kernel as
+        // it was (spec 17: "Reject incompatible state without changing the source snapshot"; BA-CAR-001 AN-11.T3).
+        let mut scratch = self.scratch();
+        Restored::read(&body)?.apply(&mut scratch);
+        given_back(&body, &scratch.snapshot_body(), "")?;
+        Restored::read(&body)?.apply(self);
         // A world that owns beliefs or goals, present at the restore, holds what the actors believe or pursue beyond
         // the snapshot: it is taken up beside the stream (spec 6.3; addendum A11).
         if let Some(pid) = self.beliefs_provider().map(str::to_string) {
@@ -4329,6 +4517,46 @@ impl AnimusKernel {
         // An actor that had no location of its own when saved starts where its world holds its individual now.
         let here: Vec<String> = self.agents.iter().filter(|(_, a)| a.location.is_none() && a.world_entity.is_some()).map(|(id, _)| id.clone()).collect();
         self.take_up_location(here);
+        Ok(())
+    }
+
+    /// The immutable dependencies a snapshot was taken under, validated against this kernel's before anything is read
+    /// (BA-CAR-001 AN-11.T4, AN-04.T3; addendum A12: "Save content and provider hashes"; spec 17: "the configuration
+    /// hash"): the configuration hash, the content package (id, version and hash) when the snapshot names one, the
+    /// version of each decision profile it records, and every profile a per-agent override names. A mismatch is
+    /// `IncompatibleVersion`, with the kernel unchanged: the host loads the content and configuration the snapshot was
+    /// taken under, then restores.
+    fn check_dependencies(&self, body: &Value) -> Result<()> {
+        let refuse = |what: String| Err(NexusError::new(ErrorCode::IncompatibleVersion, what));
+        if let Some(saved) = body.get("configuration_hash").and_then(Value::as_str) {
+            if saved != self.configuration_hash() {
+                return refuse(format!("the snapshot was taken under configuration {saved}, this kernel runs {}", self.configuration_hash()));
+            }
+        }
+        if let Some(saved) = body.get("content").filter(|c| **c != Value::Null) {
+            let text = |k: &str| saved.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let (id, version, hash) = (text("package_id"), text("version"), text("hash"));
+            match &self.content {
+                Some(c) if c.package_id == id && c.version == version && c.hash == hash => {}
+                Some(c) => return refuse(format!("the snapshot was taken with content {id} {version} ({hash}), this kernel loaded {} {} ({})", c.package_id, c.version, c.hash)),
+                None => return refuse(format!("the snapshot was taken with content {id} {version}, this kernel loaded none")),
+            }
+        }
+        let saved_profiles = body.get("decision_profiles").and_then(Value::as_map);
+        for (id, p) in &self.decision_profiles {
+            let saved = saved_profiles.and_then(|m| m.get(id)).and_then(Value::as_int);
+            if saved != Some(p.version as i64) {
+                return refuse(format!("decision profile {id} is version {} here and {saved:?} in the snapshot", p.version));
+            }
+        }
+        if let Some(gone) = saved_profiles.into_iter().flatten().map(|(id, _)| id).find(|id| !self.decision_profiles.contains_key(*id)) {
+            return refuse(format!("decision profile {gone} was loaded when the snapshot was taken and is not here"));
+        }
+        for (agent, profile) in body.get("profile_overrides").and_then(Value::as_map).into_iter().flatten() {
+            if !profile.as_str().map_or(false, |p| self.profiles.contains_key(p)) {
+                return refuse(format!("{agent}'s profile override names {profile:?}, which this kernel has not loaded"));
+            }
+        }
         Ok(())
     }
 
@@ -4351,6 +4579,74 @@ impl AnimusKernel {
             state_hash: self.state_hash(),
         }
     }
+}
+
+/// The counters a restore lifts past every id the snapshot holds (spec 7.2: "Do not reuse an identifier"): given
+/// back at or above what the snapshot wrote.
+const LIFTED_COUNTERS: &[&str] = &["/next_intent_seq", "/next_sched_token", "/next_activity_seq", "/life/next_assignment_seq", "/state/reservations/next_seq"];
+/// What a restore checks against the kernel rather than reads (`check_dependencies`), and the schema version.
+const NOT_READ: &[&str] = &["/schema_version", "/configuration_hash", "/content", "/decision_profiles", "/state/instance_id", "/state/seed"];
+
+/// Whether `back` gives back every record of `saved`: each key of a map with its value, each list whole and in order.
+/// `back` may say more (a field the snapshot left out is read as its default and written).
+fn given_back(saved: &Value, back: &Value, path: &str) -> Result<()> {
+    if NOT_READ.contains(&path) {
+        return Ok(());
+    }
+    let lost = || Err(NexusError::new(ErrorCode::InvalidSchema, format!("the snapshot's record at {} is damaged: it does not read back as written", if path.is_empty() { "/" } else { path })));
+    if LIFTED_COUNTERS.contains(&path) {
+        return match (saved.as_int(), back.as_int()) {
+            (Some(a), Some(b)) if b >= a => Ok(()),
+            _ => lost(),
+        };
+    }
+    match (saved, back) {
+        (Value::Map(a), Value::Map(b)) => {
+            for (k, v) in a {
+                let at = format!("{path}/{k}");
+                match b.get(k) {
+                    Some(w) => given_back(v, w, &at)?,
+                    None if *v == Value::Null || NOT_READ.contains(&at.as_str()) => {}
+                    None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("the snapshot's record at {at} is damaged: it does not read back"))),
+                }
+            }
+            Ok(())
+        }
+        (Value::List(a), Value::List(b)) if a.len() == b.len() => {
+            for (i, (v, w)) in a.iter().zip(b).enumerate() {
+                given_back(v, w, &format!("{path}/{i}"))?;
+            }
+            Ok(())
+        }
+        (a, b) if a == b => Ok(()),
+        _ => lost(),
+    }
+}
+
+/// An intent as a snapshot writes it (spec 11.1, 17).
+fn intent_from_value(id: &str, iv: &Value) -> Result<ActionIntent> {
+                // Each intent comes back in the state it was saved in. A name the kernel does not know is refused, not read
+                // as dispatched: a running or refused intent used to come back queued, and the restored kernel's state
+                // hash was not the saved one's.
+                let status = IntentStatus::parse(iv.get("status").and_then(Value::as_str).unwrap_or("dispatched"))
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("intent {id} has an unknown status")))?;
+    Ok(ActionIntent {
+                        intent_id: id.to_string(),
+                        agent_id: req_str(iv, "agent_id")?,
+                        action_type: req_str(iv, "action_type")?,
+                        parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
+                        requested_tick: req_int(iv, "requested_tick")?,
+                        deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
+                        // The revisions each authority is expected at, and the reservations (spec 11.1, 17): written
+                        // when the intent holds any, so a snapshot from before holds none.
+                        expected_revisions: iv.get("expected_revisions").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default(),
+                        idempotency_key: req_str(iv, "idempotency_key")?,
+                        execution_epoch: req_int(iv, "execution_epoch")? as u64,
+                        status,
+                        executor_id: req_str(iv, "executor_id")?,
+                        progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
+                        reservations: iv.get("reservations").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+    })
 }
 
 /// The snapshot schema this kernel writes (spec 17: "schema versions"). Schema 2 carries what 1 did not: the
@@ -4376,8 +4672,13 @@ fn migrate_snapshot(mut body: Value, ver: i64) -> Result<Value> {
             }
             // Schema 1 wrote none of what 2 adds; each of them is read as empty when absent, so there is nothing
             // to put in, and the version alone says which fields a kernel of that schema could have written.
+            // Schema 1 also hashed the fidelity block's transition count, which is history and not state (spec 12.2
+            // step 9 publishes each transition as an event): it is not carried.
             1 => {
                 m.insert("schema_version".into(), 2.into());
+                if let Some(Value::Map(fidelity)) = m.get_mut("state").and_then(|st| if let Value::Map(st) = st { st.get_mut("fidelity") } else { None }) {
+                    fidelity.remove("transition_count");
+                }
             }
             other => unreachable!("no migration from schema {other}"),
         }
@@ -4435,6 +4736,9 @@ struct Restored {
     deferred_observations: VecDeque<Observation>,
     life: crate::life::ParsedLife,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
+    observation_proposals: Vec<ActionIntent>,
+    /// The prepared transaction's id and the snapshot body of the state it goes back to on abort.
+    provisional_before: Option<(String, Value)>,
 }
 
 impl Restored {
@@ -4639,34 +4943,19 @@ impl Restored {
             }
             applied_keys = ad.get("applied_keys").and_then(Value::as_list).map(|l| l.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
         }
+        let mut observation_proposals = Vec::new();
+        for iv in list_of(body, "observation_proposals") {
+            let id = req_str(iv, "intent_id")?;
+            observation_proposals.push(intent_from_value(&id, iv)?);
+        }
+        let provisional_before = match body.get("provisional_before") {
+            None => None,
+            Some(p) => Some((req_str(p, "tx")?, req(p, "body")?.clone())),
+        };
         let mut intents = BTreeMap::new();
         if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
             for (id, iv) in intents_map {
-                // Each intent comes back in the state it was saved in. A name the kernel does not know is refused, not read
-                // as dispatched: a running or refused intent used to come back queued, and the restored kernel's state
-                // hash was not the saved one's.
-                let status = IntentStatus::parse(iv.get("status").and_then(Value::as_str).unwrap_or("dispatched"))
-                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("intent {id} has an unknown status")))?;
-                intents.insert(
-                    id.clone(),
-                    ActionIntent {
-                        intent_id: id.clone(),
-                        agent_id: req_str(iv, "agent_id")?,
-                        action_type: req_str(iv, "action_type")?,
-                        parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
-                        requested_tick: req_int(iv, "requested_tick")?,
-                        deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
-                        // The revisions each authority is expected at, and the reservations (spec 11.1, 17): written
-                        // when the intent holds any, so a snapshot from before holds none.
-                        expected_revisions: iv.get("expected_revisions").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default(),
-                        idempotency_key: req_str(iv, "idempotency_key")?,
-                        execution_epoch: req_int(iv, "execution_epoch")? as u64,
-                        status,
-                        executor_id: req_str(iv, "executor_id")?,
-                        progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
-                        reservations: iv.get("reservations").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-                    },
-                );
+                intents.insert(id.clone(), intent_from_value(id, iv)?);
             }
         }
         // Intent ids are never reused (spec 7.2): the counter is not below the number of any `intent.N` the snapshot
@@ -4717,6 +5006,8 @@ impl Restored {
             deferred_observations,
             life,
             nexus_receipts,
+            observation_proposals,
+            provisional_before,
         })
     }
 
@@ -4758,6 +5049,8 @@ impl Restored {
             deferred_observations,
             life,
             nexus_receipts,
+            observation_proposals,
+            provisional_before,
         } = self;
         k.tick = tick;
         // Observations queued before the restore belonged to the state being replaced; kept, they would be
@@ -4772,8 +5065,9 @@ impl Restored {
         k.goal_receipts.clear();
         k.goal_receipt_order.clear();
         // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
-        k.provisional_backup = None;
+        k.provisional_backup = provisional_before.map(|(tx, body)| (tx, Backup::Snapshot(body)));
         k.provisional_tx = provisional_tx;
+        k.observation_proposals = observation_proposals;
         k.failure_cooldowns = failure_cooldowns;
         k.intent_steps = intent_steps;
         k.intent_basis = intent_basis;
@@ -4795,12 +5089,10 @@ impl Restored {
         k.plans = plans;
         k.activities = activities;
         k.routines = routines;
-        if let Some(leases) = leases {
-            k.fidelity.leases.restore(leases);
-        }
-        if let Some(cohorts) = cohorts {
-            k.fidelity.cohorts = cohorts;
-        }
+        // What the snapshot does not hold, the restored kernel does not hold either: the leases and cohort ledgers of
+        // the state being replaced go with it.
+        k.fidelity.leases.restore(leases.unwrap_or_default());
+        k.fidelity.cohorts = cohorts.unwrap_or_default();
         k.collectives = collectives;
         k.negotiations = negotiations;
         (k.active_reservations, k.resource_capacities, k.scope_capacities, k.next_reservation_seq) = reservations;

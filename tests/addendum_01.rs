@@ -327,10 +327,12 @@ fn an_v039_an_abort_restores_what_the_cycle_changed() {
     // An observation waiting for the cycle: a belief the cycle forms.
     k.push_observation(Observation { recipient: "agent:1".into(), subject: "door".into(), predicate: "closed".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
 
+    // The whole state hash before the transaction: what the abort returns to, transaction status included.
+    let hash = k.state_hash();
     k.prepare_provisional("tx:1").unwrap();
     let (agents, plans, beliefs, tick, cooldowns, assignments) = (k.agents.clone(), k.plans.clone(), k.beliefs.clone(), k.tick(), k.failure_cooldowns.clone(), k.assignments.clone());
     let log: Vec<_> = k.event_log.iter().cloned().collect();
-    let (state, hash) = (k.canonical_state(), k.state_hash());
+    let state = k.canonical_state();
 
     // The cycle: one tick, in which a goal is selected, a plan is made, a need advances, the waiting belief is
     // formed, the tick moves, events are logged and an intent is dispatched and handed over.
@@ -367,7 +369,9 @@ fn an_v039_an_abort_restores_what_the_cycle_changed() {
     assert_eq!(k.canonical_state(), state, "the state is the one before the cycle, to the hash");
     assert_eq!(k.state_hash(), hash);
 
-    // The observation the aborted cycle consumed is still waiting: the next tick decides as that one did.
+    // The observation the aborted cycle consumed is still waiting: the next tick, in the same transaction again,
+    // decides as that one did.
+    k.prepare_provisional("tx:1").unwrap();
     k.step(1, 100).unwrap();
     assert_eq!(k.beliefs["agent:1"].get("door", "closed"), &true.into(), "the waiting belief is formed now");
     assert_eq!(k.plans["agent:1"].steps, vec!["action:open"]);

@@ -170,3 +170,21 @@ fn a_full_queue_an_unknown_message_and_a_malformed_one_are_each_answered_with_th
         al_destroy(inst);
     }
 }
+
+/// BA-CAR-001 AN-11.T1, T3: what waited in the outbox belonged to the state a restore replaces. A notification of the
+/// old state is not news of the new one; before, `al_restore` left it to be polled after the restore.
+#[test]
+fn a_restore_clears_the_outbox() {
+    unsafe {
+        let inst = scout();
+        let mut buffer = AlBuffer { data: std::ptr::null_mut(), len: 0 };
+        assert_eq!(al_snapshot(inst, &mut buffer), AL_OK);
+        let saved = std::slice::from_raw_parts(buffer.data, buffer.len).to_vec();
+        al_buffer_free(buffer);
+        assert_eq!(send(inst, r#"{"type":"agent.create","agent_id":"agent:late","archetype":"scout"}"#), AL_OK);
+        assert_eq!(al_restore(inst, AlView { data: saved.as_ptr(), len: saved.len() }), AL_OK);
+        assert!(polled(inst).is_empty(), "nothing of the replaced state is polled");
+        assert!(!kernel(inst).agents.contains_key("agent:late"));
+        al_destroy(inst);
+    }
+}

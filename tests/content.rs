@@ -191,8 +191,9 @@ fn a_snapshot_restores_what_an_agent_can_do_and_whether_it_still_lives() {
     kernel.retire_agent("agent:2").unwrap();
     kernel.step(2, 100).unwrap();
 
-    // An empty kernel given the snapshot holds the same agents: capabilities, memberships, preferences, lifecycle.
-    let mut other = animus::AnimusKernel::new(animus::KernelConfig::new("test:foraging", 7));
+    // A kernel that loaded the same content (a restore validates the content it was taken with), given the snapshot,
+    // holds the same agents: capabilities, memberships, preferences, lifecycle.
+    let mut other = foraging().instantiate().unwrap();
     other.restore_snapshot(&kernel.export_snapshot()).unwrap();
     assert_eq!(other.agents["agent:1"], kernel.agents["agent:1"]);
     assert_eq!(other.agents["agent:2"].lifecycle, animus::types::AgentLifecycle::Retired);

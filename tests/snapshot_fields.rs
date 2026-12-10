@@ -74,8 +74,14 @@ fn foraging() -> AgentPackage {
 /// before it hands the snapshot over.
 fn loaded() -> AnimusKernel {
     let mut k = foraging().instantiate().unwrap();
+    k.profiles.insert("p:trader".into(), trader());
     configure(&mut k);
     k
+}
+
+/// The profile the fixture's run-time override names: content, loaded with the rest.
+fn trader() -> animus::ArchetypeProfile {
+    animus::ArchetypeProfile { id: "p:trader".into(), goals: vec!["acquire_food".into()], actions: vec!["travel_to_market".into(), "trade_at_market".into(), "forage_in_forest".into()] }
 }
 
 /// A configuration that is not the default anywhere it can be without changing how the clock is read.
@@ -87,6 +93,7 @@ fn configure(k: &mut AnimusKernel) {
     k.cfg.min_fidelity_residence_ticks = 4;
     k.cfg.goal_hysteresis = 33;
     k.cfg.failure_cooldown_ticks = 7;
+    k.cfg.journal_retention_ticks = Some(500);
 }
 
 /// A world that owns a scope and feeds events under its own sequence numbers, past the cursor it reports: attaching
@@ -224,7 +231,7 @@ fn fixture() -> AnimusKernel {
     k.adaptation.register_rule(AdaptationRule { rule_id: "trust".into(), target_field: "trust:guild:2".into(), min_value: 0, max_value: 1000, learning_rate: 500 });
     assert_eq!(k.adaptation.adapt("trust", "agent:1", "ev:1", 1000, true).unwrap(), Some(750));
     // A run-time profile override and a cohort ledger (the authority map is filled by the world's registration).
-    k.profiles.insert("p:trader".into(), animus::ArchetypeProfile { id: "p:trader".into(), goals: vec!["acquire_food".into()], actions: vec!["travel_to_market".into(), "trade_at_market".into(), "forage_in_forest".into()] });
+    k.profiles.insert("p:trader".into(), trader());
     k.profile_overrides.insert("agent:3".into(), "p:trader".into());
     k.fidelity.cohorts.insert("cohort:1".into(), AggregateCohort::contract("cohort:1", &[("person:1".to_string(), BTreeMap::from([("food".into(), 7)]), vec!["obl:1".into()])]));
     // A routine (its first occurrence falls due at tick 2) and an activity started by hand, interrupted for urgent work.
@@ -336,6 +343,12 @@ fn fixture() -> AnimusKernel {
     k.collective_cooldowns.insert(("guild:1".into(), "field:2".into()), 9);
     k.next_assignment_seq = 8;
     k.set_observation_demand("agent:1", 800).unwrap();
+    // A check cancelled before it falls due, and an offer on the table (AN-07).
+    let later = k.schedule_event(50, 0, "check", "agent:4");
+    assert!(k.cancel_scheduled(later));
+    let offer = animus::agency::ProposalRecord::new("proposal.1", "agent:1", "agent:3", Value::map([("give", "food".into())]), 4, "fixture/proposal.1");
+    k.negotiations.proposals.insert("proposal.1".into(), offer);
+    k.negotiations.next_proposal_seq = 1;
     k
 }
 
@@ -606,4 +619,272 @@ fn a_snapshot_taken_before_any_assignment_restores_the_counter_at_zero() {
     assert_eq!(r.assignments.keys().collect::<Vec<_>>(), vec!["assignment.0"], "the loaded session's first assignment is the same one");
     assert_eq!(r.state_hash(), k.state_hash());
     assert_eq!(r.export_snapshot(), k.export_snapshot(), "and the two save the same snapshot");
+}
+
+/// Rewrites one record of a snapshot's body and seals it again with a matching checksum: damage the checksum cannot see.
+fn damaged(snapshot: &Value, damage: impl FnOnce(&mut Value)) -> Value {
+    let mut body = body(snapshot);
+    damage(&mut body);
+    let checksum = json::hash(&body);
+    Value::map([("body", body), ("checksum", checksum.as_str().into())])
+}
+
+/// The value at a path of `/`-separated keys and list indexes, to be rewritten.
+fn at<'a>(v: &'a mut Value, path: &str) -> &'a mut Value {
+    path.split('/').filter(|p| !p.is_empty()).fold(v, |v, key| match v {
+        Value::Map(m) => m.get_mut(key).unwrap_or_else(|| panic!("no {key} in {path}")),
+        Value::List(l) => &mut l[key.parse::<usize>().unwrap()],
+        _ => panic!("{path} runs past a leaf at {key}"),
+    })
+}
+
+/// BA-CAR-001 AN-11.T3: "Unsupported or corrupt snapshots fail without partial restoration." A record damaged anywhere
+/// (a field of the wrong type, a name the kernel does not know, an entry missing what it needs) is refused, and the
+/// kernel it was offered to is as it was; before, each of these was dropped or read as a default and the rest loaded.
+#[test]
+fn a_damaged_record_anywhere_is_refused_with_the_kernel_unchanged() {
+    let k = fixture();
+    let snapshot = k.export_snapshot();
+    let damages: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("a lease's epoch is text", Box::new(|b| *at(b, "state/fidelity/leases/0/epoch") = "two".into())),
+        ("an agent's lifecycle is a name the kernel does not know", Box::new(|b| *at(b, "state/agents/agent:2/lifecycle") = "zombie".into())),
+        ("a need is text", Box::new(|b| *at(b, "state/agents/agent:1/needs/hunger") = "hungry".into())),
+        ("a capability is a number", Box::new(|b| *at(b, "state/agents/agent:3/capabilities/0") = 7.into())),
+        ("a belief has no subject", Box::new(|b| {
+            let Value::Map(m) = at(b, "state/beliefs/agent:1/beliefs/0") else { panic!() };
+            m.remove("subject");
+        })),
+        ("a queued observation has no recipient", Box::new(|b| {
+            let Value::Map(m) = at(b, "observation_queue/0") else { panic!() };
+            m.remove("recipient");
+        })),
+        ("a scheduled event's due tick is text", Box::new(|b| *at(b, "scheduled_events/0/due_tick") = "soon".into())),
+        ("a cooldown has no step", Box::new(|b| {
+            let Value::Map(m) = at(b, "failure_cooldowns/0") else { panic!() };
+            m.remove("step");
+        })),
+        ("a held reservation has no resource", Box::new(|b| {
+            let Value::Map(m) = at(b, "state/reservations/held/0") else { panic!() };
+            m.remove("resource");
+        })),
+        ("a collective's member is a number", Box::new(|b| *at(b, "state/collectives/guild:1/members/0") = 1.into())),
+        ("an applied outcome is a number", Box::new(|b| *at(b, "applied_outcomes/0") = 3.into())),
+        ("a cancelled token is text", Box::new(|b| *at(b, "cancelled_tokens/0") = "x".into())),
+        ("a request names a profile the kernel does not know", Box::new(|b| *at(b, "life/requests/agent:3/profile") = "ghostly".into())),
+        ("a provider cursor is text", Box::new(|b| *at(b, "state/provider_cursors/prov:a") = "far".into())),
+        ("an assignment's status is unknown", Box::new(|b| *at(b, "state/assignments/0/status") = "maybe".into())),
+    ];
+    for (what, damage) in damages {
+        let mut r = loaded();
+        let before = r.export_snapshot();
+        let err = r.restore_snapshot(&damaged(&snapshot, |b| damage(b))).expect_err(what);
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "{what}: {err:?}");
+        assert_eq!(r.export_snapshot(), before, "{what}: the kernel is as it was");
+    }
+    // The snapshot itself, undamaged, loads.
+    loaded().restore_snapshot(&snapshot).unwrap();
+}
+
+/// BA-CAR-001 AN-11.T4: "Immutable dependencies are validated or reattached explicitly"; AN-04.T3: "Profile identity and
+/// version survive restoration"; addendum A12, "Save content and provider hashes". A snapshot is restored only into a
+/// kernel that loaded the content, the decision profiles and the configuration it was taken under; anything else is
+/// `IncompatibleVersion` with the kernel unchanged. Before, none of the three was compared and a snapshot loaded into any
+/// kernel at all. An override naming a profile the kernel has not loaded is refused too, and at run time such an
+/// override gives the actor nothing to choose (it failed open: every goal and action).
+#[test]
+fn a_snapshot_is_refused_by_a_kernel_with_other_content_profiles_or_configuration() {
+    let k = fixture();
+    let snapshot = k.export_snapshot();
+    let refused = |r: &mut AnimusKernel, what: &str| {
+        let before = r.export_snapshot();
+        assert_eq!(r.restore_snapshot(&snapshot).unwrap_err().code, ErrorCode::IncompatibleVersion, "{what}");
+        assert_eq!(r.export_snapshot(), before, "{what}: unchanged");
+    };
+    // Another configuration.
+    let mut r = loaded();
+    r.cfg.max_outstanding_requests = 78;
+    refused(&mut r, "another configuration");
+    // Another version of the content.
+    let mut r = loaded();
+    r.content.as_mut().unwrap().version = "0.2.0".into();
+    refused(&mut r, "another content version");
+    // No content at all.
+    let mut r = loaded();
+    r.content = None;
+    refused(&mut r, "no content");
+    // The profile the override names, not loaded.
+    let mut r = loaded();
+    r.profiles.clear();
+    refused(&mut r, "the override's profile is missing");
+    // A kernel that loaded what the snapshot was taken under takes it.
+    let mut r = loaded();
+    r.restore_snapshot(&snapshot).unwrap();
+    // At run time an override to a profile that is not there gives nothing to choose, where it gave everything.
+    r.profile_overrides.insert("agent:4".into(), "p:gone".into());
+    let (goals, actions) = r.profile_for("agent:4");
+    assert!(goals.is_empty() && actions.is_empty(), "fails closed");
+}
+
+/// Addendum A11: "Commit or abort provisional state according to the world's durable transaction decision"; A12:
+/// "provisional transaction status". A kernel saved while a transaction is prepared is restored still able to go either
+/// way: the world's abort takes the restored kernel back to the state the cycle found, exactly as it takes back the
+/// kernel that was saved; its commit keeps the cycle's work. Before, a restored kernel kept no state to go back to and
+/// an abort kept everything the cycle did.
+#[test]
+fn a_transaction_prepared_when_saved_can_still_be_aborted_or_committed_after_restore() {
+    let mut k = fixture();
+    k.commit_provisional("tx:1").unwrap();
+    // A cycle in a transaction: an agent is created, observations are delivered, plans are made and intents go out.
+    k.prepare_provisional("tx:2").unwrap();
+    let created = Provider::submit(&mut k, &Intent { operation_id: "op:create:7".into(), issuer_id: "host".into(), actor_ref: None, action_type: animus::vocabulary::message::AGENT_CREATE.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([("agent_id", "agent:7".into()), ("archetype", "villager".into())]) }).unwrap();
+    assert_eq!(created.status, Status::Completed);
+    k.step(6, 100).unwrap();
+    let snapshot = k.export_snapshot();
+    assert!(body(&snapshot).get("provisional_before").and_then(|p| p.get("body")).is_some(), "the state before the transaction is saved");
+    let mut r = loaded();
+    r.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(r.state_hash(), k.state_hash());
+    // Committed: the cycle's work stays.
+    let mut c = loaded();
+    c.restore_snapshot(&snapshot).unwrap();
+    c.commit_provisional("tx:2").unwrap();
+    assert!(c.agents.contains_key("agent:7"), "the agent created in the transaction stays when it commits");
+    assert_eq!(c.tick(), 6);
+    // Aborted: both go back to the same state, which is not the state they were in.
+    let prepared = k.state_hash();
+    k.abort_provisional("tx:2").unwrap();
+    r.abort_provisional("tx:2").unwrap();
+    assert_ne!(k.state_hash(), prepared, "the abort undid something");
+    assert!(!r.agents.contains_key("agent:7"), "the agent created in the transaction is gone");
+    assert_eq!(r.tick(), 4);
+    assert_eq!(r.state_hash(), k.state_hash(), "the restored kernel aborts to where the saved one does");
+    assert!(r.provisional_tx.is_empty());
+}
+
+/// BA-CAR-001 AN-11.T1, T2: what a restore did not carry. An actor's bound on memory is saved (a collective's store had
+/// 0 before a restore and 64 after it, so the two runs forgot differently); the leases and cohort ledgers of the state
+/// being replaced go with it when the snapshot holds none; the proposals an Observation deployment emitted survive.
+#[test]
+fn memory_bounds_proposals_leases_and_cohorts_restore_as_saved() {
+    let roomy = || {
+        let mut k = loaded();
+        k.cfg.max_queue_depth = 16;
+        k
+    };
+    let mut k = roomy();
+    k.beliefs.get_mut("agent:1").unwrap().max_episodes = 3;
+    let mut guild = CollectiveAgent::new("guild:1");
+    guild.members.insert("agent:1".into());
+    k.register_collective(guild).unwrap();
+    tell(&mut k, "guild:1", "site:a", "unrest", true.into());
+    k.observation_proposals.push(ActionIntent {
+        intent_id: "intent.40".into(),
+        agent_id: "agent:1".into(),
+        action_type: "forage_in_forest".into(),
+        parameters: Value::Null,
+        requested_tick: 0,
+        deadline_tick: Some(100),
+        expected_revisions: BTreeMap::new(),
+        idempotency_key: "x/intent.40".into(),
+        execution_epoch: 1,
+        status: IntentStatus::Proposed,
+        executor_id: DEFAULT_EXECUTOR.into(),
+        progress: 0,
+        reservations: vec![],
+    });
+    k.step(1, 100).unwrap();
+    let snapshot = k.export_snapshot();
+    let mut r = roomy();
+    // State the restored kernel had of its own, which the snapshot does not hold.
+    r.fidelity.cohorts.insert("cohort:old".into(), AggregateCohort::contract("cohort:old", &[("person:9".to_string(), BTreeMap::from([("food".into(), 1)]), vec![])]));
+    r.request_fidelity("agent:2", FidelityProfile::Embodied, Some("executor:host")).unwrap();
+    assert!(r.fidelity.leases.current("agent:2").is_some());
+    r.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(r.beliefs["agent:1"].max_episodes, 3);
+    assert_eq!(r.beliefs["guild:1"], k.beliefs["guild:1"], "the collective's store, bound included");
+    assert_eq!(r.observation_proposals, k.observation_proposals);
+    assert!(r.fidelity.cohorts.is_empty(), "a cohort the snapshot does not hold is gone");
+    assert_eq!(r.fidelity.leases.current("agent:2"), k.fidelity.leases.current("agent:2"), "and so is a lease");
+    // The two forget alike from here.
+    for x in [&mut k, &mut r] {
+        for n in 0..5 {
+            tell(x, "agent:1", "site:b", "notice", n.into());
+        }
+        x.step(2, 100).unwrap();
+    }
+    assert_eq!(r.beliefs["agent:1"].episodes, k.beliefs["agent:1"].episodes);
+    assert_eq!(r.state_hash(), k.state_hash());
+}
+
+/// BA-CAR-001 AN-11.T4: "The field inventory and round-trip tests cover all state identified as behaviorally relevant."
+/// The inventory (`animus::kernel::STATE_INVENTORY`) names every field of the kernel and how it survives a save; this
+/// test holds it to the struct as written, so a field added without a class fails here, and holds every persistent
+/// field to the fixture's snapshot: each is written, not empty, at its path, read back the same, and in the state hash.
+#[test]
+fn the_state_inventory_names_every_field_and_every_persistent_one_is_saved_and_hashed() {
+    let source = include_str!("../src/kernel.rs");
+    let start = source.find("\npub struct AnimusKernel {").expect("the struct");
+    let fields: BTreeSet<String> = source[start..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with('}'))
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let l = l.strip_prefix("pub ").unwrap_or(l);
+            (!l.starts_with("//") && l.contains(':')).then(|| l.split(':').next().unwrap().trim().to_string())
+        })
+        .filter(|f| f.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        .collect();
+    let inventory: BTreeMap<&str, &str> = animus::kernel::STATE_INVENTORY.iter().copied().collect();
+    let listed: BTreeSet<String> = inventory.keys().map(|k| k.to_string()).collect();
+    assert_eq!(fields, listed, "every field of AnimusKernel is in the inventory, and nothing else");
+    for class in inventory.values() {
+        assert!(class.starts_with("snapshot:/") || ["content", "configuration", "host", "rebuilt", "transient", "diagnostic"].contains(class), "{class}");
+    }
+
+    let mut k = fixture();
+    k.observation_proposals.push(ActionIntent {
+        intent_id: "intent.40".into(),
+        agent_id: "agent:1".into(),
+        action_type: "forage_in_forest".into(),
+        parameters: Value::Null,
+        requested_tick: 0,
+        deadline_tick: None,
+        expected_revisions: BTreeMap::new(),
+        idempotency_key: "x/intent.40".into(),
+        execution_epoch: 1,
+        status: IntentStatus::Proposed,
+        executor_id: DEFAULT_EXECUTOR.into(),
+        progress: 0,
+        reservations: vec![],
+    });
+    let snapshot = k.export_snapshot();
+    let saved = body(&snapshot);
+    let mut r = loaded();
+    r.restore_snapshot(&snapshot).unwrap();
+    let again = body(&r.export_snapshot());
+    for (field, class) in &inventory {
+        let Some(path) = class.strip_prefix("snapshot:") else { continue };
+        let mut here = saved.clone();
+        let value = at(&mut here, path).clone();
+        let empty = matches!(&value, Value::Null) || value == Value::Map(Default::default()) || value == Value::List(vec![]) || value == Value::Int(0);
+        assert!(!empty, "{field}: the fixture's snapshot holds something at {path}");
+        let mut there = again.clone();
+        assert_eq!(at(&mut there, path), &value, "{field}: read back the same");
+        // And in the state hash: the same kernel with that part of its snapshot changed hashes differently.
+        if path != "/intent_basis" {
+            let mut changed = saved.clone();
+            *at(&mut changed, path) = Value::from("changed");
+            let mut changed_m = changed.clone();
+            if let Value::Map(m) = &mut changed_m {
+                m.remove("intent_basis");
+            }
+            let mut plain = saved.clone();
+            if let Value::Map(m) = &mut plain {
+                m.remove("intent_basis");
+            }
+            assert_eq!(k.state_hash(), json::hash(&plain), "the state hash is the hash of the snapshot without the explanations");
+            assert_ne!(json::hash(&changed_m), k.state_hash(), "{field} is in the state hash");
+        }
+    }
 }

@@ -331,7 +331,12 @@ pub unsafe extern "C" fn al_restore(i: *mut AlInstance, snapshot: AlView) -> AlS
     };
     match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         let v = json::parse_bytes(bytes)?;
-        (*i).kernel.restore_snapshot(&v)
+        (*i).kernel.restore_snapshot(&v)?;
+        // What waited in the outbox belonged to the state being replaced. The restored journal holds the intents of the
+        // state it restores: one still dispatched goes out at the next poll, one an executor already had is reconciled
+        // with its owner (spec 17).
+        (*i).outbox.clear();
+        Ok(())
     })) {
         Ok(Ok(())) => AL_OK,
         Ok(Err(e)) => err_status(&e),

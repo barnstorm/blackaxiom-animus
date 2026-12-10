@@ -181,7 +181,8 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
     kernel.submit_intent(trade_intent)?;
     let snap = kernel.export_snapshot();
 
-    let mut restored = AnimusKernel::new(KernelConfig::new("reference_scenario", seed));
+    // Restored under the configuration it was saved under (a restore validates the configuration hash).
+    let mut restored = AnimusKernel::new(kernel.cfg.clone());
     restored.restore_snapshot(&snap)?;
     let out = ActionOutcome {
         intent_id: "intent.trade.1".into(),

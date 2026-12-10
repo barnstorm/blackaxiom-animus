@@ -418,6 +418,10 @@ impl BeliefStore {
             "relationships".to_string(),
             Value::Map(self.relationships.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect()),
         );
+        // The bound on memory, written when it is not the reference 64, so a store saved before keeps its hash.
+        if self.max_episodes != 64 {
+            m.insert("max_episodes".to_string(), Value::Int(self.max_episodes as i64));
+        }
         // Written only when there is any, so a snapshot from before memory was saved keeps its hash.
         if !self.episodes.is_empty() {
             m.insert("episodes".to_string(), Value::List(self.episodes.iter().map(Observation::to_value).collect()));
@@ -426,7 +430,7 @@ impl BeliefStore {
     }
 
     pub fn from_value(v: &Value) -> Self {
-        let mut bs = BeliefStore::new(64);
+        let mut bs = BeliefStore::new(v.get("max_episodes").and_then(Value::as_int).map_or(64, |n| n.max(1) as usize));
         for e in v.get("episodes").and_then(Value::as_list).into_iter().flatten() {
             if let Some(obs) = Observation::from_value(e) {
                 bs.observe_memory(obs);
