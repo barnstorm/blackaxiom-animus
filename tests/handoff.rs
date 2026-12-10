@@ -121,3 +121,126 @@ fn the_kernel_advertises_the_capabilities_it_now_implements() {
     assert!(d.has(nexus::cap::EXECUTION_CHECKPOINT) && d.has(nexus::cap::EXECUTION_FENCING));
     let _ = (Tick::default(), Receipt::new("x", Status::Completed), Observer::unrestricted("t"));
 }
+
+/// A kernel whose one actor plans two steps and has the first one out, taken by its executor (Running).
+fn working() -> (AnimusKernel, String) {
+    use animus::beliefs::Observation;
+    use animus::motivation::{AgentActionDef, GoalDef};
+    use std::collections::BTreeSet;
+    let mut k = AnimusKernel::new(KernelConfig::new("handoff", 1));
+    let mut a = AgentRecord::new("agent:a", "worker");
+    a.capabilities = BTreeSet::from(["work".into()]);
+    k.create_agent(a).unwrap();
+    k.goals.push(GoalDef {
+        id: "goal:done".into(),
+        priority_class: 1,
+        urgency: 500,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: animus::GoapState::from([("job.done".into(), true.into())]),
+        min_commitment_ticks: 1,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: Default::default(),
+        terms: vec![],
+    });
+    let step = |id: &str, pre: &str, post: &str| AgentActionDef {
+        id: id.into(),
+        preconditions: animus::GoapState::from([(pre.to_string(), true.into())]),
+        predicted_effects: animus::GoapState::from([(post.to_string(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::from(["work".into()]),
+        required_reservations: vec![],
+        parameters: vec![],
+        interruptible: true,
+    };
+    k.actions = vec![step("action:prepare", "job.open", "job.ready"), step("action:finish", "job.ready", "job.done")];
+    k.push_observation(Observation { recipient: "agent:a".into(), subject: "job".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    let out = k.take_dispatched();
+    assert_eq!(out.iter().map(|i| (i.action_type.as_str(), i.executor_id.as_str(), i.execution_epoch)).collect::<Vec<_>>(), vec![("action:prepare", DEFAULT_EXECUTOR, 1)]);
+    let id = out[0].intent_id.clone();
+    k.intents.get_mut(&id).unwrap().progress = 400;
+    (k, id)
+}
+
+fn report(intent_id: &str, outcome_id: &str) -> animus::types::ActionOutcome {
+    animus::types::ActionOutcome { intent_id: intent_id.into(), outcome_id: outcome_id.into(), status: IntentStatus::Committed, completion_tick: 1, effects: Value::Null, event_refs: vec![], reason_code: "OK".into() }
+}
+
+/// NEXUS 13: "Preserve the actor ID, activity ID, action ID, elapsed logical time, progress, reservations, resource
+/// claims, causal references, and operation ID"; "Reject a late result from the prior executor"; ANIMUS 12.2 step 8:
+/// "Resume execution from the checkpoint". An intent that is open at a hand-over goes with the actor: it keeps its
+/// id, its state and its progress and belongs to the new executor at the granted epoch, so that executor reports its
+/// outcome and every earlier one is fenced. A claim, a second claim, the outcome under the new executor, a release.
+#[test]
+fn an_open_intent_follows_the_actor_to_the_new_executor_which_reports_its_outcome() {
+    let (mut k, id) = working();
+    let mut comp = Composition::new("sess:h", &Slots { clock: "host:clock".into(), agency: Some("animus:handoff".into()), ..Slots::default() }, &[&k]).unwrap();
+
+    // The first claim, with the intent open.
+    let req = request(&k, "host:claim:1", "host:view", 1);
+    assert_eq!(req.checkpoint.get("intents").and_then(Value::as_list).map(|l| l.len()), Some(1), "the checkpoint carries the open intent");
+    let r = comp.hand_off(&mut k, req).unwrap();
+    assert_eq!(r.details.get("intents"), Some(&Value::List(vec![id.as_str().into()])), "the receipt names the intents that moved: {:?}", r.details);
+    let i = &k.intents[&id];
+    assert_eq!((i.executor_id.as_str(), i.execution_epoch, i.status, i.progress), ("host:view", 2, IntentStatus::Running, 400), "the open intent belongs to the new executor at the granted epoch, with its state and progress");
+    let checkpoint = ActivityHandoff::execution_checkpoint(&k, "agent:a").unwrap();
+    let listed = &checkpoint.get("intents").and_then(Value::as_list).unwrap()[0];
+    assert_eq!((listed.get("id").and_then(Value::as_str), listed.get("executor").and_then(Value::as_str), listed.get("execution_epoch")), (Some(id.as_str()), Some("host:view"), Some(&Value::Int(2))), "and the next checkpoint says so");
+
+    // The second claim: the intent moves again, under the same id.
+    let req = request(&k, "host:claim:2", "host:other", 1);
+    comp.hand_off(&mut k, req).unwrap();
+    let i = &k.intents[&id];
+    assert_eq!((i.executor_id.as_str(), i.execution_epoch, i.status, i.progress), ("host:other", 3, IntentStatus::Running, 400));
+    assert_eq!(k.intents.len(), 1, "no second intent stands in for it");
+
+    // A late report from either earlier executor is fenced and changes nothing (I-14).
+    let before = k.state_hash();
+    for (n, (executor, epoch)) in [(DEFAULT_EXECUTOR, 1u64), ("host:view", 2)].into_iter().enumerate() {
+        let err = k.apply_outcome_from(report(&id, &format!("late:{n}")), executor, epoch).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotAuthorised, "{executor} at epoch {epoch} is fenced");
+    }
+    assert_eq!(k.apply_outcome_from(report(&id, "late:name"), "host:view", 3).unwrap_err().code, ErrorCode::NotAuthorised, "the current epoch under another executor's name is refused too");
+    assert_eq!(k.state_hash(), before, "a fenced report changes nothing");
+    assert_eq!(k.intents[&id].status, IntentStatus::Running);
+    assert_eq!(k.event_log.iter().filter(|e| e.event_type == "outcome.rejected" && e.reason_code == "STALE_EPOCH" && e.correlation_id == id).count(), 3, "each refusal is recorded");
+    assert!(!k.at_safe_point("agent:a"), "the intent is still open");
+
+    // The executor that holds the actor reports the outcome, once.
+    assert!(k.apply_outcome_from(report(&id, "done:1"), "host:other", 3).unwrap());
+    assert!(!k.apply_outcome_from(report(&id, "done:1"), "host:other", 3).unwrap(), "a duplicate delivery applies nothing");
+    assert_eq!(k.intents[&id].status, IntentStatus::Committed);
+    assert_eq!(k.plans["agent:a"].next_step, 1, "the plan moved on by one step, once");
+
+    // The release: the actor is at a safe point and goes back to the abstract executor.
+    assert!(k.at_safe_point("agent:a"));
+    let req = request(&k, "host:release:1", DEFAULT_EXECUTOR, 1);
+    assert_eq!(comp.hand_off(&mut k, req).unwrap().authority_revision.as_deref(), Some("epoch:4"));
+    k.step(2, 10).unwrap();
+    let next = k.take_dispatched();
+    assert_eq!(next.iter().map(|i| (i.action_type.as_str(), i.executor_id.as_str(), i.execution_epoch)).collect::<Vec<_>>(), vec![("action:finish", DEFAULT_EXECUTOR, 4)], "and its next intent carries the released lease");
+}
+
+/// The report that names no executor is the word of the intent's executor of record (the world's receipt through the
+/// contract, `DecisionCollector::apply_outcome`): after a hand-over that is the executor holding the actor, so the
+/// report is taken, where the intent used to stay with the fenced executor for good and no report could close it.
+#[test]
+fn after_a_hand_over_the_intents_own_report_closes_it() {
+    let (mut k, id) = working();
+    let mut comp = Composition::new("sess:h", &Slots { clock: "host:clock".into(), agency: Some("animus:handoff".into()), ..Slots::default() }, &[&k]).unwrap();
+    let req = request(&k, "host:claim:1", "host:view", 1);
+    comp.hand_off(&mut k, req).unwrap();
+    let mut receipt = Receipt::new(&id, Status::Completed);
+    receipt.event_refs = vec!["world:event:9".into()];
+    nexus::DecisionCollector::apply_outcome(&mut k, &receipt).unwrap();
+    assert_eq!(k.intents[&id].status, IntentStatus::Committed);
+    assert!(k.at_safe_point("agent:a"));
+    assert!(!k.event_log.iter().any(|e| e.event_type == "outcome.rejected"));
+}

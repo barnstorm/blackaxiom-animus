@@ -4729,6 +4729,13 @@ impl nexus::ActivityHandoff for AnimusKernel {
     /// granted epoch is the next one; then the old lease is revoked and the new one granted at that epoch. Any
     /// refusal leaves the prior executor's lease as it was. The actor's intents from here carry the new epoch,
     /// so a late result from the old executor is fenced when it comes (I-14).
+    ///
+    /// An intent of the actor that is open at the hand-over goes with it (NEXUS §13: "Preserve the actor ID,
+    /// activity ID, action ID, elapsed logical time, progress, reservations, resource claims, causal references,
+    /// and operation ID"; spec 12.2 step 8: "Resume execution from the checkpoint"): it keeps its id, its state,
+    /// its progress and its reservations, and its executor and epoch of record become the new lease's. The new
+    /// executor reports its outcome; a report under an earlier executor or epoch is refused
+    /// (`apply_outcome_from`). The receipt lists the intents that moved under `intents`.
     fn hand_off(&mut self, req: &HandoffRequest) -> Result<nexus::Receipt> {
         self.agent(&req.actor_id)?;
         self.fidelity.validate_epoch(&req.actor_id, &req.from_executor, req.revoked_epoch)?;
@@ -4742,6 +4749,12 @@ impl nexus::ActivityHandoff for AnimusKernel {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the epoch after {} is {}, not {}", req.revoked_epoch, req.revoked_epoch + 1, req.granted_epoch)));
         }
         let lease = self.fidelity.grant_lease(&req.actor_id, &req.to_executor);
+        let mut moved: Vec<Value> = Vec::new();
+        for i in self.intents.values_mut().filter(|i| i.agent_id == req.actor_id && !i.status.is_terminal()) {
+            i.executor_id = lease.holder.clone();
+            i.execution_epoch = lease.epoch;
+            moved.push(i.intent_id.as_str().into());
+        }
         self.record_event(&req.actor_id, event::FIDELITY_CHANGED, &req.to_executor, "handoff");
         let mut r = nexus::Receipt::new(&req.operation_id, Status::Completed);
         r.authority_revision = Some(format!("epoch:{}", lease.epoch));
@@ -4752,6 +4765,7 @@ impl nexus::ActivityHandoff for AnimusKernel {
             ("revoked_epoch", (req.revoked_epoch as i64).into()),
             ("granted_epoch", (lease.epoch as i64).into()),
             ("resource_claims", Value::List(req.resource_claims.iter().map(|c| c.as_str().into()).collect())),
+            ("intents", Value::List(moved)),
         ]);
         Ok(r)
     }
