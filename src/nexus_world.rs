@@ -115,6 +115,11 @@ impl WorldProvider for NexusWorld {
         Ok((page.events, Some(page.next_cursor)))
     }
 
+    /// The world journal's frontier: its cursor and the revision of the world there (NEXUS §8 `get_frontier`).
+    fn head(&self) -> Option<(u64, String)> {
+        self.borrowed().get_frontier(nexus::journal::WORLD).ok().map(|f| (f.cursor, f.revision.0))
+    }
+
     fn query(&self, query: &Value) -> Result<Value> {
         self.query_as(query, &self.observer)
     }

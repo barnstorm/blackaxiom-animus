@@ -230,6 +230,11 @@ Tests: `tests/journal.rs`.
   answered is not made again after a load), and each actor's last goal evaluation (`goal_choices`, which the
   explanation of a later intent cites; out of the state hash). A host still takes the records with
   `take_decision_records` to write them beside a run for replay.
+- A replay answers from the records through `decision::RecordedProvider`, which stands for one provider at one
+  version (addendum A12: "Recorded results must match job identity, input context, and provider version"): the one
+  the host names (`RecordedProvider::with_version`) or the one all the ledger's records share (`new`). A record of
+  another version is refused (`REPLAY_MISMATCH`, naming both), and a ledger that mixes versions and names none
+  answers nothing.
 
 Tests: `tests/resume.rs` (`a_restored_kernel_continues_its_decision_journal_under_the_same_ids_and_sequences`),
 `tests/decision_profiles.rs` (`the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_before`),
@@ -270,7 +275,10 @@ Tests: `tests/provisional.rs`, `tests/addendum_01.rs`.
 - `outcome`: an executor's report on an intent (`intent_id`, `outcome_id`, `status`; a terminal one also
   `completion_tick` and `reason_code`; optionally `effects`, `event_refs`). With `executor_id` and
   `execution_epoch` the reporter is checked against the actor's lease, and one that does not hold it is
-  `AL_CONFLICT`. An unknown intent is `AL_NOT_FOUND`. The same outcome again changes nothing.
+  `AL_CONFLICT`. One that names nobody is taken as the word of the executor the intent went to; after a hand-over
+  moved the intent to a new lease it could be the fenced executor's, and is `AL_CONFLICT` (`outcome.rejected`,
+  `REPORTER_REQUIRED`), so the new executor names itself. An unknown intent is `AL_NOT_FOUND`. The same outcome
+  again changes nothing.
 - `interrupt`: urgent work (`agent_id`, `conflict_scope`, `cause`; specification 15, addendum A4.5). The actor's
   activities in the scope are suspended: an intent of theirs that no executor has taken is withdrawn, the executor of
   an interruptible one under way is asked to stop it, and an action under way whose definition is not interruptible
@@ -281,6 +289,20 @@ Tests: `tests/provisional.rs`, `tests/addendum_01.rs`.
 `al_step` puts each intent it dispatched on the outbound queue once, as an `intent` message in the fields of the
 intent envelope (specification 11.1) with its `executor_id`, and each stop asked of an executor once, as a `cancel`
 message (`intent_id`, `reason`); `al_poll` returns them in order.
+
+## Expected revisions (`src/kernel.rs`)
+
+A plan step's intent names, in `expected_revisions`, the revision of every world a fact of its binding or its
+preconditions came from, by the world's instance id, as the kernel last read that world to its head
+(`WorldProvider::head`, or the frontier of the journal page through the contract) and perceived all of it
+(specification 4.3: "Include expected revisions in commands"; 11.1). The world compares its own revision and refuses
+a stale command with `REVISION_CONFLICT`, changing nothing (EDICT does). The intent the composition submits carries
+the same map. A refusal with that code is not a refusal of the step: it does not cool down and the plan stands; the
+actor re-reads the world, the step's binding is checked against what it then believes, and the step goes out again
+under the new revision, or the actor replans when the binding no longer holds (specification 18: "Refresh facts and
+revalidate"). While events the kernel read from a world are still carried for want of room, the revision waits
+(`pending_revisions`), and so does a step resting on that world's facts. A step resting on nothing a world said names
+no revision. Both maps are saved in the snapshot. Tests: `tests/expected_revisions.rs`.
 
 The ABI has no message that carries content: a host that uses only the C ABI cannot give the kernel goals or
 actions.

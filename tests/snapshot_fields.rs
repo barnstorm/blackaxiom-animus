@@ -163,6 +163,12 @@ impl WorldProvider for Feed {
         let f = self.0.lock().unwrap();
         Ok(f.events.iter().filter(|e| e.sequence > after_cursor).take(limit).cloned().collect())
     }
+    /// The feed's head and its revision there, which an intent grounded on its facts names (spec 4.3).
+    fn head(&self) -> Option<(u64, String)> {
+        let f = self.0.lock().unwrap();
+        let head = f.events.back().map_or(f.cursor, |e| e.sequence.max(f.cursor));
+        Some((head, format!("r{head}")))
+    }
     fn query(&self, _query: &Value) -> Result<Value> {
         Ok(Value::Null)
     }

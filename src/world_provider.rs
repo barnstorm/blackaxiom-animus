@@ -184,6 +184,13 @@ pub trait WorldProvider {
     fn poll_page(&self, after_cursor: u64, limit: usize) -> Result<(Vec<Event>, Option<u64>)> {
         Ok((self.poll_events(after_cursor, limit)?, None))
     }
+    /// The head of the provider's event stream and the revision of its state there (spec 6.1: "snapshot ... revision,
+    /// event cursor"), or `None` for a provider that gives no revision. A kernel that has read and perceived the
+    /// stream up to that cursor names that revision in the intents it grounds on this provider's facts (spec 4.3:
+    /// "Include expected revisions in commands"; 11.1 `expected_revisions`).
+    fn head(&self) -> Option<(u64, String)> {
+        None
+    }
     fn query(&self, query: &Value) -> Result<Value>;
     /// Puts `query` to the world on an actor's behalf, under that actor's observer (spec 14.3: "An agent discovers
     /// available affordances through its observations or authorized queries"; NEXUS §8: providers filter what an
@@ -623,6 +630,11 @@ impl WorldProvider for ReferenceGraphWorld {
             return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("provider {} unavailable", self.id)));
         }
         Ok(self.events.iter().filter(|e| e.sequence > after_cursor).take(limit).cloned().collect())
+    }
+
+    /// The last event's sequence and the revision the snapshot names (`r<n>`).
+    fn head(&self) -> Option<(u64, String)> {
+        (!self.unavailable).then(|| (self.events.last().map_or(0, |e| e.sequence), format!("r{}", self.revision)))
     }
 
     fn query(&self, query: &Value) -> Result<Value> {

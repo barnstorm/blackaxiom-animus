@@ -445,6 +445,8 @@ struct DeferredEvent {
 struct CycleState {
     tick: Tick,
     provider_cursors: BTreeMap<String, u64>,
+    provider_revisions: BTreeMap<String, String>,
+    pending_revisions: BTreeMap<String, String>,
     failed_providers: BTreeSet<String>,
     agents: BTreeMap<String, AgentRecord>,
     beliefs: BTreeMap<String, BeliefStore>,
@@ -506,7 +508,7 @@ struct CycleState {
 macro_rules! cycle_fields {
     ($apply:ident($source:ident, $target:ident)) => {
         $apply!($source, $target:
-            tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
+            tick, provider_cursors, provider_revisions, pending_revisions, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
             intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
             observation_proposals, cancel_requests, applied_outcomes, handed_over, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
@@ -578,6 +580,8 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("providers", "host"),
     ("decision_point", "host"),
     ("provider_cursors", "snapshot:/state/provider_cursors"),
+    ("provider_revisions", "snapshot:/provider_revisions"),
+    ("pending_revisions", "snapshot:/pending_revisions"),
     ("failed_providers", "rebuilt"),
     ("executors", "host"),
     ("modules", "host"),
@@ -675,6 +679,16 @@ pub struct AnimusKernel {
     /// host sets it again after a restore.
     decision_point: Option<Box<dyn crate::decision::DecisionPoint>>,
     provider_cursors: BTreeMap<String, u64>,
+    /// The revision of each world, by its instance id, at the head of its journal when the kernel last read and
+    /// perceived the journal that far (spec 6.1 snapshot: "revision, event cursor"): what its actors' beliefs from
+    /// that world were grounded on. A plan step carries it in `expected_revisions` for every world a fact of its
+    /// binding or preconditions came from, so the world refuses the step (`RevisionConflict`) if it has moved since
+    /// (spec 4.3: "Include expected revisions in commands"). Saved in the snapshot (`/provider_revisions`).
+    provider_revisions: BTreeMap<String, String>,
+    /// A world's revision at a head the kernel has read to while events it read are still carried for want of room
+    /// (spec 13): its actors' beliefs do not yet hold what the world held there. It becomes the world's entry in
+    /// `provider_revisions` once the carried events are perceived. Saved in the snapshot (`/pending_revisions`).
+    pending_revisions: BTreeMap<String, String>,
     failed_providers: BTreeSet<String>,
     executors: BTreeSet<String>,
     modules: Vec<Box<dyn KernelModule>>,
@@ -862,6 +876,8 @@ impl AnimusKernel {
             authority_map: BTreeMap::new(),
             providers: BTreeMap::new(),
             provider_cursors: BTreeMap::new(),
+            provider_revisions: BTreeMap::new(),
+            pending_revisions: BTreeMap::new(),
             contract_families: BTreeSet::new(),
             offered: Vec::new(),
             offered_ids: BTreeMap::new(),
@@ -3861,6 +3877,7 @@ impl AnimusKernel {
         self.deferred_events.clear();
         self.provider_cursors.insert("nexus".into(), snapshot.cursor);
         self.resynchronize(&source, cursor, snapshot.cursor, &[], &snapshot, tick);
+        self.note_revision(&source, snapshot.cursor, Some((frontier.cursor, frontier.revision.0.clone())));
         Ok(())
     }
 
@@ -4118,8 +4135,13 @@ impl AnimusKernel {
                 }
                 Err(_) => {
                     // V-017: Provider failure isolated; independent agents/providers continue.
-                    self.failed_providers.insert(pid);
+                    self.failed_providers.insert(pid.clone());
                 }
+            }
+            if !self.failed_providers.contains(&pid) {
+                let read_to = self.provider_cursors.get(&pid).copied().unwrap_or(0);
+                let head = self.providers.get(&pid).and_then(|p| p.head());
+                self.note_revision(&pid, read_to, head);
             }
         }
 
@@ -4683,6 +4705,19 @@ impl AnimusKernel {
         if self.activities.values().any(|a| a.subject_id == aid && a.goal_refs.iter().any(|g| g == goal_id) && matches!(a.status, ActivityStatus::Suspending | ActivityStatus::Suspended)) {
             return None;
         }
+        // The revisions of the worlds the step's facts came from, as the kernel last read them (spec 4.3, 11.1): the
+        // world refuses the step if it has moved since, and the actor re-reads and revalidates (BA-CAR-001 AN-02.T3).
+        // While events the kernel read from such a world are still carried, the actor's beliefs are behind them: the
+        // step waits for them, as it waits for its window, and the actor decides again at the next tick.
+        let expected_revisions = match self.expected_revisions_for(aid, actions, step) {
+            Ok(expected) => expected,
+            Err(_) => {
+                if let Some(a) = self.agents.get_mut(aid) {
+                    a.next_decision_tick = a.next_decision_tick.min(now + 1);
+                }
+                return None;
+            }
+        };
         let epoch = self.fidelity.leases.current(aid).map_or(1, |l| l.epoch);
         // The limit on outstanding requests holds new work back before anything is reserved for it (spec 18).
         if self.cfg.deployment_mode != DeploymentMode::Observation && self.outstanding() >= self.cfg.max_outstanding_requests {
@@ -4712,7 +4747,7 @@ impl AnimusKernel {
             parameters,
             requested_tick: now,
             deadline_tick,
-            expected_revisions: BTreeMap::new(),
+            expected_revisions,
             idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
             execution_epoch: epoch,
             status: IntentStatus::Proposed,
@@ -4816,14 +4851,12 @@ impl AnimusKernel {
 
     /// The basis of a grounded plan step for an agent: the goal, its terms, and the cited beliefs that the
     /// step's target and preconditions rest on.
-    fn basis_of(&self, agent_id: &str, step: &str) -> Value {
-        let empty = BeliefStore::default();
-        let bs = self.beliefs.get(agent_id).unwrap_or(&empty);
+    /// The facts a grounded step rests on (spec 10.2, 10.3): for each bound parameter its target's believed fact and
+    /// the binding's other conditions, and the action's preconditions with the binding put in.
+    fn step_fact_keys(actions: &[AgentActionDef], step: &str) -> Vec<String> {
         let (action_id, params) = crate::motivation::split_grounded(step);
-        let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
-        let choice = self.goal_choices.get(agent_id).and_then(|c| c.iter().find(|b| b.goal_id == goal_id));
         let mut keys: Vec<String> = Vec::new();
-        if let Some(def) = self.actions.iter().find(|a| a.id == action_id) {
+        if let Some(def) = actions.iter().find(|a| a.id == action_id) {
             let subst = |text: &str| {
                 params.as_map().map_or(text.to_string(), |m| m.iter().fold(text.to_string(), |acc, (n, v)| acc.replace(&format!("{{{n}}}"), v.as_str().unwrap_or(""))))
             };
@@ -4837,6 +4870,68 @@ impl AnimusKernel {
         }
         keys.sort();
         keys.dedup();
+        keys
+    }
+
+    /// Records the revision `head` names for `world` when the kernel has read its journal to that head (`read_to`)
+    /// and perceived all of it, so its actors' beliefs from that world are what the world held at that revision.
+    /// A read that stopped short leaves the revision the kernel last reached: an intent grounded meanwhile names that
+    /// one, and the world refuses it if it has moved since. While events read are still carried for want of room,
+    /// the head's revision waits (`pending_revisions`) until they are perceived (`promote_revisions`).
+    fn note_revision(&mut self, world: &str, read_to: u64, head: Option<(u64, String)>) {
+        if let Some((head_cursor, revision)) = head {
+            if read_to >= head_cursor {
+                if self.deferred_events.is_empty() {
+                    self.pending_revisions.remove(world);
+                    self.provider_revisions.insert(world.to_string(), revision);
+                    self.promote_revisions();
+                } else {
+                    self.pending_revisions.insert(world.to_string(), revision);
+                }
+            }
+        }
+    }
+
+    /// Once no read event is carried any longer, the revisions that waited for them are what the beliefs hold.
+    fn promote_revisions(&mut self) {
+        if self.deferred_events.is_empty() && !self.pending_revisions.is_empty() {
+            let pending = std::mem::take(&mut self.pending_revisions);
+            self.provider_revisions.extend(pending);
+        }
+    }
+
+    /// The revisions a step's intent expects (spec 4.3: "Include expected revisions in commands"; 11.1
+    /// `expected_revisions`): for each world a fact the step rests on came from (a belief's source: the world, its
+    /// snapshot or a query to it), the revision the kernel last read that world at, keyed by the world's instance id
+    /// as `nexus::Intent` keys it. A step that rests on nothing a world said expects nothing. `Err` names a world the
+    /// step rests on whose read events are still carried (`pending_revisions`): the actor's beliefs are behind what
+    /// the kernel read, and no revision it could name is the one they hold.
+    fn expected_revisions_for(&self, agent_id: &str, actions: &[AgentActionDef], step: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+        let mut expected = BTreeMap::new();
+        let Some(bs) = self.beliefs.get(agent_id) else { return Ok(expected) };
+        for key in Self::step_fact_keys(actions, step) {
+            let Some((subject, predicate)) = crate::content::split_fact(&key) else { continue };
+            let Some(belief) = bs.beliefs.get(&(subject.to_string(), predicate.to_string())) else { continue };
+            for source in &belief.sources {
+                let world = source.strip_prefix("snapshot:").or_else(|| source.strip_prefix("query:")).unwrap_or(source);
+                if self.pending_revisions.contains_key(world) {
+                    return Err(world.to_string());
+                }
+                if let Some(revision) = self.provider_revisions.get(world) {
+                    expected.insert(world.to_string(), revision.clone());
+                }
+            }
+        }
+        Ok(expected)
+    }
+
+    fn basis_of(&self, agent_id: &str, step: &str) -> Value {
+        let empty = BeliefStore::default();
+        let bs = self.beliefs.get(agent_id).unwrap_or(&empty);
+        let (action_id, params) = crate::motivation::split_grounded(step);
+        let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
+        let choice = self.goal_choices.get(agent_id).and_then(|c| c.iter().find(|b| b.goal_id == goal_id));
+        let keys = Self::step_fact_keys(&self.actions, step);
         Value::map([
             ("agent", agent_id.into()),
             ("action", action_id.as_str().into()),
@@ -5062,7 +5157,13 @@ impl AnimusKernel {
         // says it), are a failed outcome for the step (spec 10.3: replan after an invalid action; spec 13: action
         // completion is a decision event): the step cools down, so the plan is made again without it and the actor
         // tries something else instead of sending what the owner refused on every tick.
-        if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) {
+        // A refusal because the world moved since the step was grounded (`REVISION_CONFLICT`) is not a refusal of the
+        // step: the actor re-reads the facts and revalidates the step before it goes out again, and replans only
+        // when the step no longer holds (spec 4.3: "On a conflict ... Re-read the necessary facts. Revalidate the
+        // action. Replan only when necessary"; 18: "Revision conflict | Refresh facts and revalidate"). It does not
+        // cool down, and the plan stands; `dispatch_step` checks the binding against what the actor then believes.
+        let revision_conflict = outcome.reason_code == ErrorCode::RevisionConflict.as_str();
+        if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) && !revision_conflict {
             let action_id = crate::motivation::split_grounded(step.as_deref().unwrap_or("")).0;
             let ticks = self.action_failure_cooldowns.get(&action_id).copied().unwrap_or(self.cfg.failure_cooldown_ticks);
             if let Some(step) = step.filter(|_| ticks > 0) {
@@ -5100,7 +5201,7 @@ impl AnimusKernel {
                     a.location = Some(loc.into());
                 }
             }
-        } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) {
+        } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) && !revision_conflict {
             if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
                 plan.valid = false;
             }
@@ -5380,6 +5481,13 @@ impl AnimusKernel {
             // are any.
             if !self.handed_over.is_empty() {
                 m.insert("handed_over".into(), Value::List(self.handed_over.iter().map(|s| s.as_str().into()).collect()));
+            }
+            // The revision each world was read at: written when there are any.
+            if !self.provider_revisions.is_empty() {
+                m.insert("provider_revisions".into(), Value::Map(self.provider_revisions.iter().map(|(w, r)| (w.clone(), r.as_str().into())).collect()));
+            }
+            if !self.pending_revisions.is_empty() {
+                m.insert("pending_revisions".into(), Value::Map(self.pending_revisions.iter().map(|(w, r)| (w.clone(), r.as_str().into())).collect()));
             }
             // Cancellations asked of executors and not yet taken: written when there are any.
             if !self.cancel_requests.is_empty() {
@@ -5698,6 +5806,8 @@ struct Restored {
     provider_cursors: Option<BTreeMap<String, u64>>,
     applied_outcomes: BTreeSet<String>,
     handed_over: BTreeSet<String>,
+    provider_revisions: BTreeMap<String, String>,
+    pending_revisions: BTreeMap<String, String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
     failure_cooldowns: BTreeMap<(String, String), Tick>,
@@ -5967,6 +6077,21 @@ impl Restored {
                 None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("handed_over names no intent the snapshot holds: {}", json::encode(&x)))),
             };
         }
+        // The revision each world was read at, and the ones waiting for carried events (spec 4.3): a map of revisions,
+        // each a string, or the snapshot is refused.
+        let revisions = |key: &str| -> Result<BTreeMap<String, String>> {
+            let mut out = BTreeMap::new();
+            if let Some(v) = body.get(key) {
+                let m = v.as_map().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{key} is a map")))?;
+                for (world, rev) in m {
+                    let rev = rev.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{key}: the revision of {world} is a string")))?;
+                    out.insert(world.clone(), rev.to_string());
+                }
+            }
+            Ok(out)
+        };
+        let provider_revisions = revisions("provider_revisions")?;
+        let pending_revisions = revisions("pending_revisions")?;
         // What the kernel answered through the contract (NEXUS §9): a replayed operation id is answered from its
         // receipt and nothing is dispatched twice. A snapshot from before kept none.
         let mut nexus_receipts = BTreeMap::new();
@@ -6021,6 +6146,8 @@ impl Restored {
             provider_cursors,
             applied_outcomes,
             handed_over,
+            provider_revisions,
+            pending_revisions,
             journal_closed,
             provisional_tx,
             failure_cooldowns,
@@ -6068,6 +6195,8 @@ impl Restored {
             provider_cursors,
             applied_outcomes,
             handed_over,
+            provider_revisions,
+            pending_revisions,
             journal_closed,
             provisional_tx,
             failure_cooldowns,
@@ -6133,6 +6262,8 @@ impl Restored {
         k.next_activity_seq = next_activity_seq;
         k.applied_outcomes = applied_outcomes;
         k.handed_over = handed_over;
+        k.provider_revisions = provider_revisions;
+        k.pending_revisions = pending_revisions;
         k.journal_closed = journal_closed;
         if let Some(cursors) = provider_cursors {
             k.provider_cursors = cursors;
@@ -6441,6 +6572,7 @@ impl nexus::DecisionCollector for AnimusKernel {
                     Ok(page) => {
                         self.perceive_bounded(page.events, tick, None);
                         self.provider_cursors.insert("nexus".into(), page.next_cursor);
+                        self.note_revision(&source, page.next_cursor, Some((page.frontier.cursor, page.frontier.revision.0)));
                     }
                     // The world's history after the cursor is gone, or the cursor is past its head (NEXUS §8, §10, §20):
                     // resynchronize the scope from the world's facts at its frontier, as a detected gap is from a
@@ -6487,7 +6619,8 @@ impl nexus::DecisionCollector for AnimusKernel {
                 // Effective at the boundary this collection is for (addendum A11: the next permitted boundary), not at the
                 // tick a catch-up cycle planned it: the world refuses an intent whose effective tick is not after its own.
                 effective_tick: Some(tick),
-                expected_revisions: Default::default(),
+                // The revisions the step was grounded on (spec 4.3): the world compares its own and refuses a stale one.
+                expected_revisions: i.expected_revisions,
                 execution_epoch: Some(i.execution_epoch),
                 parameters: i.parameters,
             })
@@ -6734,6 +6867,7 @@ impl AnimusKernel {
             }
             self.perceive_with(ev, observed);
         }
+        self.promote_revisions();
     }
 
     /// How many committed world events wait for the next collection, not yet perceived (spec 13).
