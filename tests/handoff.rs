@@ -295,3 +295,63 @@ fn an_outcome_names_its_executor_and_epoch_and_a_fenced_one_is_refused() {
     assert_eq!(k.intents[&id].status, IntentStatus::Committed);
     assert_eq!(k.plans["agent:a"].next_step, 1);
 }
+
+/// BA-CAR-001 AN-10.T3, "Stale executor outcomes are rejected"; spec 12.2, "Reject stale executor commands with an old
+/// epoch"; I-14, "Revoked epoch cannot commit effects". An outcome message of spec 11.2 names no executor. Before a
+/// hand-over it can only be the word of the executor the intent went to, and it is taken as before. After a hand-over
+/// moved the intent to a new lease, an unnamed report could be the fenced executor's: through the C ABI it is refused
+/// (`AL_CONFLICT`, `NotAuthorised`) with one `outcome.rejected` (`REPORTER_REQUIRED`) and the state hash unchanged,
+/// also after a save and restore, while the new executor's report under its own name and epoch is applied once and
+/// the world's receipt (`DecisionCollector::apply_outcome`) stays the authority's.
+#[test]
+fn after_a_hand_over_an_outcome_that_names_no_executor_is_refused() {
+    use animus::abi::{al_receive, AlInstance, AlView, AL_CONFLICT, AL_OK};
+    let send = |inst: &mut AlInstance, message: &Value| -> i32 {
+        let mut m = message.as_map().cloned().unwrap();
+        m.insert("type".into(), "outcome".into());
+        let text = nexus::json::encode(&Value::Map(m));
+        unsafe { al_receive(inst as *mut AlInstance, AlView { data: text.as_ptr(), len: text.len() }) }
+    };
+
+    // No hand-over: the unnamed report is the word of the executor the intent went to.
+    let (k, id) = working();
+    let mut plain = AlInstance { kernel: k, outbox: Default::default() };
+    assert_eq!(send(&mut plain, &report(&id, "plain:1").to_value()), AL_OK);
+    assert_eq!(plain.kernel.intents[&id].status, IntentStatus::Committed);
+
+    let (k, id) = working();
+    let mut inst = AlInstance { kernel: k, outbox: Default::default() };
+    let mut comp = Composition::new("sess:h", &Slots { clock: "host:clock".into(), agency: Some("animus:handoff".into()), ..Slots::default() }, &[&inst.kernel]).unwrap();
+    let req = request(&inst.kernel, "host:claim:1", "host:view", 1);
+    comp.hand_off(&mut inst.kernel, req).unwrap();
+
+    // The fenced executor's report as spec 11.2 shapes it, naming nobody: refused, nothing changes.
+    let before = inst.kernel.state_hash();
+    assert_eq!(send(&mut inst, &report(&id, "late:anon").to_value()), AL_CONFLICT);
+    assert_eq!(inst.kernel.apply_outcome(report(&id, "late:anon:2")).unwrap_err().code, ErrorCode::NotAuthorised, "the same through the kernel's own call");
+    assert_eq!(inst.kernel.state_hash(), before, "an unattributed report changes nothing");
+    assert_eq!(inst.kernel.intents[&id].status, IntentStatus::Running);
+    assert_eq!(inst.kernel.plans["agent:a"].next_step, 0);
+    let refusals = |k: &AnimusKernel| k.event_log.iter().filter(|e| e.event_type == "outcome.rejected" && e.reason_code == "REPORTER_REQUIRED" && e.correlation_id == id).count();
+    assert_eq!(refusals(&inst.kernel), 2, "each refusal is recorded");
+
+    // The marker survives a save: a restored kernel refuses the same report.
+    let snap = inst.kernel.export_snapshot();
+    let (mut restored, _) = working();
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.apply_outcome(report(&id, "late:anon:3")).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(restored.state_hash(), before);
+
+    // The executor that holds the actor reports under its own name and epoch: applied once.
+    let named = report(&id, "done:1").to_value_from("host:view", 2);
+    assert_eq!(send(&mut inst, &named), AL_OK);
+    assert_eq!(send(&mut inst, &named), AL_OK, "a duplicate is answered and applies nothing");
+    assert_eq!(inst.kernel.intents[&id].status, IntentStatus::Committed);
+    assert_eq!(inst.kernel.plans["agent:a"].next_step, 1, "the plan moved on by one step, once");
+
+    // The world's receipt through the contract is the authority's word, named or not.
+    let mut receipt = Receipt::new(&id, Status::Completed);
+    receipt.event_refs = vec!["world:event:1".into()];
+    nexus::DecisionCollector::apply_outcome(&mut restored, &receipt).unwrap();
+    assert_eq!(restored.intents[&id].status, IntentStatus::Committed);
+}

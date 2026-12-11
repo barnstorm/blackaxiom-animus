@@ -460,6 +460,7 @@ struct CycleState {
     observation_proposals: Vec<ActionIntent>,
     cancel_requests: BTreeMap<String, String>,
     applied_outcomes: BTreeSet<String>,
+    handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     observation_queue: VecDeque<Observation>,
     deferred_events: VecDeque<DeferredEvent>,
@@ -507,7 +508,7 @@ macro_rules! cycle_fields {
         $apply!($source, $target:
             tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
             intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
-            observation_proposals, cancel_requests, applied_outcomes, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
+            observation_proposals, cancel_requests, applied_outcomes, handed_over, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
             contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
@@ -607,6 +608,7 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("observation_proposals", "snapshot:/observation_proposals"),
     ("cancel_requests", "snapshot:/cancel_requests"),
     ("applied_outcomes", "snapshot:/applied_outcomes"),
+    ("handed_over", "snapshot:/handed_over"),
     ("journal_closed", "snapshot:/journal_closed"),
     ("observation_queue", "snapshot:/observation_queue"),
     ("deferred_events", "snapshot:/deferred_events"),
@@ -735,6 +737,11 @@ pub struct AnimusKernel {
     pub cancel_requests: BTreeMap<String, String>,
     /// Deduplication set of applied terminal outcome IDs (V-009).
     applied_outcomes: BTreeSet<String>,
+    /// The open intents a hand-over moved to a new lease (`hand_off`), until the journal lets them go: an outcome for
+    /// one must name the executor that reports it and its epoch (`apply_outcome_from`), since one that names nobody
+    /// may be the fenced executor's (spec 12.2: "Reject stale executor commands with an old epoch"; I-14). Saved in
+    /// the snapshot (`/handed_over`).
+    handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     /// Bounded observation inbox for backpressure testing (V-021).
     observation_queue: VecDeque<Observation>,
@@ -891,6 +898,7 @@ impl AnimusKernel {
             observation_proposals: Vec::new(),
             cancel_requests: BTreeMap::new(),
             applied_outcomes: BTreeSet::new(),
+            handed_over: BTreeSet::new(),
             journal_closed: BTreeMap::new(),
             observation_queue: VecDeque::new(),
             deferred_events: VecDeque::new(),
@@ -2835,6 +2843,7 @@ impl AnimusKernel {
             }
             self.intents.remove(&id);
             self.applied_outcomes.remove(&outcome_id);
+            self.handed_over.remove(&id);
             self.nexus_receipts.remove(&id);
             self.intent_steps.remove(&id);
             self.intent_basis.remove(&id);
@@ -4943,13 +4952,35 @@ impl AnimusKernel {
         Ok(id)
     }
 
-    /// Applies an authoritative terminal outcome idempotently (V-009). Returns `Ok(true)` if applied, `Ok(false)` if
-    /// already applied (duplicate delivery ignored).
+    /// Applies a terminal outcome an executor reports without naming itself (the outcome of spec 11.2), idempotently
+    /// (V-009). Returns `Ok(true)` if applied, `Ok(false)` if already applied (duplicate delivery ignored).
     ///
-    /// An outcome is the word of the intent's executor of record, which a hand-over moves to the new lease (the world's
-    /// receipt through the contract is such a report); `apply_outcome_from` takes one an executor reports under its
-    /// own name.
+    /// An outcome that names nobody is taken as the word of the executor the intent went to, and is fenced as that
+    /// executor's report would be. After a hand-over moved the intent to a new lease it could be the fenced executor's
+    /// as well as the new one's, so it is refused with `NotAuthorised`, one `outcome.rejected` event
+    /// (`REPORTER_REQUIRED`) and no other change; the executor that holds the actor reports under its own name and
+    /// epoch (`apply_outcome_from`) (spec 12.2: "Reject stale executor commands with an old epoch"; I-14: "Revoked
+    /// epoch cannot commit effects"; BA-CAR-001 AN-10.T3). A world's receipt through the contract is the authority's
+    /// word, not an executor's, and is applied by `DecisionCollector::apply_outcome`.
     pub fn apply_outcome(&mut self, outcome: ActionOutcome) -> Result<bool> {
+        if self.applied_outcomes.contains(&outcome.outcome_id) {
+            return Ok(false);
+        }
+        if self.handed_over.contains(&outcome.intent_id) {
+            let agent_id = self.intents.get(&outcome.intent_id).map(|i| i.agent_id.clone()).unwrap_or_default();
+            self.record_event(&agent_id, event::OUTCOME_REJECTED, &outcome.intent_id, "REPORTER_REQUIRED");
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("intent {} was handed over: its outcome must name the executor that reports it and its epoch", outcome.intent_id),
+            ));
+        }
+        self.apply_outcome_of_record(outcome)
+    }
+
+    /// Applies an outcome as the word of the intent's executor of record: the authority's answer (a world's receipt
+    /// through the contract, a provider's status at reconciliation) or an unnamed executor report `apply_outcome`
+    /// admitted.
+    fn apply_outcome_of_record(&mut self, outcome: ActionOutcome) -> Result<bool> {
         let Some(intent) = self.intents.get(&outcome.intent_id) else { return self.apply_outcome_unchecked(outcome) };
         let (executor_id, execution_epoch) = (intent.executor_id.clone(), intent.execution_epoch);
         self.apply_outcome_from(outcome, &executor_id, execution_epoch)
@@ -5117,7 +5148,7 @@ impl AnimusKernel {
             _ => IntentStatus::Reconciling,
         };
         if final_status.is_terminal() {
-            self.apply_outcome(ActionOutcome {
+            self.apply_outcome_of_record(ActionOutcome {
                 intent_id: intent_id.into(),
                 outcome_id: format!("reconciled:{idemp}"),
                 status: final_status,
@@ -5344,6 +5375,11 @@ impl AnimusKernel {
             // Proposals an Observation deployment emitted and the host has not taken (V-003): written when there are any.
             if !self.observation_proposals.is_empty() {
                 m.insert("observation_proposals".into(), Value::List(self.observation_proposals.iter().map(ActionIntent::to_value).collect()));
+            }
+            // The open intents a hand-over moved to a new lease, whose outcome must name its reporter: written when there
+            // are any.
+            if !self.handed_over.is_empty() {
+                m.insert("handed_over".into(), Value::List(self.handed_over.iter().map(|s| s.as_str().into()).collect()));
             }
             // Cancellations asked of executors and not yet taken: written when there are any.
             if !self.cancel_requests.is_empty() {
@@ -5661,6 +5697,7 @@ struct Restored {
     /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
     provider_cursors: Option<BTreeMap<String, u64>>,
     applied_outcomes: BTreeSet<String>,
+    handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
     failure_cooldowns: BTreeMap<(String, String), Tick>,
@@ -5922,6 +5959,14 @@ impl Restored {
         // holds, whatever a damaged snapshot says.
         let highest = intents.keys().filter_map(|id| id.strip_prefix("intent.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
         next_intent_seq = next_intent_seq.max(highest.saturating_add(1));
+        // The open intents a hand-over moved: each names an intent the snapshot holds, or the snapshot is refused.
+        let mut handed_over: BTreeSet<String> = BTreeSet::new();
+        for x in list_of(body, "handed_over") {
+            match x.as_str().filter(|id| intents.contains_key(*id)) {
+                Some(id) => handed_over.insert(id.to_string()),
+                None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("handed_over names no intent the snapshot holds: {}", json::encode(&x)))),
+            };
+        }
         // What the kernel answered through the contract (NEXUS §9): a replayed operation id is answered from its
         // receipt and nothing is dispatched twice. A snapshot from before kept none.
         let mut nexus_receipts = BTreeMap::new();
@@ -5975,6 +6020,7 @@ impl Restored {
             intents,
             provider_cursors,
             applied_outcomes,
+            handed_over,
             journal_closed,
             provisional_tx,
             failure_cooldowns,
@@ -6021,6 +6067,7 @@ impl Restored {
             intents,
             provider_cursors,
             applied_outcomes,
+            handed_over,
             journal_closed,
             provisional_tx,
             failure_cooldowns,
@@ -6085,6 +6132,7 @@ impl Restored {
         k.next_sched_token = next_sched_token;
         k.next_activity_seq = next_activity_seq;
         k.applied_outcomes = applied_outcomes;
+        k.handed_over = handed_over;
         k.journal_closed = journal_closed;
         if let Some(cursors) = provider_cursors {
             k.provider_cursors = cursors;
@@ -6514,8 +6562,7 @@ impl nexus::DecisionCollector for AnimusKernel {
             Status::Cancelled => IntentStatus::Cancelled,
             _ => return Ok(()),
         };
-        AnimusKernel::apply_outcome(
-            self,
+        self.apply_outcome_of_record(
             ActionOutcome {
                 intent_id: receipt.operation_id.clone(),
                 outcome_id: format!("{}:outcome", receipt.operation_id),
@@ -6632,6 +6679,8 @@ impl nexus::ActivityHandoff for AnimusKernel {
             i.execution_epoch = lease.epoch;
             moved.push(i.intent_id.as_str().into());
         }
+        // From here an outcome for a moved intent must say who reports it (`apply_outcome`).
+        self.handed_over.extend(moved.iter().filter_map(Value::as_str).map(str::to_string));
         self.record_event(&req.actor_id, event::FIDELITY_CHANGED, &req.to_executor, "handoff");
         let mut r = nexus::Receipt::new(&req.operation_id, Status::Completed);
         r.authority_revision = Some(format!("epoch:{}", lease.epoch));

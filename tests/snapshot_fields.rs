@@ -219,6 +219,14 @@ fn outcome(k: &mut AnimusKernel, intent_id: &str, committed: bool) {
         .unwrap();
 }
 
+/// The fixture's handed-over intent committed, reported by the executor that took it, under its own name and epoch
+/// (an outcome that names nobody is refused for a handed-over intent: AN-10.T3).
+fn hand_reported(k: &mut AnimusKernel) {
+    let epoch = k.fidelity.leases.current("agent:1").unwrap().epoch;
+    let done = ActionOutcome { intent_id: "intent:hand".into(), outcome_id: "outcome:intent:hand".into(), status: IntentStatus::Committed, completion_tick: k.tick(), effects: Value::Null, event_refs: vec![], reason_code: "OK".into() };
+    assert!(k.apply_outcome_from(done, "executor:hand", epoch).unwrap());
+}
+
 /// A kernel in which every persistent field holds something that is not its default.
 fn fixture() -> AnimusKernel {
     let mut k = foraging().instantiate().unwrap();
@@ -399,6 +407,22 @@ fn fixture() -> AnimusKernel {
     k.goal_receipt_order.push_back(goal_put);
     assert!(!k.decision_records().is_empty(), "the host's provider answered agent:5's goal stage and the ledger holds it");
     assert!(!k.goal_choices.is_empty(), "the actors' goal evaluations are kept");
+    // A hand-over at a barrier moves agent:1's open intent to a new lease (NEXUS 13), whose outcome must then name
+    // its reporter (AN-10.T3).
+    let lease = k.fidelity.leases.current("agent:1").unwrap().clone();
+    let handoff = nexus::HandoffRequest {
+        actor_id: "agent:1".into(),
+        operation_id: "fixture:handoff:1".into(),
+        from_executor: lease.holder.clone(),
+        to_executor: "executor:hand".into(),
+        revoked_epoch: lease.epoch,
+        granted_epoch: lease.epoch + 1,
+        checkpoint_version: 1,
+        checkpoint: nexus::ActivityHandoff::execution_checkpoint(&k, "agent:1").unwrap(),
+        resource_claims: Vec::new(),
+    };
+    let moved = nexus::ActivityHandoff::hand_off(&mut k, &handoff).unwrap();
+    assert!(moved.details.get("intents").and_then(Value::as_list).is_some_and(|l| l.contains(&"intent:hand".into())), "{:?}", moved.details);
     k
 }
 
@@ -511,7 +535,7 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     assert_eq!(c.state_hash(), k.state_hash(), "a counter is not part of the state");
     let saved_intents: BTreeSet<String> = c.intents.keys().cloned().collect();
     let saved_assignments: BTreeSet<String> = c.assignments.keys().cloned().collect();
-    outcome(&mut c, "intent:hand", true);
+    hand_reported(&mut c);
     c.update_assignment_status("assignment.3", AssignmentStatus::Revoked).unwrap();
     c.step(5, 100).unwrap();
     assert_eq!(c.intents["intent.1"].status, IntentStatus::Failed, "no new intent took intent.1's place");
@@ -530,7 +554,7 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     // The host registers its decision provider again, as it does after any load.
     r2.register_decision_provider("host:pick", Box::new(Pick)).unwrap();
     for x in [&mut k, &mut r2] {
-        outcome(x, "intent:hand", true);
+        hand_reported(x);
         x.update_assignment_status("assignment.3", AssignmentStatus::Revoked).unwrap();
     }
     for tick in [5, 7, 9] {
@@ -756,6 +780,10 @@ fn a_damaged_record_anywhere_is_refused_with_the_kernel_unchanged() {
             m.remove("policy");
         })),
         ("a cohort's policy is unknown", Box::new(|b| *at(b, "state/fidelity/cohorts/cohort:1/policy") = "averaged".into())),
+        // AN-10.T3: a handed-over intent's outcome must name its reporter; a marker for no intent, or one that is not
+        // a name, is not read as either.
+        ("a handed-over marker names no intent", Box::new(|b| *at(b, "handed_over/0") = "intent:nobody".into())),
+        ("a handed-over marker is a number", Box::new(|b| *at(b, "handed_over/0") = 4.into())),
     ];
     for (what, damage) in damages {
         let mut r = loaded();
