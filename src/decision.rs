@@ -540,8 +540,9 @@ pub fn job_id(agent_id: &str, tick: Tick, stage: DecisionStage) -> String {
 }
 
 /// Refusal when a recorded decision cannot answer a replayed request (addendum A12: "Recorded results must match
-/// job identity, input context, and provider version. Do not reuse results for different inputs"): either no record
-/// matches the request hash, or the record's metadata or result hash was tampered with.
+/// job identity, input context, and provider version. Do not reuse results for different inputs"): no record
+/// matches the request hash, the record's metadata or result hash was tampered with, or it was made under another
+/// provider version than the one replayed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayMismatch {
     pub provider: String,
@@ -583,17 +584,39 @@ pub fn is_replay_mismatch(err: &NexusError) -> bool {
 }
 
 /// A decision provider that answers from recorded [`DecisionRecord`] entries by request hash, with no live
-/// dispatch (addendum A12, AN-V043). Any missing, mismatched or tampered record is refused with
+/// dispatch (addendum A12, AN-V043). It stands for one provider at one version: a record made under another version
+/// is not its answer. Any missing, mismatched or tampered record, or one of another provider version, is refused with
 /// [`ReplayMismatch`], applying nothing.
 #[derive(Clone, Debug)]
 pub struct RecordedProvider {
     name: String,
     records: Vec<DecisionRecord>,
+    /// The provider version the replay stands for: named by the host (`with_version`), or the one version the ledger's
+    /// records of this provider were made under (`new`). `Err` holds the versions of a ledger that mixes them and was
+    /// given no version: such a ledger is the record of no one provider, and replays nothing.
+    version: std::result::Result<String, Vec<String>>,
 }
 
 impl RecordedProvider {
+    /// Replays `records` as the provider they were made under. A ledger whose records of `name` carry more than one
+    /// provider version answers nothing (each lookup is a [`ReplayMismatch`] naming the versions) until the version
+    /// replayed is named with [`RecordedProvider::with_version`].
     pub fn new(name: impl Into<String>, records: Vec<DecisionRecord>) -> Self {
-        RecordedProvider { name: name.into(), records }
+        let name = name.into();
+        let versions: BTreeSet<String> = records.iter().filter(|r| r.provider == name).map(|r| r.provider_version.clone()).collect();
+        let version = match versions.len() {
+            0 => Ok("0".to_string()),
+            1 => Ok(versions.into_iter().next().expect("one version")),
+            _ => Err(versions.into_iter().collect()),
+        };
+        RecordedProvider { name, records, version }
+    }
+
+    /// Replays `records` as the provider `name` at `version`: only the records made under that version answer, and
+    /// one of another version is a [`ReplayMismatch`] naming both (A12: "Recorded results must match job identity,
+    /// input context, and provider version").
+    pub fn with_version(name: impl Into<String>, version: impl Into<String>, records: Vec<DecisionRecord>) -> Self {
+        RecordedProvider { name: name.into(), records, version: Ok(version.into()) }
     }
 
     /// Finds and verifies the recorded decision for `(stage, agent_id, tick, request_hash)`, refusing any missing,
@@ -614,6 +637,15 @@ impl RecordedProvider {
             .ok_or_else(|| mismatch("no recorded decision matches request hash".into()))?;
         if rec.agent_id != agent_id || rec.tick != tick || rec.job_id != job_id(agent_id, tick, stage) {
             return Err(mismatch("recorded decision metadata does not match request".into()));
+        }
+        match &self.version {
+            Ok(v) if &rec.provider_version != v => {
+                return Err(mismatch(format!("recorded under provider version {:?}; the replay stands for version {v:?}", rec.provider_version)));
+            }
+            Ok(_) => {}
+            Err(versions) => {
+                return Err(mismatch(format!("the ledger mixes provider versions {versions:?}: name the version replayed")));
+            }
         }
         if json::hash(&rec.result) != rec.result_hash {
             return Err(mismatch("recorded decision result hash mismatch".into()));
@@ -659,10 +691,14 @@ impl DecisionProvider for RecordedProvider {
         &self.name
     }
 
-    /// The version of the provider whose calls were recorded: a replay answers as that provider did, and a profile
-    /// that names another version refuses it (A12: results must match the provider version).
+    /// The version of the provider whose calls are replayed: a replay answers as that provider did, and a profile
+    /// that names another version refuses it (A12: results must match the provider version). A ledger that mixes
+    /// versions, given none, gives its first record's; it answers nothing whatever the profile names.
     fn version(&self) -> &str {
-        self.records.iter().find(|r| r.provider == self.name).map_or("0", |r| r.provider_version.as_str())
+        match &self.version {
+            Ok(v) => v.as_str(),
+            Err(_) => self.records.iter().find(|r| r.provider == self.name).map_or("0", |r| r.provider_version.as_str()),
+        }
     }
 
     fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult> {

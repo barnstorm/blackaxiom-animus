@@ -765,6 +765,106 @@ fn recorded_results_replay_to_the_same_state_hash_with_no_live_dispatch() {
     assert!(bad.take_dispatched().iter().all(|i| i.agent_id != "agent:a"), "no intent dispatched on mismatch");
 }
 
+/// AN-05.T3 / A12: "Recorded results must match job identity, input context, and provider version." A record made
+/// under another provider version than the one the replay stands for is refused with `ReplayMismatch` naming both
+/// versions, its result and result hash intact; a ledger that mixes two versions stands for no one provider and
+/// replays nothing until the version replayed is named (`RecordedProvider::with_version`), and then only that
+/// version's records answer. Inside the kernel the subject gets `goal.rejected REPLAY_MISMATCH`, with its goal, plan
+/// and intents unchanged.
+#[test]
+fn a_recorded_result_of_another_provider_version_is_not_replayed() {
+    use animus::decision::{DecisionStage, RecordedProvider};
+    let mut pkg = package();
+    let mut ext = profile("profile:ext");
+    ext.agent = Some("agent:a".into());
+    ext.goal = Some(stage("host:det", 10));
+    ext.plan = Some(stage("host:det", 50));
+    pkg.decision_profiles = vec![ext];
+    let mut live = pkg.instantiate().unwrap();
+    live.register_decision_provider("host:det", Box::new(DeterministicExternal { name: "host:det".into(), calls: Rc::new(RefCell::new(0)) })).unwrap();
+    live.step(1, 100).unwrap();
+    commit_all(&mut live, 1);
+    let snap_t1 = live.export_snapshot();
+    for tick in 2..=4 {
+        live.step(tick, 100).unwrap();
+        commit_all(&mut live, tick);
+    }
+    let live_hash = live.state_hash();
+    let records = live.decision_records().to_vec();
+    let recorded_version = records[0].provider_version.clone();
+    assert!(records.iter().all(|r| r.provider_version == recorded_version), "the live run used one provider version");
+    let t2_goal = |rs: &[animus::decision::DecisionRecord]| rs.iter().find(|r| r.tick == 2 && r.stage == DecisionStage::Goal).unwrap().clone();
+    let t3_hash = records.iter().find(|r| r.tick == 3 && r.stage == DecisionStage::Goal).unwrap().request_hash.clone();
+
+    // One tick-2 record claims another provider version; its result and result hash are left as recorded.
+    let mut tampered = records.clone();
+    let rec = tampered.iter_mut().find(|r| r.tick == 2 && r.stage == DecisionStage::Goal).unwrap();
+    rec.provider_version = "9".into();
+    assert_eq!(nexus::json::hash(&rec.result), rec.result_hash, "the result and its hash are intact");
+    let t2 = t2_goal(&records);
+
+    // Named version: that record is refused, naming both versions; the others still answer.
+    let named = RecordedProvider::with_version("host:det", recorded_version.as_str(), tampered.clone());
+    let m = named.lookup(DecisionStage::Goal, "agent:a", 2, &t2.request_hash).unwrap_err();
+    assert!(m.reason.contains("\"9\"") && m.reason.contains(&format!("{recorded_version:?}")), "the mismatch names both versions: {m}");
+    assert!(named.lookup(DecisionStage::Goal, "agent:a", 3, &t3_hash).is_ok(), "a record of the version replayed still answers");
+    // The same ledger under the version it does not hold for the rest: everything else is refused instead.
+    let other = RecordedProvider::with_version("host:det", "9", tampered.clone());
+    assert!(other.lookup(DecisionStage::Goal, "agent:a", 2, &t2.request_hash).is_ok());
+    assert!(other.lookup(DecisionStage::Goal, "agent:a", 3, &t3_hash).unwrap_err().reason.contains("version"));
+    assert_eq!(animus::decision::DecisionProvider::version(&other), "9");
+
+    // Unnamed, the ledger mixes two versions: no record answers, and the refusal names both.
+    let mixed = RecordedProvider::new("host:det", tampered.clone());
+    for (tick, hash) in [(2, t2.request_hash.as_str()), (3, t3_hash.as_str())] {
+        let m = mixed.lookup(DecisionStage::Goal, "agent:a", tick, hash).unwrap_err();
+        assert!(m.reason.contains("mixes provider versions") && m.reason.contains("\"9\"") && m.reason.contains(&format!("{recorded_version:?}")), "{m}");
+    }
+    // A ledger of one version replays under `new` as before.
+    assert!(RecordedProvider::new("host:det", records.clone()).lookup(DecisionStage::Goal, "agent:a", 2, &t2.request_hash).is_ok());
+
+    // A ledger that genuinely mixes two provider versions (the provider was replaced after tick 2).
+    let mut upgraded = records.clone();
+    for r in upgraded.iter_mut().filter(|r| r.tick >= 3) {
+        r.provider_version = "2".into();
+    }
+    assert!(RecordedProvider::new("host:det", upgraded.clone()).lookup(DecisionStage::Goal, "agent:a", 3, &t3_hash).is_err());
+    let v2 = RecordedProvider::with_version("host:det", "2", upgraded.clone());
+    assert!(v2.lookup(DecisionStage::Goal, "agent:a", 3, &t3_hash).is_ok());
+    assert!(v2.lookup(DecisionStage::Goal, "agent:a", 2, &t2.request_hash).unwrap_err().reason.contains("\"2\""));
+
+    // Inside the kernel: both providers refuse the tick-2 goal with REPLAY_MISMATCH and change nothing for agent:a.
+    for provider in [named, mixed] {
+        let mut k = pkg.instantiate().unwrap();
+        k.restore_snapshot(&snap_t1).unwrap();
+        let goal_before = k.agents["agent:a"].current_goal.clone();
+        let plan_before = k.plans["agent:a"].clone();
+        let of_a = |k: &AnimusKernel| k.intents.values().filter(|i| i.agent_id == "agent:a").cloned().collect::<Vec<_>>();
+        let intents_before = of_a(&k);
+        k.register_decision_provider("host:det", Box::new(provider)).unwrap();
+        k.step(2, 100).unwrap();
+        let t2_events: Vec<_> = k.filter_events(Some("agent:a"), None).into_iter().filter(|e| e.tick == 2).collect();
+        assert_eq!(
+            t2_events.iter().map(|e| (e.event_type.as_str(), e.reason_code.as_str(), e.provider.as_deref())).collect::<Vec<_>>(),
+            vec![("goal.rejected", "REPLAY_MISMATCH", Some("host:det"))]
+        );
+        assert_eq!(k.agents["agent:a"].current_goal, goal_before);
+        assert_eq!(k.plans["agent:a"], plan_before);
+        assert_eq!(of_a(&k), intents_before, "no intent of agent:a is made or changed");
+        assert!(k.take_dispatched().iter().all(|i| i.agent_id != "agent:a"), "nothing is dispatched for agent:a");
+        assert_ne!(k.state_hash(), live_hash);
+    }
+    // The version-consistent ledger reaches the live run's hash, as the replay test shows.
+    let mut good = pkg.instantiate().unwrap();
+    good.restore_snapshot(&snap_t1).unwrap();
+    good.register_decision_provider("host:det", Box::new(RecordedProvider::with_version("host:det", recorded_version.as_str(), records))).unwrap();
+    for tick in 2..=4 {
+        good.step(tick, 100).unwrap();
+        commit_all(&mut good, tick);
+    }
+    assert_eq!(good.state_hash(), live_hash);
+}
+
 /// A host provider the test scripts: the plan it gives (its steps and the work it says it spent), the goal it names
 /// (none, when `no_goal`), whether it panics, and its version.
 struct Scripted {
