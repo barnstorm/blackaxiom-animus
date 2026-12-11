@@ -303,7 +303,10 @@ under the new revision, or the actor replans when the binding no longer holds (s
 revalidate"). The revision is read again at every decision point (each tick's poll, each collection) and is not
 saved; while events the kernel read from a world are still carried for want of room, or its read stopped short of
 the head, a step resting on that world's facts waits for the next read. A step resting on nothing a world said names
-no revision. Tests: `tests/expected_revisions.rs`.
+no revision. An actor's own action that a host submits through the provider contract (`Provider::submit`) keeps the
+revisions its envelope names: the kernel's journal holds them, and the intent the composition collects and the one an
+executor is handed (`take_dispatched`, written by `al_step` for `al_poll`) carry them on; a submission that names none
+carries none. Tests: `tests/expected_revisions.rs`.
 
 The ABI has no message that carries content: a host that uses only the C ABI cannot give the kernel goals or
 actions.

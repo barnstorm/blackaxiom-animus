@@ -381,3 +381,75 @@ fn a_revision_read_while_events_are_carried_waits_until_they_are_perceived() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].expected_revisions, BTreeMap::from([(WORLD.to_string(), "r4".to_string())]));
 }
+
+/// An actor's own action a host submits through the provider contract (`Provider::submit`, spec 11.1: the intent
+/// envelope carries `expected_revisions`) keeps the revisions the host names: the kernel's journal holds them, and the
+/// intent the composition collects and the one an executor is handed (`take_dispatched`, which `al_step` writes for
+/// `al_poll`) carry them on. The world moves before the intent reaches it and refuses the stale binding with
+/// `RevisionConflict`, changing nothing. A submission that names no revision carries none, and the world takes it.
+#[test]
+fn an_intent_a_host_submits_keeps_the_revisions_it_names_and_the_world_refuses_it_when_stale() {
+    let w = world();
+    let mut k = keeper("rev:submitted");
+    // The kernel decides nothing of its own here: every intent that leaves it is the host's submission.
+    k.goals.clear();
+    k.start().unwrap();
+    let observer = Observer::unrestricted("animus");
+    let named = BTreeMap::from([(WORLD.to_string(), "r4".to_string())]);
+    let calm = |op: &str, revisions: BTreeMap<String, String>| Intent {
+        operation_id: op.into(),
+        issuer_id: "host".into(),
+        actor_ref: Some("agent:1".into()),
+        action_type: "action:calm".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: revisions,
+        execution_epoch: Some(1), // under the actor's lease (spec 12.2)
+        parameters: Value::map([("target", "place:a".into())]),
+    };
+
+    let r = Provider::submit(&mut k, &calm("op:host:calm", named.clone())).unwrap();
+    assert_eq!(r.status, Status::Accepted, "{r:?}");
+    assert_eq!(k.intents["op:host:calm"].expected_revisions, named, "the kernel's journal intent holds the revisions the host named");
+
+    let intents = DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &w, &observer, 100).unwrap();
+    DecisionCollector::commit_decisions(&mut k, "tx:1").unwrap();
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0].operation_id, "op:host:calm");
+    assert_eq!(intents[0].expected_revisions, named, "the collected intent carries them to the world");
+
+    // Before the intent reaches the world, a guard arrives at place a: the world moves to r5.
+    w.0.borrow_mut().set("place:a", "guarded", true.into());
+    let before = facts(&w);
+    assert_eq!(before.0, "r5");
+    let mut world_side = w.clone();
+    let receipt = world_side.submit(&intents[0]).unwrap();
+    assert_eq!((receipt.status, receipt.code), (Status::Rejected, Some(ErrorCode::RevisionConflict)));
+    assert_eq!(facts(&w), before, "the stale binding changed nothing in the world");
+    assert_eq!(w.0.borrow().facts[&("place:a".to_string(), "restless".to_string())], Value::Bool(true));
+    DecisionCollector::apply_outcome(&mut k, &receipt).unwrap();
+    assert_eq!(k.intents["op:host:calm"].status, IntentStatus::Rejected);
+
+    // A submission that names no revision carries none, and a world that is not asked for one takes it.
+    let r = Provider::submit(&mut k, &calm("op:host:calm:2", BTreeMap::new())).unwrap();
+    assert_eq!(r.status, Status::Accepted, "{r:?}");
+    assert!(k.intents["op:host:calm:2"].expected_revisions.is_empty());
+    let intents = DecisionCollector::collect_decisions(&mut k, "tx:2", 2, &w, &observer, 100).unwrap();
+    DecisionCollector::commit_decisions(&mut k, "tx:2").unwrap();
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert!(intents[0].expected_revisions.is_empty(), "{:?}", intents[0].expected_revisions);
+    assert_eq!(world_side.submit(&intents[0]).unwrap().status, Status::Completed);
+    assert_eq!(w.0.borrow().facts[&("place:a".to_string(), "restless".to_string())], Value::Bool(false));
+
+    // An executor's path: the intent handed out by take_dispatched, and the message al_step writes of it, carry them too.
+    let mut e = keeper("rev:submitted:executor");
+    e.goals.clear();
+    e.start().unwrap();
+    assert_eq!(Provider::submit(&mut e, &calm("op:host:calm:x", named.clone())).unwrap().status, Status::Accepted);
+    let handed = e.take_dispatched();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert_eq!(handed[0].expected_revisions, named);
+    assert_eq!(handed[0].to_value().get("expected_revisions"), Some(&Value::map([(WORLD, "r4".into())])));
+    let receipt = world_side.submit(&command(&handed[0])).unwrap();
+    assert_eq!((receipt.status, receipt.code), (Status::Rejected, Some(ErrorCode::RevisionConflict)), "the world is at r6 now");
+}

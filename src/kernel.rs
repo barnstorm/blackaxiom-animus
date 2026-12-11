@@ -6411,7 +6411,9 @@ impl nexus::Provider for AnimusKernel {
                     parameters: intent.parameters.clone(),
                     requested_tick: intent.effective_tick.unwrap_or(self.tick),
                     deadline_tick: None,
-                    expected_revisions: BTreeMap::new(),
+                    // The revisions the submitter grounded the binding on (spec 4.3, "Include expected revisions in
+                    // commands"; 11.1): carried on, so a world that moved since refuses the stale binding.
+                    expected_revisions: intent.expected_revisions.clone(),
                     // A message's identity is its operation id (NEXUS 9): two actors may well say the same thing.
                     idempotency_key: if message { intent.operation_id.clone() } else { hash.clone() },
                     execution_epoch: intent.execution_epoch.unwrap_or(0),
