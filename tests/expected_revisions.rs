@@ -323,39 +323,39 @@ fn a_kernel_with_its_own_world_revalidates_after_a_conflict_and_sends_the_same_s
     assert!(out[0].expected_revisions.is_empty(), "{:?}", out[0].expected_revisions);
 }
 
-/// The revision the kernel last read each world at is saved: a restored kernel names it in the intents it grounds
-/// before it reads the world again, and a damaged one is refused.
+/// The revision is read at each decision point, not saved: a snapshot holds none, so the route by which a kernel's
+/// events came (read at B2, or handed over at B4) leaves no trace in its state, and a restored kernel names the
+/// revision it reads at its next collection, which here is a world that moved while the kernel was saved.
 #[test]
-fn the_revision_each_world_was_read_at_survives_a_restore() {
+fn a_restored_kernel_names_the_revision_it_reads_after_the_load() {
     let w = world();
     let mut k = keeper("rev:save");
     k.start().unwrap();
     let observer = Observer::unrestricted("animus");
-    DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &w, &observer, 100).unwrap();
+    // The saved kernel has no goal loaded, so it reads the world and decides nothing; the restored one loads the goal.
+    k.goals.clear();
+    assert!(DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &w, &observer, 100).unwrap().is_empty());
     DecisionCollector::commit_decisions(&mut k, "tx:1").unwrap();
     let snap = k.export_snapshot();
-    assert_eq!(snap.get("body").and_then(|b| b.get("provider_revisions")), Some(&Value::Map(BTreeMap::from([(WORLD.to_string(), Value::from("r4"))]))));
+    let body = snap.get("body").unwrap();
+    assert!(body.get("provider_revisions").is_none() && body.get("pending_revisions").is_none(), "nothing of the revisions read is saved");
+
     let mut r = keeper("rev:save");
     r.restore_snapshot(&snap).unwrap();
-    assert_eq!(r.state_hash(), k.state_hash());
-    assert_eq!(r.export_snapshot().get("body").and_then(|b| b.get("provider_revisions")), Some(&Value::Map(BTreeMap::from([(WORLD.to_string(), Value::from("r4"))]))));
-
-    let mut body = snap.get("body").cloned().unwrap();
-    if let Value::Map(m) = &mut body {
-        m.insert("provider_revisions".into(), Value::Map(BTreeMap::from([(WORLD.to_string(), Value::Int(4))])));
-    }
-    let checksum = nexus::json::hash(&body);
-    let damaged = Value::map([("body", body), ("checksum", checksum.as_str().into())]);
-    let mut d = keeper("rev:save");
-    let hash = d.state_hash();
-    assert_eq!(d.restore_snapshot(&damaged).unwrap_err().code, ErrorCode::InvalidSchema);
-    assert_eq!(d.state_hash(), hash, "nothing of a refused snapshot is applied");
+    assert_eq!(r.beliefs["agent:1"].get("place:a", "restless"), &Value::Bool(true), "the beliefs the world gave are restored");
+    r.start().unwrap();
+    // While the kernel was saved, the world moved on something the step does not rest on.
+    w.0.borrow_mut().set("place:c", "restless", false.into());
+    let sent = DecisionCollector::collect_decisions(&mut r, "tx:2", 2, &w, &observer, 100).unwrap();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].expected_revisions, BTreeMap::from([(WORLD.to_string(), "r5".to_string())]), "the revision read after the load");
+    assert_eq!(w.clone().submit(&sent[0]).unwrap().status, Status::Completed);
 }
 
 /// What the kernel read but could not yet perceive (its observation queue had no room, spec 13) is not yet in its
-/// actors' beliefs, so the world's revision at that head is not what they were grounded on: the revision waits, and so
-/// does a step resting on that world's facts, since no revision the kernel could name is the one its beliefs hold.
-/// Once the carried events are perceived, the step goes out naming that revision.
+/// actors' beliefs, so the world's revision at that head is not what they were grounded on, and no revision the kernel
+/// could name is the one its beliefs hold: a step resting on that world's facts waits. Once the carried events are
+/// perceived, the step goes out naming the revision read.
 #[test]
 fn a_revision_read_while_events_are_carried_waits_until_they_are_perceived() {
     let w = world();
@@ -363,7 +363,6 @@ fn a_revision_read_while_events_are_carried_waits_until_they_are_perceived() {
     k.cfg.max_queue_depth = 1;
     k.start().unwrap();
     let observer = Observer::unrestricted("animus");
-    let revisions = |k: &AnimusKernel, key: &str| k.export_snapshot().get("body").and_then(|b| b.get(key)).cloned();
     let mut tick = 1;
     let mut carried_seen = false;
     let mut sent: Vec<Intent> = Vec::new();
@@ -373,16 +372,12 @@ fn a_revision_read_while_events_are_carried_waits_until_they_are_perceived() {
         DecisionCollector::commit_decisions(&mut k, &tx).unwrap();
         if k.deferred_events() > 0 {
             carried_seen = true;
-            assert_eq!(revisions(&k, "provider_revisions"), None, "at tick {tick} the beliefs do not yet hold r4");
-            assert_eq!(revisions(&k, "pending_revisions"), Some(Value::Map(BTreeMap::from([(WORLD.to_string(), Value::from("r4"))]))));
             assert!(sent.is_empty(), "no step resting on the world goes out while its events are carried: {sent:?}");
         }
         tick += 1;
     }
     assert!(carried_seen, "the queue bound made the kernel carry events");
     assert_eq!(k.deferred_events(), 0);
-    assert_eq!(revisions(&k, "pending_revisions"), None, "nothing waits once the carried events are perceived");
-    assert_eq!(revisions(&k, "provider_revisions"), Some(Value::Map(BTreeMap::from([(WORLD.to_string(), Value::from("r4"))]))));
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].expected_revisions, BTreeMap::from([(WORLD.to_string(), "r4".to_string())]));
 }

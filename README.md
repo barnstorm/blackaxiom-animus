@@ -300,9 +300,10 @@ a stale command with `REVISION_CONFLICT`, changing nothing (EDICT does). The int
 the same map. A refusal with that code is not a refusal of the step: it does not cool down and the plan stands; the
 actor re-reads the world, the step's binding is checked against what it then believes, and the step goes out again
 under the new revision, or the actor replans when the binding no longer holds (specification 18: "Refresh facts and
-revalidate"). While events the kernel read from a world are still carried for want of room, the revision waits
-(`pending_revisions`), and so does a step resting on that world's facts. A step resting on nothing a world said names
-no revision. Both maps are saved in the snapshot. Tests: `tests/expected_revisions.rs`.
+revalidate"). The revision is read again at every decision point (each tick's poll, each collection) and is not
+saved; while events the kernel read from a world are still carried for want of room, or its read stopped short of
+the head, a step resting on that world's facts waits for the next read. A step resting on nothing a world said names
+no revision. Tests: `tests/expected_revisions.rs`.
 
 The ABI has no message that carries content: a host that uses only the C ABI cannot give the kernel goals or
 actions.
