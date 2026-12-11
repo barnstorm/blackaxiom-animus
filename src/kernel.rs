@@ -705,14 +705,17 @@ pub struct AnimusKernel {
     /// The kernel's own provider, under [`REFERENCE_PROVIDER`]: always there.
     reference: ReferenceProvider,
     /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): tick, subject, provider, stage,
-    /// request hash, result hash, and result. This record is a run's trace and is not in the snapshot; a host reads
-    /// it from [`AnimusKernel::decision_records`] and writes it via [`DecisionRecord::to_value`].
+    /// request hash, result hash, and result. It is the accepted result ledger of A12: saved in the snapshot
+    /// (`/decision_records`, in the state hash) and given back by a restore, bounded by `MAX_DECISION_RECORDS` (the
+    /// oldest dropped with `decision.record_dropped`); a host reads it from [`AnimusKernel::decision_records`] and
+    /// writes it via [`DecisionRecord::to_value`].
     decision_records: Vec<DecisionRecord>,
-    /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Diagnostic only:
-    /// not part of the canonical state.
+    /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Saved in the snapshot
+    /// (`/goal_choices`) because a later intent's explanation cites it, and left out of the state hash ([`UNHASHED`]).
     pub goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
     /// Why each recent intent was issued: its goal with the utility terms, and every belief its target and
-    /// preconditions rested on, cited with evidence (spec 19). Diagnostic only; bounded by `MAX_INTENT_BASIS`.
+    /// preconditions rested on, cited with evidence (spec 19). Bounded by `MAX_INTENT_BASIS`; saved in the snapshot
+    /// (`/intent_basis`) and left out of the state hash ([`UNHASHED`]).
     pub intent_basis: BTreeMap<String, Value>,
     intent_basis_order: VecDeque<String>,
     /// The grounded plan step each outstanding intent carries out, until its outcome is applied.
@@ -753,12 +756,13 @@ pub struct AnimusKernel {
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
     pub executed_scheduled: Vec<ScheduledEvent>,
-    /// Bounded structured diagnostic event log (spec 19).
+    /// The decision journal (spec 19; `nexus::journal::DECISION`): the bounded structured events the kernel serves
+    /// through `read_events`, saved in the snapshot (`/journal/events`) and left out of the state hash ([`UNHASHED`]).
     pub event_log: VecDeque<KernelEvent>,
     pub max_event_log: usize,
-    /// Every event ever recorded, past what the bound keeps: the journal's cursor (NEXUS §10), so the frontier
-    /// and the ids of its entries stay monotone when the log is full. Not saved: the journal is not in the
-    /// snapshot, and a restored kernel starts it empty.
+    /// Every event ever recorded, past what the bound keeps: the journal's head (NEXUS §10), so the frontier
+    /// and the ids of its entries stay monotone when the log is full. Saved with the journal (`/journal/head`,
+    /// snapshot schema 3): a restored kernel's frontier is the saved head and its next event is numbered on from it.
     journal_seq: u64,
     /// Addendum 01: Persistent activities, recurring routines, collectives, assignments, and adaptation.
     pub activities: BTreeMap<String, ActivityInstance>,

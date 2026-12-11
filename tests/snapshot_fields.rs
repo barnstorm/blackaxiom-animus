@@ -921,6 +921,29 @@ fn the_state_inventory_names_every_field_and_every_persistent_one_is_saved_and_h
     let inventory: BTreeMap<&str, &str> = animus::kernel::STATE_INVENTORY.iter().copied().collect();
     let listed: BTreeSet<String> = inventory.keys().map(|k| k.to_string()).collect();
     assert_eq!(fields, listed, "every field of AnimusKernel is in the inventory, and nothing else");
+    // A field's own documentation says what the inventory says (GEN-06): a persistent field's doc comment does not
+    // call it unsaved, outside the snapshot or a diagnostic trace, and a trace's does not call it saved.
+    let mut doc = String::new();
+    for line in source[start..].lines().skip(1).take_while(|l| !l.starts_with('}')) {
+        let t = line.trim_start();
+        if let Some(text) = t.strip_prefix("///") {
+            doc.push_str(text);
+            doc.push(' ');
+            continue;
+        }
+        let field = t.strip_prefix("pub ").unwrap_or(t).split(':').next().unwrap_or("").trim();
+        if let Some(class) = inventory.get(field) {
+            let said = doc.to_lowercase();
+            if class.starts_with("snapshot:/") {
+                for denial in ["not saved", "not in the snapshot", "diagnostic only", "is a run's trace", "starts it empty", "not part of the canonical state"] {
+                    assert!(!said.contains(denial), "{field} is {class}, but its documentation says {denial:?}: {doc}");
+                }
+            } else if *class == "diagnostic" {
+                assert!(!said.contains("is saved") && !said.contains("in the snapshot"), "{field} is a trace, but its documentation says it is saved: {doc}");
+            }
+        }
+        doc.clear();
+    }
     for class in inventory.values() {
         assert!(class.starts_with("snapshot:/") || ["content", "configuration", "host", "rebuilt", "transient", "diagnostic"].contains(class), "{class}");
     }
