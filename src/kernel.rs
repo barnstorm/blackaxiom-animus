@@ -2984,12 +2984,6 @@ impl AnimusKernel {
         Ok(())
     }
 
-    /// Enqueues an observation a host offers, with bounded queue backpressure (V-021). It is refused when the
-    /// queue is at its bound, and also while the kernel carries work it has not yet delivered (committed events or
-    /// observations that did not fit): that work is older and goes first (spec 13: "Carry deferred work forward.
-    /// Record backlog and oldest-event age. Apply aging or a fair queue to prevent starvation."), so nothing
-    /// offered meanwhile is put ahead of it or takes the room it waits for. The host offers again once the backlog
-    /// (`deferred_events`, `deferred_observations`) is gone.
     /// Offers a host's observation (spec 15 "Observe"). It waits in the host's lane, delivered at the next step after
     /// the world's carried observations of that pass; at the lane's bound (`max_queue_depth`, 0 counting as 1) it is
     /// refused with backpressure (spec 18: "Reject new work when a hard limit is reached"). The world's carried work

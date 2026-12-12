@@ -100,7 +100,8 @@ agent package and are written only when present. See `blackaxiom-nexus/A_LIFE_RE
 
 - Members are the active agents with the group among their memberships.
 - A target is any subject the collective believes has the named predicate. It decides on the beliefs of
-  `speaks_for`, or pools its members' beliefs when there is none. It never reads the world.
+  `speaks_for`, or on observations addressed to the collective itself (`def.id`, in its own belief store) when
+  `speaks_for` is absent; it never pools its members' private beliefs and never reads the world (A5.1).
 - Targets are ranked with the kernel's own reference utility evaluator (`animus::reference`): each believed
   number about the target times its weight.
 - An assigned member comes to believe `{target}.<assigns> = true`, and `false` when the assignment ends. The
@@ -114,9 +115,12 @@ agent package and are written only when present. See `blackaxiom-nexus/A_LIFE_RE
 - `assignments_value()` lists them; a snapshot keeps them.
 
 **A collective that decides for itself** (A5.1 to A5.3; `CollectiveAgent` with `autonomous`, registered with
-`register_collective`). Each tick it selects a goal with the reference utility rule from the observations
-addressed to it (and its leader's beliefs, when it names one; never a member's private beliefs), plans for it with
-the reference planner over its active members' capabilities, and hands the plan out a step at a time:
+`register_collective`). Each tick it decides solely from the observations addressed to it (never a member's or
+leader's private beliefs; `leader_id` receives escalation reports, A5.1, A5.3), resolving its own archetype and
+`DecisionProfile` (subject id or archetype `collective`, with the same `PROVIDER_UNKNOWN` and `PROVIDER_VERSION`
+checks as an individual actor) and passing goal selection through the decision point when installed, or using the
+reference utility evaluator and reference planner over its active members' capabilities when no profile overrides a
+stage, and hands the plan out a step at a time:
 
 - The next step goes to the eligible member with the fewest open intents, then by id, as an assignment in the
   collective's `assignment_scope`. A scope the collective was not delegated is refused (`assignment.rejected`), as
@@ -157,7 +161,7 @@ message is an actor's intent the kernel itself carries out in its tick:
 
 | Action | Parameters |
 |---|---|
-| `proposal.propose` | `counterparty`, `terms` (a map); optionally `expires_tick`, `reservations`, `capabilities`, `commit_action`, `max_revisions` |
+| `proposal.propose` | `counterparty`; optionally `terms` (a map; omitted, formulated from `offer.<term>.open` preferences), `expires_tick`, `reservations`, `capabilities`, `commit_action`, `max_revisions` |
 | `proposal.counter` | `proposal_id`, `revision` (the one it answers), `terms` |
 | `proposal.accept` | `proposal_id`, `revision` |
 | `proposal.reject` | `proposal_id`; optionally `revision`, `reason` |
@@ -179,8 +183,10 @@ message is an actor's intent the kernel itself carries out in its tick:
   A proposal that names a `commit_action` is then put to the world: that action goes out as the proposer's own
   intent (`proposal_id`, `counterparty`, `terms`), and the commitment is effective only when its outcome is
   committed; any other outcome rejects the proposal with the outcome's reason.
-- The opening terms are the proposer's to formulate (its host, or its decision provider): the kernel has no rule
-  for them.
+- Opening terms are taken from the message's `terms` map when supplied (by the host or a decision provider). When
+  `terms` is omitted (such as when an actor opens `proposal.propose` as a step of its own plan), `message_propose`
+  formulates the opening terms from the proposer's integer preferences matching `offer.<term>.open`; if neither
+  explicit `terms` nor any `offer.<term>.open` preference is present, the proposal is refused (`InvalidSchema`).
 - The ledger (`negotiations`: proposals, message keys, commitments, counters) is in the hashed state and the
   snapshot (`tests/negotiation.rs`).
 
@@ -243,15 +249,17 @@ Tests: `tests/resume.rs` (`a_restored_kernel_continues_its_decision_journal_unde
 
 ## The order observations are delivered in (`src/kernel.rs`)
 
-- What the kernel has taken and could not deliver yet is carried: committed events it has read
-  (`deferred_events`) and observations it made itself (`deferred_observations`). Carried work is delivered in
-  the order it happened, before anything newer.
-- `push_observation` (and an `observation` message through the C ABI) is refused with backpressure when the queue
-  is at `max_queue_depth`, and also while any carried work waits. A host offers the observation again once
-  `inspect()` shows no backlog. So a host that offers an observation every tick cannot overtake or starve
-  carried work.
-- With `max_queue_depth` 0 every offered observation is refused; the kernel's own carried work still goes
-  through in order, one event's worth a tick.
+- What the kernel has taken and could not deliver yet is carried: committed world events it has read
+  (`deferred_events`, bounded by `max_carried_events`: at the limit no further events are read, the cursor stays
+  put, nothing is lost and `observation.backlog` is logged) and observations it made itself
+  (`deferred_observations`). Carried work is delivered in the order it happened, before anything newer.
+- `push_observation` (and an `observation` message through the C ABI) queues into a separate fair host lane
+  (`host_inbox`), bounded at `max_queue_depth.max(1)` (so `max_queue_depth` 0 counts as 1: one host observation
+  waits per step and a second before the next step is refused with backpressure, `WorkLimitReached` /
+  `AL_BACKPRESSURE`). Carried world work does not block `push_observation`, and host offers do not starve carried
+  work: each step delivers that pass's carried observations and then drains `host_inbox`, both in order.
+- An observation accepted by `push_observation` while a provisional decision transaction is prepared is retained
+  (`host_offered_in_tx`) and survives if that transaction is aborted.
 
 Tests: `tests/gap.rs`.
 
