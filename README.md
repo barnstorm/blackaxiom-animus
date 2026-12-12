@@ -147,7 +147,8 @@ deadline, the actor's lease epoch), kept in `active_reservations` with the world
   the reference graph world is the authority when built `with_reservation_authority()` (a resource
   `<location>.<resource>` is one unit of that stock).
 - Alone, the kernel's own `resource_capacities` are the limit, checked for the whole bundle before any is held.
-- A refused bundle is `reservation.conflict` and the intent is not issued.
+- A refused bundle is `reservation.conflict` and the intent is not issued. Observation mode emits uncommitted
+  proposals without acquiring reservations (V-003).
 - What is held, both capacity maps, the id counter and the temporal constraints are in the snapshot
   (`tests/reservations.rs`).
 
