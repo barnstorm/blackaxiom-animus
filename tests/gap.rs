@@ -1313,14 +1313,25 @@ fn resynchronize_reconciles_pending_pre_gap_and_query_observations() {
     w3.snapshot_is(4, vec![Fact::new("gate", "open", true.into(), 3, "r4", "world.gates")]);
     k3.step(3, 100).unwrap();
     assert_eq!(held(&k3, "agent:multi", "gate.open"), Value::Bool(true));
+    assert_eq!(sources_of(&k3, "agent:multi", "gate.open"), BTreeSet::from(["snapshot:provider:world".to_string()]));
 
-    // Gap #3: flips to false again, invalidating plan and cancelling waiting intent on the third sequential gap.
+    // Corroborate the snapshot-sourced belief with a normal `provider:world` event so `sources` holds BOTH
+    // `"provider:world"` and `"snapshot:provider:world"` simultaneously before Gap #3.
+    w3.commit(5, "gate", Value::map([("open", true.into())]), Some(vec!["agent:multi"]));
+    k3.step(4, 100).unwrap();
+    assert_eq!(
+        sources_of(&k3, "agent:multi", "gate.open"),
+        BTreeSet::from(["provider:world".to_string(), "snapshot:provider:world".to_string()]),
+        "belief holds both provider and snapshot sources before Gap #3"
+    );
+
+    // Gap #3: flips to false again, invalidating plan and cancelling waiting intent on a belief holding both sources.
     k3.plans.insert("agent:multi".into(), plan_on("gate.open"));
     let im3 = submit_waiting(&mut k3, "intent.m.3", "agent:multi", "gate.open");
     w3.commit(7, "drum", Value::map([("open", true.into())]), None);
-    w3.snapshot_is(6, vec![Fact::new("gate", "open", false.into(), 4, "r6", "world.gates")]);
-    k3.step(4, 100).unwrap();
-    assert_eq!(held(&k3, "agent:multi", "gate.open"), Value::Bool(false), "third sequential gap refreshes snapshot-sourced belief");
+    w3.snapshot_is(6, vec![Fact::new("gate", "open", false.into(), 5, "r6", "world.gates")]);
+    k3.step(5, 100).unwrap();
+    assert_eq!(held(&k3, "agent:multi", "gate.open"), Value::Bool(false), "third sequential gap refreshes dual-source belief");
     assert!(!k3.plans["agent:multi"].valid, "third sequential gap invalidates dependent plan");
     assert_eq!(k3.intents[&im3].status, IntentStatus::Cancelled, "third sequential gap cancels waiting intent");
     assert_eq!(held(&k3, "agent:uninformed", "gate.open"), Value::Unknown);
@@ -1362,9 +1373,11 @@ fn resynchronize_reconciles_pending_pre_gap_and_query_observations() {
     assert_eq!(held(&knx, "agent:b", "lantern.open"), Value::Unknown, "unwitnessed actor stays Unknown (V-005)");
 
     // 6. Own-provider `deferred_events` from the gapped provider do not replay stale pre-gap values on a later tick,
-    // while another provider's `deferred_events` are preserved untouched (V-017).
+    // while another provider's `deferred_events` genuinely remain in `deferred_events` across the gap step and deliver
+    // untouched on subsequent ticks (V-017). `"provider:zother"` sorts after `"provider:world"` in `BTreeMap`, so its
+    // 3 events stay carried in `deferred_events` when `"provider:world"` polls and hits the gap on tick 2.
     let dworld = GapFeed::new("provider:world");
-    let dother = GapFeed::new("provider:other");
+    let dother = GapFeed::new("provider:zother");
     let mut dcfg = KernelConfig::new("gap-deferred-events", 1);
     dcfg.max_queue_depth = 1;
     let mut kd = AnimusKernel::new(dcfg);
@@ -1372,24 +1385,305 @@ fn resynchronize_reconciles_pending_pre_gap_and_query_observations() {
     kd.register_provider(Box::new(dworld.clone())).unwrap();
     kd.register_provider(Box::new(dother.clone())).unwrap();
     kd.start().unwrap();
-    // Tick 1: commit 3 events on dworld (seq 1 drained, seq 2..3 carried in deferred_events) and 2 on dother.
+    // Tick 1: commit 3 events on dworld (gate fills queue; lantern and torch carried) and 3 on dother (all carried).
     dworld.commit(1, "gate", Value::map([("open", true.into())]), None);
     dworld.commit(2, "lantern", Value::map([("open", true.into())]), None);
-    dworld.commit(3, "lantern", Value::map([("open", true.into())]), None);
+    dworld.commit(3, "torch", Value::map([("open", true.into())]), None);
     dother.commit(1, "bridge", Value::map([("open", true.into())]), None);
     dother.commit(2, "tower", Value::map([("open", true.into())]), None);
+    dother.commit(3, "pier", Value::map([("open", true.into())]), None);
     kd.step(1, 100).unwrap();
-    assert!(kd.deferred_events() >= 3);
-    // Tick 2: gap on dworld (seq 4 lost, seq 5 present) with snapshot setting lantern.open = false.
+    assert_eq!(kd.deferred_events(), 5, "2 from provider:world and 3 from provider:zother carried after tick 1");
+    // Tick 2: `perceive_deferred` moves lantern into queue, leaving torch (provider:world) + bridge/tower/pier
+    // (provider:zother) in `deferred_events`; then dworld hits gap (seq 4 lost, seq 5 present) with snapshot setting
+    // lantern.open = false and omitting torch.
     dworld.commit(5, "bell", Value::map([("open", true.into())]), None);
     dworld.snapshot_is(4, vec![Fact::new("lantern", "open", false.into(), 2, "r4", "world.lights")]);
     kd.step(2, 100).unwrap();
-    assert_eq!(held(&kd, "agent:a", "lantern.open"), Value::Bool(false), "snapshot sets lantern.open = false");
-    // Step further to drain every remaining deferred event: stale pre-gap lantern.open = true must never overwrite false,
-    // and dother's deferred events (bridge, tower) still arrive.
+    assert_eq!(kd.deferred_events(), 3, "provider:zother's 3 carried events remain in deferred_events across provider:world's gap (V-017)");
+    assert_eq!(held(&kd, "agent:a", "lantern.open"), Value::Bool(false), "snapshot corrects lantern.open = false");
+    assert_eq!(sources_of(&kd, "agent:a", "lantern.open"), BTreeSet::from(["snapshot:provider:world".to_string()]));
+    assert_eq!(held(&kd, "agent:a", "torch.open"), Value::Bool(true), "committed pre-gap carried event omitted from snapshot survives");
+    assert_eq!(held(&kd, "agent:a", "bridge.open"), Value::Unknown, "provider:zother's carried events were not drained by provider:world's resynchronize");
+    // Step further to drain every remaining deferred event from provider:zother plus post-gap bell (seq 5 > cursor 4);
+    // stale pre-gap lantern.open never returns.
     kd.step(3, 100).unwrap();
     kd.step(4, 100).unwrap();
+    kd.step(5, 100).unwrap();
+    kd.step(6, 100).unwrap();
+    assert_eq!(kd.deferred_events(), 0);
     assert_eq!(held(&kd, "agent:a", "lantern.open"), Value::Bool(false), "stale deferred pre-gap event never overwrites snapshot");
     assert_eq!(held(&kd, "agent:a", "bridge.open"), Value::Bool(true), "other provider's deferred events still delivered (V-017)");
     assert_eq!(held(&kd, "agent:a", "tower.open"), Value::Bool(true), "other provider's deferred events still delivered (V-017)");
+    assert_eq!(held(&kd, "agent:a", "pier.open"), Value::Bool(true), "other provider's deferred events still delivered (V-017)");
+    assert_eq!(held(&kd, "agent:a", "bell.open"), Value::Bool(true), "post-gap stream resumes strictly after snapshot cursor");
+}
+
+/// BA-CAR-001 AN-08.T3, spec 6.3, V-005, V-016, V-017, GEN-04, GEN-05:
+/// On the NEXUS contract path (`providers.is_empty()`, `DecisionCollector::resynchronize` and
+/// `DecisionCollector::collect_decisions` hitting `HistoryGap` / `StaleCursor`) with `max_queue_depth = 1`:
+/// (1) committed pre-gap events already accepted by `observe_events` and carried in `deferred_events` are NOT wiped
+/// by `resynchronize_with` — they are perceived through `nexus_view` (matching `perceive_deferred`, so perception
+/// rules reading `payload.agents.*` fire), reconciled against the replacement snapshot (contradicted facts replaced
+/// before being believed, omitted facts preserved, unwitnessed actors kept `Value::Unknown`), and their dependent
+/// plans/waiting intents are invalidated/cancelled;
+/// (2) carried events from a second source (`edict:other`) stay untouched in `deferred_events` across resynchronization
+/// and deliver on a subsequent tick (V-017);
+/// (3) a restored twin holding the same carried `deferred_events` produces identical beliefs and `state_hash()` across
+/// resynchronization and subsequent ticks (GEN-04), and a provisional abort restores `deferred_events` untouched (GEN-05).
+#[test]
+fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_view() {
+    use animus::types::{ActionIntent, IntentStatus};
+
+    let observer = Observer::unrestricted("animus");
+    let make_contract_kernel = |id: &str| {
+        let mut cfg = KernelConfig::new(id, 9);
+        cfg.max_queue_depth = 1;
+        let mut k = AnimusKernel::new(cfg);
+        let mut aa = AgentRecord::new("agent:a", "watcher");
+        aa.world_entity = Some(RecordRef::new("edict:world", "person", "a").unwrap());
+        let mut ab = AgentRecord::new("agent:b", "watcher");
+        ab.world_entity = Some(RecordRef::new("edict:world", "person", "b").unwrap());
+        k.create_agent(aa).unwrap();
+        k.create_agent(ab).unwrap();
+        // A perception rule reading `agents.recipient`, which exists ONLY when `nexus_view` transforms a composition event.
+        k.perception_rules.push(PerceptionRule {
+            id: "perception:dispatch".into(),
+            event_type: "dispatch.note".into(),
+            subject: PerceptionSource::EventSubject,
+            predicate: PerceptionSource::Literal("note".into()),
+            value: PerceptionSource::Payload("text".into()),
+            confidence: 1000,
+            confidence_from: None,
+            recipients: PerceptionRecipients::Payload("agents.recipient".into()),
+            expires_after: None,
+            evidence_fields: vec![],
+        });
+        k.start().unwrap();
+        k
+    };
+    let witnessed_ev = |source: &str, seq: u64, subject: &str, open: bool, witnesses: &[&str]| Event {
+        event_id: format!("{source}:event:{seq}"),
+        source: source.into(),
+        sequence: seq,
+        tick: 1,
+        event_type: "thing.changed".into(),
+        actor_id: None,
+        subject_ids: vec![subject.into()],
+        payload: Value::map([
+            ("open", open.into()),
+            ("witnesses", Value::List(witnesses.iter().map(|w| Value::from(*w)).collect())),
+        ]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: WITNESSED.into(),
+        schema_version: 1,
+    };
+    let dispatch_note_ev = |seq: u64, entity: &str, text: &str| Event {
+        event_id: format!("edict:world:event:{seq}"),
+        source: "edict:world".into(),
+        sequence: seq,
+        tick: 1,
+        event_type: "dispatch.note".into(),
+        actor_id: None,
+        subject_ids: vec![entity.into()],
+        payload: Value::map([("recipient", entity.into()), ("text", text.into())]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: PUBLIC_POLICY.into(),
+        schema_version: 1,
+    };
+    let pre_gap_batch = || {
+        vec![
+            witnessed_ev("edict:world", 1, "gate", true, &["agent:a"]),      // fills observation_queue (depth = 1)
+            witnessed_ev("edict:world", 2, "lantern", true, &["agent:a"]),   // carried in deferred_events (contradicted by snapshot)
+            witnessed_ev("edict:world", 3, "torch", true, &["agent:a"]),     // carried in deferred_events (omitted from snapshot)
+            dispatch_note_ev(4, "person:a", "rumor"),                        // carried in deferred_events (needs nexus_view; contradicted)
+            witnessed_ev("edict:other", 5, "tower", true, &["agent:a"]),     // second source carried in deferred_events (must survive!)
+        ]
+    };
+    let submit_waiting = |k: &mut AnimusKernel, id: &str, agent: &str| {
+        let epoch = k.fidelity.leases.current(agent).map_or(1, |l| l.epoch);
+        k.submit_intent(ActionIntent {
+            intent_id: id.into(),
+            agent_id: agent.into(),
+            action_type: "act:wait".into(),
+            parameters: Value::Null,
+            requested_tick: 0,
+            deadline_tick: Some(50),
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: format!("gap-nx/{id}"),
+            execution_epoch: epoch,
+            status: IntentStatus::Dispatched,
+            executor_id: animus::DEFAULT_EXECUTOR.into(),
+            progress: 0,
+            reservations: vec![],
+        })
+        .unwrap()
+    };
+    let snapshot_facts = || {
+        vec![
+            Fact::new("lantern", "open", false.into(), 9, "r9", "world.lights"),
+            Fact::new("person:a", "note", "official".into(), 9, "r9", "world.notes"),
+        ]
+    };
+
+    // (a) Direct `DecisionCollector::resynchronize` path (both live and restored twins).
+    {
+        let mut k = make_contract_kernel("gap-nx-direct");
+        DecisionCollector::observe_events(&mut k, &pre_gap_batch()).unwrap();
+        assert_eq!(k.deferred_events(), 4, "ev1 fills queue; ev2..ev5 carried in deferred_events");
+        assert_eq!(held(&k, "agent:a", "lantern.open"), Value::Unknown);
+
+        // Save/restore while carried events sit in `deferred_events` to verify restored-path parity too.
+        let snap = k.export_snapshot();
+        let mut kr = make_contract_kernel("gap-nx-direct");
+        kr.restore_snapshot(&snap).unwrap();
+        assert_eq!(kr.state_hash(), k.state_hash());
+
+        for kx in [&mut k, &mut kr] {
+            kx.plans.insert("agent:a".into(), plan_on("person:a.note"));
+            submit_waiting(kx, "intent.nx.note", "agent:a");
+        }
+
+        let wf = FactWorld { facts: snapshot_facts(), read: None, answers: true };
+        let ff = wf.get_frontier("world").unwrap();
+        DecisionCollector::resynchronize(&mut k, &wf, &observer, &ff).unwrap();
+        DecisionCollector::resynchronize(&mut kr, &wf, &observer, &ff).unwrap();
+
+        for kx in [&k, &kr] {
+            assert_eq!(kx.deferred_events(), 1, "only edict:other's carried event survives resynchronize (V-017)");
+            assert!(!kx.plans["agent:a"].valid, "plan resting on deferred nexus_view fact invalidated");
+            assert_eq!(kx.intents["intent.nx.note"].status, IntentStatus::Cancelled, "waiting intent cancelled");
+        }
+        assert_eq!(kr.state_hash(), k.state_hash());
+
+        // Tick 1 drains gate, torch, snapshot:lantern and snapshot:person:a.note while edict:other's tower stays carried.
+        k.step(1, 100).unwrap();
+        kr.step(1, 100).unwrap();
+        for kx in [&k, &kr] {
+            assert_eq!(held(kx, "agent:a", "gate.open"), Value::Bool(true));
+            assert_eq!(held(kx, "agent:a", "lantern.open"), Value::Bool(false), "carried pre-gap lantern corrected to snapshot false");
+            assert_eq!(sources_of(kx, "agent:a", "lantern.open"), BTreeSet::from(["snapshot:edict:world".to_string()]));
+            let lantern_eps: Vec<&Value> = kx.beliefs["agent:a"]
+                .episodes
+                .iter()
+                .filter(|e| e.subject == "lantern" && e.predicate == "open")
+                .map(|e| &e.value)
+                .collect();
+            assert_eq!(lantern_eps, vec![&Value::Bool(false)], "contradicted pre-gap lantern.open = true was never believed");
+            assert_eq!(held(kx, "agent:a", "torch.open"), Value::Bool(true), "committed pre-gap carried event omitted from snapshot survives");
+            assert_eq!(sources_of(kx, "agent:a", "torch.open"), BTreeSet::from(["edict:world".to_string()]));
+            assert_eq!(
+                held(kx, "agent:a", "person:a.note"),
+                Value::from("official"),
+                "deferred composition event perceived via nexus_view and reconciled to snapshot value"
+            );
+            assert_eq!(sources_of(kx, "agent:a", "person:a.note"), BTreeSet::from(["snapshot:edict:world".to_string()]));
+            let note_eps: Vec<&Value> = kx.beliefs["agent:a"]
+                .episodes
+                .iter()
+                .filter(|e| e.subject == "person:a" && e.predicate == "note")
+                .map(|e| &e.value)
+                .collect();
+            assert_eq!(note_eps, vec![&Value::from("official")], "stale pre-gap rumor was never believed");
+            // Unwitnessed agent:b learns nothing from any of the events or snapshot facts (V-005).
+            assert_eq!(held(kx, "agent:b", "lantern.open"), Value::Unknown);
+            assert_eq!(held(kx, "agent:b", "torch.open"), Value::Unknown);
+            assert_eq!(held(kx, "agent:b", "person:a.note"), Value::Unknown);
+            // Second source's carried event was NOT drained by resynchronize; it waits for the next tick.
+            assert_eq!(kx.deferred_events(), 1);
+            assert_eq!(held(kx, "agent:a", "tower.open"), Value::Unknown);
+        }
+        assert_eq!(kr.state_hash(), k.state_hash());
+
+        // Tick 2 delivers edict:other's carried event untouched (V-017).
+        k.step(2, 100).unwrap();
+        kr.step(2, 100).unwrap();
+        for kx in [&k, &kr] {
+            assert_eq!(kx.deferred_events(), 0);
+            assert_eq!(held(kx, "agent:a", "tower.open"), Value::Bool(true), "second source's carried event delivers on subsequent tick");
+            assert_eq!(sources_of(kx, "agent:a", "tower.open"), BTreeSet::from(["edict:other".to_string()]));
+            assert_eq!(held(kx, "agent:a", "lantern.open"), Value::Bool(false));
+        }
+        assert_eq!(kr.state_hash(), k.state_hash());
+    }
+
+    // (b) `DecisionCollector::collect_decisions` hitting `HistoryGap` and `StaleCursor` under `max_queue_depth = 1`
+    // (including provisional abort restoring `deferred_events` untouched before committing, and verifying that
+    // `note_revision` scopes its deferred-events check to the gapped world so `edict:other`'s carried event does not
+    // block `edict:world`'s replanned intent from naming `expected_revisions = {"edict:world": "r9"}`).
+    for gap_code in [ErrorCode::HistoryGap, ErrorCode::StaleCursor] {
+        use animus::motivation::{AgentActionDef, GoalDef};
+        let mut k = make_contract_kernel(&format!("gap-nx-collect-{}", gap_code.as_str()));
+        k.goals.push(GoalDef {
+            id: "goal:relight".into(),
+            priority_class: 5,
+            urgency: 100,
+            preference: 0,
+            obligation: 0,
+            expected_benefit: 50,
+            estimated_cost: 0,
+            risk: 0,
+            desired_state: BTreeMap::from([("lantern.relighted".to_string(), Value::Bool(true))]),
+            min_commitment_ticks: 0,
+            interruptible: true,
+            need_trigger: None,
+            eligibility: BTreeMap::from([("lantern.open".to_string(), Value::Bool(false))]),
+            terms: vec![],
+        });
+        k.actions.push(AgentActionDef {
+            id: "action:relight".into(),
+            preconditions: BTreeMap::from([("lantern.open".to_string(), Value::Bool(false))]),
+            predicted_effects: BTreeMap::from([("lantern.relighted".to_string(), Value::Bool(true))]),
+            cost: 1,
+            duration_ticks: 1,
+            required_capabilities: BTreeSet::new(),
+            required_reservations: vec![],
+            interruptible: true,
+            parameters: vec![],
+        });
+        DecisionCollector::observe_events(&mut k, &pre_gap_batch()).unwrap();
+        assert_eq!(k.deferred_events(), 4);
+        k.plans.insert("agent:a".into(), plan_on("lantern.open"));
+        submit_waiting(&mut k, "intent.nx.col", "agent:a");
+        let before_hash = k.state_hash();
+
+        let gap_world = FactWorld { facts: snapshot_facts(), read: Some(gap_code), answers: true };
+
+        // Provisional abort discards resynchronize effects and restores all 4 deferred events untouched (GEN-05).
+        DecisionCollector::collect_decisions(&mut k, "tx:abort", 1, &gap_world, &observer, 100).unwrap();
+        DecisionCollector::abort_decisions(&mut k, "tx:abort").unwrap();
+        assert_eq!(k.deferred_events(), 4, "abort restores carried deferred_events");
+        assert_eq!(k.state_hash(), before_hash, "abort leaves kernel unchanged");
+
+        // Committed collection hitting HistoryGap / StaleCursor reconciles pre-gap deferred events via nexus_view,
+        // preserves edict:other's carried event, and dispatches agent:a's replanned intent under frontier revision r9.
+        let collected = DecisionCollector::collect_decisions(&mut k, "tx:commit", 1, &gap_world, &observer, 100).unwrap();
+        DecisionCollector::commit_decisions(&mut k, "tx:commit").unwrap();
+        assert_eq!(k.intents["intent.nx.col"].status, IntentStatus::Cancelled);
+        assert_eq!(collected.len(), 1, "agent:a replans and dispatches after gap without being blocked by edict:other's carried event");
+        assert_eq!(collected[0].action_type, "action:relight");
+        assert_eq!(
+            collected[0].expected_revisions,
+            BTreeMap::from([("edict:world".to_string(), "r9".to_string())]),
+            "note_revision scopes deferred-event check to edict:world (V-017)"
+        );
+        assert_eq!(held(&k, "agent:a", "lantern.open"), Value::Bool(false));
+        assert_eq!(sources_of(&k, "agent:a", "lantern.open"), BTreeSet::from(["snapshot:edict:world".to_string()]));
+        assert_eq!(held(&k, "agent:a", "torch.open"), Value::Bool(true));
+        assert_eq!(held(&k, "agent:a", "person:a.note"), Value::from("official"));
+        assert_eq!(sources_of(&k, "agent:a", "person:a.note"), BTreeSet::from(["snapshot:edict:world".to_string()]));
+        assert_eq!(held(&k, "agent:b", "lantern.open"), Value::Unknown);
+        assert_eq!(held(&k, "agent:b", "torch.open"), Value::Unknown);
+        assert_eq!(held(&k, "agent:b", "person:a.note"), Value::Unknown);
+        assert_eq!(k.deferred_events(), 1, "edict:other's carried event survives collect_decisions gap");
+        assert_eq!(held(&k, "agent:a", "tower.open"), Value::Unknown);
+
+        // Next tick delivers edict:other's carried event.
+        k.step(2, 100).unwrap();
+        assert_eq!(k.deferred_events(), 0);
+        assert_eq!(held(&k, "agent:a", "tower.open"), Value::Bool(true));
+        assert_eq!(sources_of(&k, "agent:a", "tower.open"), BTreeSet::from(["edict:other".to_string()]));
+    }
 }

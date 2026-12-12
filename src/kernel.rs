@@ -3839,16 +3839,18 @@ impl AnimusKernel {
 
     /// Resynchronizes the scope of provider `pid` after a gap in its event stream (spec 6.3: "On a gap, suspend
     /// operations that depend on affected facts and request a replacement snapshot"; spec 18: "Provider event gap
-    /// | Resynchronize the affected scope"). A detected gap hands the events committed contiguously before it as
-    /// `before`, and they are perceived as any others; a history the provider says is gone (`HISTORY_GAP`, NEXUS
-    /// §10, §20) hands none. The caller has set the cursor to `new_cursor` under its own key; on the composition
-    /// path the snapshot is the world's facts at its frontier and `pid` its instance id, the name its events are
-    /// perceived under. The snapshot's cursor is where the stream resumes, strictly after it (the
-    /// events after the gap in the same page are not perceived: the snapshot is the state they led to). Each fact
-    /// of the snapshot reaches, as an observation named after the snapshot, the actors that hold a belief or a
-    /// pending observation from the gapped provider about it (what it confirms stands, what it contradicts is
-    /// replaced — and a contradicted pending observation is removed before it is believed — a stale belief,
-    /// refreshed; spec 18) and teaches nobody else (V-005); a fact with arguments names no belief and is not
+    /// | Resynchronize the affected scope"). Pre-gap events from `pid` still carried in `deferred_events` are
+    /// drained first (leaving other providers' carried events untouched, V-017) and perceived through the same
+    /// `nexus_view` that `perceive_deferred` applies on the composition path; a detected gap also hands the events
+    /// committed contiguously before it as `before`, and they are perceived as any others; a history the provider
+    /// says is gone (`HISTORY_GAP`, NEXUS §10, §20) hands none. The caller has set the cursor to `new_cursor` under
+    /// its own key; on the composition path the snapshot is the world's facts at its frontier and `pid` its instance
+    /// id, the name its events are perceived under. The snapshot's cursor is where the stream resumes, strictly
+    /// after it (the events after the gap in the same page are not perceived: the snapshot is the state they led
+    /// to). Each fact of the snapshot reaches, as an observation named after the snapshot, the actors that hold a
+    /// belief or a pending observation from the gapped provider about it (what it confirms stands, what it
+    /// contradicts is replaced — and a contradicted pending observation is removed before it is believed — a stale
+    /// belief, refreshed; spec 18) and teaches nobody else (V-005); a fact with arguments names no belief and is not
     /// applied. The place the snapshot holds for an actor's individual is that actor's location, as the record's
     /// is at a registration (AUTH-005). What the lost events changed cannot be known, so every plan resting on a
     /// belief or pending observation whose source is the gapped provider is suspended and its actor wakes, as a
@@ -3856,20 +3858,28 @@ impl AnimusKernel {
     /// unaffected goes on). One kernel event records the resynchronization with the old and the new cursor (spec 19).
     fn resynchronize(&mut self, pid: &str, old_cursor: u64, new_cursor: u64, before: &[nexus::Event], snap: &WorldSnapshot, now: Tick) {
         // Pre-gap events from `pid` still carried in `deferred_events` belong to the stream before this gap:
-        // perceive them now so their facts are reconciled with the snapshot and cannot replay stale pre-gap values
-        // on a later tick, leaving other providers' carried events untouched (V-017).
+        // perceive them now (applying `nexus_view` on composition events, matching `perceive_deferred`) so their
+        // facts are reconciled with the snapshot and cannot replay stale pre-gap values on a later tick, leaving
+        // other providers' carried events untouched (V-017).
         if !self.deferred_events.is_empty() {
             let mut kept = VecDeque::with_capacity(self.deferred_events.len());
             let mut pre_gap = Vec::new();
             for d in self.deferred_events.drain(..) {
                 if d.source.as_deref().unwrap_or(&d.event.source) == pid {
-                    pre_gap.push(d.event);
+                    pre_gap.push(d);
                 } else {
                     kept.push_back(d);
                 }
             }
             self.deferred_events = kept;
-            for ev in &pre_gap {
+            let mut bindings: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
+            for d in &pre_gap {
+                let composition = d.source.is_none();
+                if composition && bindings.is_none() {
+                    bindings = Some(self.actor_bindings());
+                }
+                let view = composition.then(|| self.nexus_view(&d.event, bindings.as_ref().expect("built above")));
+                let ev = view.as_ref().unwrap_or(&d.event);
                 self.perceive_event(pid, ev, now);
             }
         }
@@ -3965,7 +3975,9 @@ impl AnimusKernel {
     }
 
     /// Resynchronizes from a world behind the NEXUS contract at `frontier`: its facts there, as the kernel's observer
-    /// may read them, are the replacement snapshot (spec 6.3), and the journal is read on from the frontier's cursor.
+    /// may read them, are the replacement snapshot (spec 6.3), `resynchronize` drains and reconciles only this
+    /// world's carried `deferred_events` while leaving other providers' carried events untouched (V-017), and the
+    /// journal is read on from the frontier's cursor.
     fn resynchronize_with(&mut self, world: &dyn nexus::Provider, observer: &nexus::Observer, frontier: &nexus::Frontier, tick: Tick) -> Result<()> {
         let page = world.query_at(Some(frontier), &nexus::SharedQuery::Facts { subject: None, predicate: None }.to_value(), observer)?;
         let snapshot = WorldSnapshot {
@@ -3976,8 +3988,6 @@ impl AnimusKernel {
         };
         let source = world.describe().instance_id;
         let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
-        // What was carried from before the gap is the old stream's: the snapshot replaces it.
-        self.deferred_events.clear();
         self.provider_cursors.insert("nexus".into(), snapshot.cursor);
         self.resynchronize(&source, cursor, snapshot.cursor, &[], &snapshot, tick);
         Ok(())
@@ -4974,11 +4984,11 @@ impl AnimusKernel {
 
     /// Records, for this step, the revision `head` names for `world` when the read reached that head (`read_to`) and
     /// the kernel perceived all of it, so its actors' beliefs from that world are what the world held at that
-    /// revision. A read that stopped short of the head, or events still carried for want of room, leave the world
+    /// revision. A read that stopped short of the head, or events of that world still carried for want of room, leave it
     /// pending: its actors' beliefs are behind it, and a step resting on its facts waits for the next read.
     fn note_revision(&mut self, world: &str, read_to: u64, head: Option<(u64, String)>) {
         let Some((head_cursor, revision)) = head else { return };
-        if read_to >= head_cursor && self.deferred_events.is_empty() {
+        if read_to >= head_cursor && self.deferred_events.iter().all(|d| d.source.as_deref().unwrap_or(&d.event.source) != world) {
             self.pending_revisions.remove(world);
             self.provider_revisions.insert(world.to_string(), revision);
         } else {
