@@ -1055,3 +1055,341 @@ fn resynchronize_reconciles_snapshot_and_query_sourced_beliefs_and_plans() {
     knx.step(2, 10).unwrap();
     assert_eq!(held(&knx, "agent:a", "gate.open"), Value::Bool(true));
 }
+
+/// BA-CAR-001 AN-08.T3 ("A simulated event gap produces the correct permitted belief state after resynchronization.
+/// Stale beliefs and dependent plans are reconciled."), spec 6.3 ("On a gap, suspend operations that depend on
+/// affected facts and request a replacement snapshot"), V-005, V-016, V-017, GEN-04 and GEN-05.
+///
+/// Resynchronization includes recipients that hold a fact from the gapped provider only through pending observations
+/// in `observation_queue` or `deferred_observations` (from contiguous pre-gap events `before`, from `ask_location` /
+/// `ask_route` queries queued before the gap step, or from `observe_events` on the contract path), replaces
+/// contradicted queued facts before they are believed (or put to a beliefs-owning world), invalidates plans and
+/// cancels waiting intents resting on those queued facts, drains pre-gap `deferred_events` from the gapped provider
+/// so they cannot overwrite the snapshot on a later tick, and handles multi-source beliefs (`{"setup", <pid>}`) and
+/// a third sequential gap without touching other providers or uninformed actors.
+#[test]
+fn resynchronize_reconciles_pending_pre_gap_and_query_observations() {
+    use animus::types::{ActionIntent, IntentStatus};
+
+    let submit_waiting = |k: &mut AnimusKernel, id: &str, agent: &str, to: &str| {
+        k.submit_intent(ActionIntent {
+            intent_id: id.into(),
+            agent_id: agent.into(),
+            action_type: "go".into(),
+            parameters: Value::map([("to", to.into())]),
+            requested_tick: k.tick(),
+            deadline_tick: Some(50),
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: format!("gap-pending/{id}"),
+            execution_epoch: 1,
+            status: IntentStatus::Dispatched,
+            executor_id: animus::DEFAULT_EXECUTOR.into(),
+            progress: 0,
+            reservations: vec![],
+        })
+        .unwrap()
+    };
+
+    // 1. Contiguous pre-gap event `seq=2` (`before`) teaches `agent:a` a new fact `lantern.open = true` that lost
+    // event `seq=3` flips to `false` (snapshot at cursor 3 holds `lantern.open = false`), confirms `lamp.open = true`,
+    // and omits `torch.open = true`; unwitnessed `agent:b` learns none of them (V-005).
+    let world = GapFeed::new("provider:world");
+    let mut k = AnimusKernel::new(KernelConfig::new("gap-before", 1));
+    for id in ["agent:a", "agent:b"] {
+        k.create_agent(AgentRecord::new(id, "resident")).unwrap();
+    }
+    k.register_provider(Box::new(world.clone())).unwrap();
+    k.start().unwrap();
+
+    world.commit(1, "gate", Value::map([("open", true.into())]), None);
+    k.step(1, 100).unwrap();
+    assert_eq!(cursor_of(&k), 1);
+
+    // Pre-gap contiguous events: seq=2 (lantern=true, contradicted by snapshot), seq=3 (lamp=true, confirmed),
+    // seq=4 (torch=true, omitted by snapshot); seq=5 is lost; seq=6 triggers gap.
+    world.commit(2, "lantern", Value::map([("open", true.into())]), Some(vec!["agent:a"]));
+    world.commit(3, "lamp", Value::map([("open", true.into())]), Some(vec!["agent:a"]));
+    world.commit(4, "torch", Value::map([("open", true.into())]), Some(vec!["agent:a"]));
+    world.commit(6, "bell", Value::map([("open", true.into())]), None);
+    world.snapshot_is(
+        5,
+        vec![
+            Fact::new("lantern", "open", false.into(), 2, "r5", "world.lights"),
+            Fact::new("lamp", "open", true.into(), 2, "r5", "world.lights"),
+        ],
+    );
+    k.step(2, 100).unwrap();
+
+    assert_eq!(held(&k, "agent:a", "lantern.open"), Value::Bool(false), "contradicted pre-gap fact is corrected to snapshot value");
+    assert_eq!(sources_of(&k, "agent:a", "lantern.open"), BTreeSet::from(["snapshot:provider:world".to_string()]));
+    let lantern_episodes: Vec<&Value> = k.beliefs["agent:a"]
+        .episodes
+        .iter()
+        .filter(|e| e.subject == "lantern" && e.predicate == "open")
+        .map(|e| &e.value)
+        .collect();
+    assert_eq!(lantern_episodes, vec![&Value::Bool(false)], "contradicted queued observation is corrected before it is believed");
+    assert_eq!(held(&k, "agent:a", "lamp.open"), Value::Bool(true), "confirmed pre-gap fact stands");
+    assert_eq!(held(&k, "agent:a", "torch.open"), Value::Bool(true), "omitted pre-gap fact stands");
+    assert_eq!(held(&k, "agent:b", "lantern.open"), Value::Unknown, "unwitnessed actor learns nothing from snapshot (V-005)");
+    assert_eq!(held(&k, "agent:b", "lamp.open"), Value::Unknown);
+    assert_eq!(held(&k, "agent:b", "torch.open"), Value::Unknown);
+
+    // 2. `ask_location` and `ask_route` queue `query:<pid>` observations right BEFORE a step that hits HistoryGap
+    // (using max_queue_depth = 1 so observations sit in BOTH `observation_queue` and `deferred_observations`).
+    let qworld = GapFeed::new("provider:world");
+    let qother = GapFeed::new("provider:other");
+    qworld.answers("location", Value::map([("access", "open".into()), ("capacity", 5.into())]));
+    qworld.answers("route", Value::map([("duration", 4.into()), ("risk", 1.into())]));
+    qother.answers("location", Value::map([("access", "open".into())]));
+
+    let mut cfg = KernelConfig::new("gap-pending-query", 1);
+    cfg.max_queue_depth = 1;
+    let mut kq = AnimusKernel::new(cfg.clone());
+    for id in ["agent:loc", "agent:route", "agent:other", "agent:uninformed"] {
+        kq.create_agent(AgentRecord::new(id, "resident")).unwrap();
+    }
+    kq.register_provider(Box::new(qworld.clone())).unwrap();
+    kq.register_provider(Box::new(qother.clone())).unwrap();
+    kq.start().unwrap();
+
+    // Queue query observations WITHOUT stepping yet, so they remain pending in observation_queue / deferred_observations.
+    kq.ask_location("provider:world", "agent:loc", "place:market").unwrap();
+    kq.ask_route("provider:world", "agent:route", "place:home", "place:market").unwrap();
+    kq.ask_location("provider:other", "agent:other", "place:market").unwrap();
+    assert!(kq.deferred_observations() >= 2, "pending query observations spill into deferred_observations");
+    assert_eq!(held(&kq, "agent:loc", "place:market.access"), Value::Unknown, "not believed yet");
+
+    // Plans and waiting Dispatched intents depending on the queued query facts.
+    kq.plans.insert("agent:loc".into(), plan_on("place:market.access"));
+    kq.plans.insert("agent:route".into(), plan_on("place:market.route"));
+    kq.plans.insert("agent:other".into(), plan_on("place:market.access"));
+    for a in kq.agents.values_mut() {
+        a.next_decision_tick = 99;
+    }
+    let iloc = submit_waiting(&mut kq, "intent.q.loc", "agent:loc", "place:market.access");
+    let iroute = submit_waiting(&mut kq, "intent.q.route", "agent:route", "place:market.route");
+    let iother = submit_waiting(&mut kq, "intent.q.other", "agent:other", "place:market.access");
+
+    // Checkpoint before the gap step (GEN-04).
+    let qsnap = kq.export_snapshot();
+    let qworld_r = qworld.snapshot_clone();
+    let qother_r = qother.snapshot_clone();
+    let mut kqr = AnimusKernel::new(cfg);
+    kqr.restore_snapshot(&qsnap).unwrap();
+    kqr.register_provider(Box::new(qworld_r.clone())).unwrap();
+    kqr.register_provider(Box::new(qother_r.clone())).unwrap();
+    kqr.start().unwrap();
+    assert_eq!(kqr.state_hash(), kq.state_hash());
+
+    // Immediately hit HistoryGap on provider:world; snapshot closes place:market.access and omits place:market.route.
+    for w in [&qworld, &qworld_r] {
+        w.set_history_gap(true);
+        w.snapshot_is(10, vec![Fact::new("place:market", "access", "closed".into(), 1, "r10", "world.places")]);
+    }
+    kq.step(1, 100).unwrap();
+    kqr.step(1, 100).unwrap();
+
+    for kx in [&kq, &kqr] {
+        assert_eq!(held(kx, "agent:loc", "place:market.access"), Value::from("closed"), "pending query:<pid> observation refreshed from snapshot");
+        assert_eq!(sources_of(kx, "agent:loc", "place:market.access"), BTreeSet::from(["snapshot:provider:world".to_string()]));
+        let access_eps: Vec<&Value> = kx.beliefs["agent:loc"]
+            .episodes
+            .iter()
+            .filter(|e| e.subject == "place:market" && e.predicate == "access")
+            .map(|e| &e.value)
+            .collect();
+        assert_eq!(access_eps, vec![&Value::from("closed")], "stale queued query:<pid> value was never believed");
+        assert!(!kx.plans["agent:loc"].valid, "plan resting on pending query:<pid> observation invalidated");
+        assert_eq!(kx.intents[&iloc].status, IntentStatus::Cancelled, "waiting intent resting on pending query:<pid> cancelled");
+
+        assert!(!kx.plans["agent:route"].valid, "plan resting on pending query:<pid> route invalidated even when omitted from snapshot");
+        assert_eq!(kx.intents[&iroute].status, IntentStatus::Cancelled, "waiting intent resting on pending query:<pid> route cancelled");
+        assert!(kx.agents["agent:route"].next_decision_tick <= 1);
+
+        assert_eq!(held(kx, "agent:other", "place:market.access"), Value::from("open"), "other provider pending query untouched (V-017)");
+        assert_eq!(sources_of(kx, "agent:other", "place:market.access"), BTreeSet::from(["query:provider:other".to_string()]));
+        assert_eq!(kx.intents[&iother].status, IntentStatus::Dispatched, "other provider waiting intent is not cancelled by provider:world gap");
+        assert!(kx.filter_events(Some("agent:other"), Some(event::INTENT_CANCELLED)).is_empty());
+
+        assert_eq!(held(kx, "agent:uninformed", "place:market.access"), Value::Unknown, "uninformed actor stays Unknown (V-005)");
+    }
+    assert_eq!(kqr.state_hash(), kq.state_hash(), "restored twin matches uninterrupted kernel hash (GEN-04)");
+
+    // 3. Beliefs-owning world (`agent.beliefs`): a queued pre-gap observation contradicted by the snapshot puts ONLY
+    // the corrected snapshot value to the world (never the stale pre-gap value blocking `offer_belief`).
+    #[derive(Clone)]
+    struct BeliefsGapWorld {
+        feed: GapFeed,
+        puts: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+    impl WorldProvider for BeliefsGapWorld {
+        fn describe(&self) -> ProviderInfo {
+            ProviderInfo {
+                id: self.feed.id.clone(),
+                read_only: false,
+                supports_cancel: false,
+                authority_scopes: vec![nexus::ownership::family::BELIEFS.into()],
+            }
+        }
+        fn snapshot(&self) -> Result<WorldSnapshot> {
+            self.feed.snapshot()
+        }
+        fn watermark(&self) -> Tick {
+            self.feed.watermark()
+        }
+        fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<Event>> {
+            self.feed.poll_events(after_cursor, limit)
+        }
+        fn query(&self, query: &Value) -> Result<Value> {
+            self.feed.query(query)
+        }
+        fn validate(&self, _command_type: &str, _params: &Value) -> Result<bool> {
+            Ok(true)
+        }
+        fn submit(&mut self, command_id: &str, command_type: &str, params: &Value) -> Result<Receipt> {
+            self.puts.lock().unwrap().push((command_type.to_string(), params.clone()));
+            Ok(Receipt::new(command_id, nexus::Status::Completed))
+        }
+        fn status(&self, command_id: &str) -> Result<Receipt> {
+            Ok(Receipt::new(command_id, nexus::Status::Completed))
+        }
+        fn boxed_clone(&self) -> Box<dyn WorldProvider> {
+            Box::new(self.clone())
+        }
+    }
+    let bw = BeliefsGapWorld { feed: GapFeed::new("provider:world"), puts: Arc::new(Mutex::new(Vec::new())) };
+    let mut kb = AnimusKernel::new(KernelConfig::new("gap-beliefs-world", 1));
+    let mut aa = AgentRecord::new("agent:a", "resident");
+    aa.world_entity = Some(RecordRef::new("provider:world", "person", "a").unwrap());
+    kb.create_agent(aa).unwrap();
+    kb.register_provider(Box::new(bw.clone())).unwrap();
+    kb.start().unwrap();
+    bw.feed.commit(1, "lantern", Value::map([("open", true.into())]), Some(vec!["agent:a"]));
+    bw.feed.commit(3, "bell", Value::map([("open", true.into())]), None);
+    bw.feed.snapshot_is(2, vec![Fact::new("lantern", "open", false.into(), 1, "r2", "world.lights")]);
+    kb.step(1, 100).unwrap();
+    assert_eq!(held(&kb, "agent:a", "lantern.open"), Value::Bool(false));
+    let puts = bw.puts.lock().unwrap();
+    assert_eq!(puts.len(), 1, "exactly one belief put for the reconciled fact");
+    assert_eq!(puts[0].1.get("proposition").and_then(|p| p.get("value")), Some(&Value::Bool(false)), "beliefs-owning world receives corrected snapshot value, not stale pre-gap value");
+    assert_eq!(puts[0].1.get("source"), Some(&Value::from("snapshot:provider:world")));
+
+    // 4. Third sequential gap AND multi-source belief `{"setup", "provider:world"}`.
+    let w3 = GapFeed::new("provider:world");
+    let mut k3 = AnimusKernel::new(KernelConfig::new("gap-third-multi", 1));
+    for id in ["agent:multi", "agent:setup_only", "agent:uninformed"] {
+        k3.create_agent(AgentRecord::new(id, "resident")).unwrap();
+    }
+    k3.register_provider(Box::new(w3.clone())).unwrap();
+    k3.start().unwrap();
+
+    // Multi-source belief: setup + provider:world agree on gate.open = true; setup_only has only {"setup"}.
+    believe(&mut k3, "agent:multi", "gate.open", true.into());
+    believe(&mut k3, "agent:setup_only", "gate.open", true.into());
+    w3.commit(1, "gate", Value::map([("open", true.into())]), Some(vec!["agent:multi"]));
+    k3.step(1, 100).unwrap();
+    assert_eq!(sources_of(&k3, "agent:multi", "gate.open"), BTreeSet::from(["provider:world".to_string(), "setup".to_string()]));
+    assert_eq!(sources_of(&k3, "agent:setup_only", "gate.open"), BTreeSet::from(["setup".to_string()]));
+
+    // Gap #1: flips multi-source belief to false; setup_only untouched.
+    k3.plans.insert("agent:multi".into(), plan_on("gate.open"));
+    k3.plans.insert("agent:setup_only".into(), plan_on("gate.open"));
+    let im1 = submit_waiting(&mut k3, "intent.m.1", "agent:multi", "gate.open");
+    let is1 = submit_waiting(&mut k3, "intent.s.1", "agent:setup_only", "gate.open");
+    w3.commit(3, "bell", Value::map([("open", true.into())]), None);
+    w3.snapshot_is(2, vec![Fact::new("gate", "open", false.into(), 2, "r2", "world.gates")]);
+    k3.step(2, 100).unwrap();
+    assert_eq!(held(&k3, "agent:multi", "gate.open"), Value::Bool(false), "multi-source belief refreshed on gap #1");
+    assert_eq!(sources_of(&k3, "agent:multi", "gate.open"), BTreeSet::from(["snapshot:provider:world".to_string()]));
+    assert!(!k3.plans["agent:multi"].valid);
+    assert_eq!(k3.intents[&im1].status, IntentStatus::Cancelled);
+    assert_eq!(held(&k3, "agent:setup_only", "gate.open"), Value::Bool(true), "setup-only belief untouched");
+    assert!(k3.plans["agent:setup_only"].valid);
+    assert_eq!(k3.intents[&is1].status, IntentStatus::Dispatched);
+
+    // Gap #2: flips back to true.
+    w3.commit(5, "horn", Value::map([("open", true.into())]), None);
+    w3.snapshot_is(4, vec![Fact::new("gate", "open", true.into(), 3, "r4", "world.gates")]);
+    k3.step(3, 100).unwrap();
+    assert_eq!(held(&k3, "agent:multi", "gate.open"), Value::Bool(true));
+
+    // Gap #3: flips to false again, invalidating plan and cancelling waiting intent on the third sequential gap.
+    k3.plans.insert("agent:multi".into(), plan_on("gate.open"));
+    let im3 = submit_waiting(&mut k3, "intent.m.3", "agent:multi", "gate.open");
+    w3.commit(7, "drum", Value::map([("open", true.into())]), None);
+    w3.snapshot_is(6, vec![Fact::new("gate", "open", false.into(), 4, "r6", "world.gates")]);
+    k3.step(4, 100).unwrap();
+    assert_eq!(held(&k3, "agent:multi", "gate.open"), Value::Bool(false), "third sequential gap refreshes snapshot-sourced belief");
+    assert!(!k3.plans["agent:multi"].valid, "third sequential gap invalidates dependent plan");
+    assert_eq!(k3.intents[&im3].status, IntentStatus::Cancelled, "third sequential gap cancels waiting intent");
+    assert_eq!(held(&k3, "agent:uninformed", "gate.open"), Value::Unknown);
+
+    // 5. NEXUS contract path: `observe_events` queues a pending observation, then `DecisionCollector::resynchronize`
+    // fires before `step` drains it -> contradicted pending observation is corrected before being believed and its
+    // dependent plan/intent are invalidated/cancelled.
+    let observer = Observer::unrestricted("animus");
+    let mut knx = AnimusKernel::new(KernelConfig::new("gap-nexus-pending", 1));
+    for id in ["agent:a", "agent:b"] {
+        knx.create_agent(AgentRecord::new(id, "watcher")).unwrap();
+    }
+    knx.start().unwrap();
+    let ev = Event {
+        event_id: "edict:world:event:1".into(),
+        source: "edict:world".into(),
+        sequence: 1,
+        tick: 1,
+        event_type: "thing.changed".into(),
+        actor_id: None,
+        subject_ids: vec!["lantern".into()],
+        payload: Value::map([("open", true.into()), ("witnesses", Value::List(vec!["agent:a".into()]))]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: WITNESSED.into(),
+        schema_version: 1,
+    };
+    DecisionCollector::observe_events(&mut knx, &[ev]).unwrap();
+    assert_eq!(held(&knx, "agent:a", "lantern.open"), Value::Unknown, "queued, not drained yet");
+    knx.plans.insert("agent:a".into(), plan_on("lantern.open"));
+    let inx = submit_waiting(&mut knx, "intent.nx.pending", "agent:a", "lantern.open");
+    let wf = FactWorld { facts: vec![Fact::new("lantern", "open", false.into(), 9, "r9", "world.lights")], read: None, answers: true };
+    let ff = wf.get_frontier("w").unwrap();
+    DecisionCollector::resynchronize(&mut knx, &wf, &observer, &ff).unwrap();
+    assert!(!knx.plans["agent:a"].valid, "contract resynchronize invalidates plan resting on pending observation");
+    assert_eq!(knx.intents[&inx].status, IntentStatus::Cancelled);
+    knx.step(1, 10).unwrap();
+    assert_eq!(held(&knx, "agent:a", "lantern.open"), Value::Bool(false), "contract resynchronize corrects pending observation before it is believed");
+    assert_eq!(held(&knx, "agent:b", "lantern.open"), Value::Unknown, "unwitnessed actor stays Unknown (V-005)");
+
+    // 6. Own-provider `deferred_events` from the gapped provider do not replay stale pre-gap values on a later tick,
+    // while another provider's `deferred_events` are preserved untouched (V-017).
+    let dworld = GapFeed::new("provider:world");
+    let dother = GapFeed::new("provider:other");
+    let mut dcfg = KernelConfig::new("gap-deferred-events", 1);
+    dcfg.max_queue_depth = 1;
+    let mut kd = AnimusKernel::new(dcfg);
+    kd.create_agent(AgentRecord::new("agent:a", "resident")).unwrap();
+    kd.register_provider(Box::new(dworld.clone())).unwrap();
+    kd.register_provider(Box::new(dother.clone())).unwrap();
+    kd.start().unwrap();
+    // Tick 1: commit 3 events on dworld (seq 1 drained, seq 2..3 carried in deferred_events) and 2 on dother.
+    dworld.commit(1, "gate", Value::map([("open", true.into())]), None);
+    dworld.commit(2, "lantern", Value::map([("open", true.into())]), None);
+    dworld.commit(3, "lantern", Value::map([("open", true.into())]), None);
+    dother.commit(1, "bridge", Value::map([("open", true.into())]), None);
+    dother.commit(2, "tower", Value::map([("open", true.into())]), None);
+    kd.step(1, 100).unwrap();
+    assert!(kd.deferred_events() >= 3);
+    // Tick 2: gap on dworld (seq 4 lost, seq 5 present) with snapshot setting lantern.open = false.
+    dworld.commit(5, "bell", Value::map([("open", true.into())]), None);
+    dworld.snapshot_is(4, vec![Fact::new("lantern", "open", false.into(), 2, "r4", "world.lights")]);
+    kd.step(2, 100).unwrap();
+    assert_eq!(held(&kd, "agent:a", "lantern.open"), Value::Bool(false), "snapshot sets lantern.open = false");
+    // Step further to drain every remaining deferred event: stale pre-gap lantern.open = true must never overwrite false,
+    // and dother's deferred events (bridge, tower) still arrive.
+    kd.step(3, 100).unwrap();
+    kd.step(4, 100).unwrap();
+    assert_eq!(held(&kd, "agent:a", "lantern.open"), Value::Bool(false), "stale deferred pre-gap event never overwrites snapshot");
+    assert_eq!(held(&kd, "agent:a", "bridge.open"), Value::Bool(true), "other provider's deferred events still delivered (V-017)");
+    assert_eq!(held(&kd, "agent:a", "tower.open"), Value::Bool(true), "other provider's deferred events still delivered (V-017)");
+}

@@ -427,9 +427,15 @@ fn source_provider(source: &str) -> &str {
     source.strip_prefix("snapshot:").or_else(|| source.strip_prefix("query:")).unwrap_or(source)
 }
 
+/// Whether `source` names provenance from provider `pid` (direct event `<pid>`, replacement snapshot
+/// `snapshot:<pid>` or authorized query `query:<pid>`).
+fn source_matches_provider(source: &str, pid: &str) -> bool {
+    source == pid || source.strip_prefix("snapshot:") == Some(pid) || source.strip_prefix("query:") == Some(pid)
+}
+
 /// Whether `belief` carries provenance from provider `pid` (direct event, replacement snapshot or query).
 fn belief_from_provider(belief: &Belief, pid: &str) -> bool {
-    belief.sources.iter().any(|s| s == pid || s.strip_prefix("snapshot:") == Some(pid) || s.strip_prefix("query:") == Some(pid))
+    belief.sources.iter().any(|s| source_matches_provider(s, pid))
 }
 
 /// A committed world event the kernel read and did not perceive, because the observation queue had no room for
@@ -3823,30 +3829,65 @@ impl AnimusKernel {
     /// path the snapshot is the world's facts at its frontier and `pid` its instance id, the name its events are
     /// perceived under. The snapshot's cursor is where the stream resumes, strictly after it (the
     /// events after the gap in the same page are not perceived: the snapshot is the state they led to). Each fact
-    /// of the snapshot reaches, as an observation named after the snapshot, the actors that hold a belief it is
-    /// about (what it confirms stands, what it contradicts is replaced: a stale belief, refreshed; spec 18) and
-    /// teaches nobody else (V-005); a fact with arguments names no belief and is not applied. The place the
-    /// snapshot holds for an actor's individual is that actor's location, as the record's is at a registration
-    /// (AUTH-005). What the lost events changed cannot be known, so every plan resting on a belief whose source is
-    /// the gapped provider is suspended and its actor wakes, as a changed fact does today (spec 10.3, 13); a plan
-    /// resting on nothing of that provider's stands (V-017: the unaffected goes on). One kernel event records the
-    /// resynchronization with the old and the new cursor (spec 19).
+    /// of the snapshot reaches, as an observation named after the snapshot, the actors that hold a belief or a
+    /// pending observation from the gapped provider about it (what it confirms stands, what it contradicts is
+    /// replaced — and a contradicted pending observation is removed before it is believed — a stale belief,
+    /// refreshed; spec 18) and teaches nobody else (V-005); a fact with arguments names no belief and is not
+    /// applied. The place the snapshot holds for an actor's individual is that actor's location, as the record's
+    /// is at a registration (AUTH-005). What the lost events changed cannot be known, so every plan resting on a
+    /// belief or pending observation whose source is the gapped provider is suspended and its actor wakes, as a
+    /// changed fact does today (spec 10.3, 13); a plan resting on nothing of that provider's stands (V-017: the
+    /// unaffected goes on). One kernel event records the resynchronization with the old and the new cursor (spec 19).
     fn resynchronize(&mut self, pid: &str, old_cursor: u64, new_cursor: u64, before: &[nexus::Event], snap: &WorldSnapshot, now: Tick) {
+        // Pre-gap events from `pid` still carried in `deferred_events` belong to the stream before this gap:
+        // perceive them now so their facts are reconciled with the snapshot and cannot replay stale pre-gap values
+        // on a later tick, leaving other providers' carried events untouched (V-017).
+        if !self.deferred_events.is_empty() {
+            let mut kept = VecDeque::with_capacity(self.deferred_events.len());
+            let mut pre_gap = Vec::new();
+            for d in self.deferred_events.drain(..) {
+                if d.source.as_deref().unwrap_or(&d.event.source) == pid {
+                    pre_gap.push(d.event);
+                } else {
+                    kept.push_back(d);
+                }
+            }
+            self.deferred_events = kept;
+            for ev in &pre_gap {
+                self.perceive_event(pid, ev, now);
+            }
+        }
         for ev in before {
             self.perceive_event(pid, ev, now);
         }
-        // The snapshot's word goes only to an actor this world told of the fact before (a source of its belief is the
-        // world, its snapshot or a query to it): the world's facts reach an actor through what it may perceive (spec 8;
-        // V-005), and a gap does not widen that. An actor that believes the same thing from elsewhere is told nothing.
+        // The snapshot's word goes only to an actor this world told of the fact before — through a stored belief or
+        // a pending observation in `observation_queue` / `deferred_observations` whose source is the world, its
+        // snapshot or a query to it: the world's facts reach an actor through what it may perceive (spec 8; V-005),
+        // and a gap does not widen that. An actor that believes the same thing from elsewhere is told nothing.
         for fact in &snap.facts {
             if fact.arguments.is_empty() {
                 let key = (fact.subject.clone(), fact.predicate.clone());
-                let holders: Vec<String> = self
+                let mut holders: BTreeSet<String> = self
                     .beliefs
                     .iter()
                     .filter(|(_, bs)| bs.beliefs.get(&key).is_some_and(|b| belief_from_provider(b, pid)))
                     .map(|(id, _)| id.clone())
                     .collect();
+                for obs in self.observation_queue.iter().chain(self.deferred_observations.iter()) {
+                    if obs.subject == fact.subject && obs.predicate == fact.predicate && source_matches_provider(&obs.source, pid) {
+                        holders.insert(obs.recipient.clone());
+                    }
+                }
+                // A queued observation from `pid` that the snapshot contradicts is removed before it is believed
+                // (never written to the belief store, episodes or a beliefs-owning world).
+                let contradicted = |obs: &Observation| {
+                    obs.subject == fact.subject
+                        && obs.predicate == fact.predicate
+                        && obs.value != fact.value
+                        && source_matches_provider(&obs.source, pid)
+                };
+                self.observation_queue.retain(|obs| !contradicted(obs));
+                self.deferred_observations.retain(|obs| !contradicted(obs));
                 for recipient in holders {
                     self.carry_observation(Observation {
                         recipient,
@@ -3871,12 +3912,17 @@ impl AnimusKernel {
         }
         let mut woken: Vec<String> = Vec::new();
         for (agent_id, plan) in self.plans.iter_mut() {
-            let rests_on_provider = self.beliefs.get(agent_id).map_or(false, |bs| {
-                plan.dependencies.iter().any(|key| {
-                    crate::content::split_fact(key)
-                        .and_then(|(s, p)| bs.beliefs.get(&(s.to_string(), p.to_string())))
-                        .is_some_and(|b| belief_from_provider(b, pid))
-                })
+            let rests_on_provider = plan.dependencies.iter().any(|key| {
+                let Some((s, p)) = crate::content::split_fact(key) else { return false };
+                let in_beliefs = self
+                    .beliefs
+                    .get(agent_id)
+                    .and_then(|bs| bs.beliefs.get(&(s.to_string(), p.to_string())))
+                    .is_some_and(|b| belief_from_provider(b, pid));
+                let in_pending = self.observation_queue.iter().chain(self.deferred_observations.iter()).any(|obs| {
+                    obs.recipient == *agent_id && obs.subject == s && obs.predicate == p && source_matches_provider(&obs.source, pid)
+                });
+                in_beliefs || in_pending
             });
             if rests_on_provider {
                 plan.valid = false;
