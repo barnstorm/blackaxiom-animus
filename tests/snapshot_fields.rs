@@ -390,11 +390,11 @@ fn fixture() -> AnimusKernel {
     k.next_reservation_seq = 7;
     k.set_goal_temporal("acquire_food", TemporalConstraint { earliest_tick: Some(2), deadline_tick: Some(90) });
     k.set_agent_goal_temporal("agent:1", "acquire_food", TemporalConstraint { earliest_tick: None, deadline_tick: Some(70) });
-    // A cooldown, the counter past every id it holds, and observation demand.
+    // A cooldown, a pending cancellation, and observation demand (`propose_assignment("assignment.7")` already lifted
+    // `next_assignment_seq` to 8 before tick 4 issued `assignment.8..=10`).
     k.collective_cooldowns.insert(("guild:1".into(), "field:2".into()), 9);
     // A cancellation asked of an executor and not yet taken.
     k.cancel_requests.insert("intent.9".into(), "SUSPENDED".into());
-    k.next_assignment_seq = 8;
     k.set_observation_demand("agent:1", 800).unwrap();
     // A check cancelled before it falls due, and an offer on the table (AN-07).
     let later = k.schedule_event(50, 0, "check", "agent:4");
@@ -523,9 +523,10 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     assert_eq!(r.profile_for("agent:3").0.iter().map(|g| g.id.clone()).collect::<Vec<_>>(), vec!["acquire_food".to_string()], "the run-time override holds after the restore");
 
     // Ids are never reused (spec 7.2): a snapshot whose counters fell below the ids it holds gives nothing it holds
-    // a new id's place. The kernel that saved it held intent.1, intent.2 and intent:hand and assignment.0 to 5 and
-    // assignment.7; its counters are written as 1 and 0. With agent:1's hand-made intent committed and its new
-    // order revoked, it forages and is sent again at tick 5: the new ids continue past the highest the snapshot holds.
+    // a new id's place. The kernel that saved it held intent.1, intent.2 and intent:hand, assignment.0 to 2, manual
+    // assignment.7 (which lifted next_assignment_seq to 8), and assignment.8 to 10; its counters are written as 1
+    // and 0. With agent:1's hand-made intent committed and its new order revoked, it forages and is sent again at
+    // tick 5: the new ids continue past the highest the snapshot holds.
     let Value::Map(mut top) = snapshot.clone() else { unreachable!() };
     {
         let Some(Value::Map(m)) = top.get_mut("body") else { unreachable!() };
@@ -542,7 +543,7 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     let saved_intents: BTreeSet<String> = c.intents.keys().cloned().collect();
     let saved_assignments: BTreeSet<String> = c.assignments.keys().cloned().collect();
     hand_reported(&mut c);
-    c.update_assignment_status("assignment.3", AssignmentStatus::Revoked).unwrap();
+    c.update_assignment_status("assignment.8", AssignmentStatus::Revoked).unwrap();
     c.step(5, 100).unwrap();
     assert_eq!(c.intents["intent.1"].status, IntentStatus::Failed, "no new intent took intent.1's place");
     assert!(saved_intents.iter().all(|id| c.intents.contains_key(id)), "every saved intent is still there");
@@ -551,7 +552,7 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     assert_eq!(c.assignments["assignment.0"].status, AssignmentStatus::Revoked, "no new assignment took assignment.0's place");
     assert!(saved_assignments.iter().all(|id| c.assignments.contains_key(id)), "every saved assignment is still there");
     let fresh: Vec<String> = c.assignments.keys().filter(|id| !saved_assignments.contains(*id)).cloned().collect();
-    assert_eq!(fresh, vec!["assignment.8".to_string()], "and the new assignment has the next id of its own, past assignment.7");
+    assert_eq!(fresh, vec!["assignment.11".to_string()], "and the new assignment has the next id of its own, past assignment.10");
 
     // From a sound snapshot, the restored kernel goes on as the saved one: the same next ids, the same state hash.
     let mut r2 = loaded();
@@ -561,13 +562,13 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
     r2.register_decision_provider("host:pick", Box::new(Pick)).unwrap();
     for x in [&mut k, &mut r2] {
         hand_reported(x);
-        x.update_assignment_status("assignment.3", AssignmentStatus::Revoked).unwrap();
+        x.update_assignment_status("assignment.8", AssignmentStatus::Revoked).unwrap();
     }
     for tick in [5, 7, 9] {
         k.step(tick, 100).unwrap();
         r2.step(tick, 100).unwrap();
     }
-    assert!(r2.intents.contains_key("intent.3") && r2.assignments.contains_key("assignment.8"), "k: {:?} {:?}", k.intents.keys().collect::<Vec<_>>(), k.assignments.keys().collect::<Vec<_>>());
+    assert!(r2.intents.contains_key("intent.3") && r2.assignments.contains_key("assignment.11"), "k: {:?} {:?}", k.intents.keys().collect::<Vec<_>>(), k.assignments.keys().collect::<Vec<_>>());
     assert_eq!(r2.state_hash(), k.state_hash(), "and the two go on as one");
 }
 

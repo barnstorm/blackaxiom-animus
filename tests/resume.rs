@@ -518,3 +518,346 @@ fn restored_activity_sequence_matches_uninterrupted_and_never_reuses_numeric_ids
     assert_eq!(k_target.restore_snapshot(&damaged).unwrap_err().code, ErrorCode::InvalidSchema);
     assert_eq!(k_target.state_hash(), before_hash, "damaged snapshot must not partially mutate kernel");
 }
+
+/// BA-CAR-001 AN-11.T2 ("A restored session and an uninterrupted session produce equivalent future decisions,
+/// committed outcomes and event order under identical inputs"), spec 7.2 ("Do not reuse an identifier within a
+/// simulation instance"), GEN-04 and GEN-05.
+///
+/// Host-facing registration methods that accept caller-supplied IDs (`start_activity`, `submit_intent`, NEXUS
+/// `Provider::submit`, and `propose_assignment`) lift their sequence counters past numeric suffixes (`activity.<n>`,
+/// `intent.<n>`, `assignment.<n>`) identically to `Restored::read` / `parse_life`, and `start_activity` and
+/// `propose_assignment` refuse duplicate IDs with `DuplicateConflict` without mutating state. An unmodified snapshot
+/// therefore matches the uninterrupted kernel in `state_hash()` immediately and produces identical next IDs and
+/// future states without ever overwriting existing records.
+#[test]
+fn live_registration_with_numeric_ids_matches_restored_counters_and_forbids_reuse() {
+    use animus::agency::{ActivityInstance, AssignmentRecord, AssignmentStatus, CollectiveAgent, RoutineDef};
+    use animus::motivation::{AgentActionDef, GoalDef};
+    use animus::types::{ActionIntent, DeploymentMode, IntentStatus};
+    use nexus::{Intent, Provider};
+    use std::collections::BTreeMap;
+
+    // 1. `start_activity`: numeric `"activity.5"` and `"activity.1"`, unmodified save/restore parity, no overwrite,
+    // duplicate refusal (`DuplicateConflict`), and failed validation leaves `next_activity_seq` unchanged.
+    for (id, expected_next) in [("activity.5", "activity.6"), ("activity.1", "activity.2")] {
+        let make = || {
+            let mut k = AnimusKernel::new(KernelConfig::new("live-act", 11));
+            k.create_agent(AgentRecord::new("agent:g", "guard")).unwrap();
+            k.start().unwrap();
+            k
+        };
+        let mut k = make();
+        k.start_activity(ActivityInstance::new(id, "def:watch", "agent:g", 4, 0)).unwrap();
+        let mut routine = RoutineDef::new("routine:shift", "def:shift", "agent:g", 1, 1);
+        routine.max_overlap = 10;
+        k.register_routine(routine).unwrap();
+
+        // Duplicate `activity_id` is refused without mutating state or logging an event (GEN-05).
+        let hash_before_dup = k.state_hash();
+        let events_before_dup = k.event_log.len();
+        assert_eq!(
+            k.start_activity(ActivityInstance::new(id, "def:other", "agent:g", 9, 0)).unwrap_err().code,
+            ErrorCode::DuplicateConflict,
+            "duplicate activity_id {id} refused"
+        );
+        assert_eq!(k.state_hash(), hash_before_dup);
+        assert_eq!(k.event_log.len(), events_before_dup);
+        assert_eq!(k.activities[id].definition_id, "def:watch", "existing activity preserved");
+
+        // Unmodified snapshot restores to identical state_hash() immediately, and stepping creates expected_next.
+        let snap = k.export_snapshot();
+        let mut k2 = make();
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.state_hash(), k.state_hash(), "{id}: unmodified restore matches uninterrupted state_hash immediately");
+
+        k.step(1, 100).unwrap();
+        k2.step(1, 100).unwrap();
+        assert!(k.activities.contains_key(id) && k2.activities.contains_key(id), "{id} preserved (never overwritten)");
+        assert_eq!(k.activities[id].definition_id, "def:watch", "{id} definition untouched");
+        assert!(k.activities.contains_key(expected_next) && k2.activities.contains_key(expected_next), "both created {expected_next}");
+        assert_eq!(k2.activities, k.activities);
+        assert_eq!(k2.state_hash(), k.state_hash(), "{id}: uninterrupted and restored match hash after stepping");
+    }
+
+    // Failed `start_activity("activity.99")` (conflict scope full) does NOT lift `next_activity_seq`.
+    {
+        let mut k = AnimusKernel::new(KernelConfig::new("live-act-fail", 11));
+        k.create_agent(AgentRecord::new("agent:g", "guard")).unwrap();
+        k.scope_capacities.insert("post".into(), 0);
+        k.start().unwrap();
+        let mut blocked = ActivityInstance::new("activity.99", "def:watch", "agent:g", 4, 0);
+        blocked.conflict_scope = "post".into();
+        let before = k.state_hash();
+        assert_eq!(k.start_activity(blocked).unwrap_err().code, ErrorCode::WorkLimitReached);
+        assert_eq!(k.state_hash(), before, "failed start_activity does not advance next_activity_seq");
+        let mut routine = RoutineDef::new("routine:shift", "def:shift", "agent:g", 1, 1);
+        routine.max_overlap = 4;
+        k.register_routine(routine).unwrap();
+        k.step(1, 100).unwrap();
+        assert!(k.activities.contains_key("activity.1") && !k.activities.contains_key("activity.100"));
+    }
+
+    // 2. `submit_intent` (and NEXUS `Provider::submit`): numeric `"intent.5"` and `"intent.1"`, unmodified save/restore
+    // parity, planned dispatch creates `"intent.6"` / `"intent.2"` without overwriting, and refused submissions do not
+    // advance `next_intent_seq`.
+    let make_planner = || {
+        let mut k = AnimusKernel::new(KernelConfig::new("live-int", 13));
+        k.goals.push(GoalDef {
+            id: "goal:work".into(),
+            priority_class: 5,
+            urgency: 100,
+            preference: 0,
+            obligation: 0,
+            expected_benefit: 50,
+            estimated_cost: 0,
+            risk: 0,
+            desired_state: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+            min_commitment_ticks: 0,
+            interruptible: true,
+            need_trigger: None,
+            eligibility: BTreeMap::new(),
+            terms: vec![],
+        });
+        k.actions.push(AgentActionDef {
+            id: "action:work".into(),
+            preconditions: BTreeMap::new(),
+            predicted_effects: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+            cost: 1,
+            duration_ticks: 1,
+            required_capabilities: BTreeSet::new(),
+            required_reservations: vec![],
+            interruptible: true,
+            parameters: vec![],
+        });
+        k.create_agent(AgentRecord::new("agent:a", "worker")).unwrap();
+        k.create_agent(AgentRecord::new("agent:b", "worker")).unwrap();
+        k.start().unwrap();
+        k
+    };
+    let manual_intent = |id: &str, agent: &str, epoch: u64| ActionIntent {
+        intent_id: id.into(),
+        agent_id: agent.into(),
+        action_type: "action:manual".into(),
+        parameters: Value::Null,
+        requested_tick: 0,
+        deadline_tick: Some(50),
+        expected_revisions: BTreeMap::new(),
+        idempotency_key: format!("live-int/{id}"),
+        execution_epoch: epoch,
+        status: IntentStatus::Dispatched,
+        executor_id: animus::DEFAULT_EXECUTOR.into(),
+        progress: 0,
+        reservations: vec![],
+    };
+
+    for (id, expected_next) in [("intent.5", "intent.6"), ("intent.1", "intent.2")] {
+        let mut k = make_planner();
+        // Submit on agent:b so agent:a is free to plan and dispatch its own intent on tick 1.
+        k.submit_intent(manual_intent(id, "agent:b", 1)).unwrap();
+        let snap = k.export_snapshot();
+        let mut k2 = make_planner();
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.state_hash(), k.state_hash(), "{id}: unmodified restore matches uninterrupted state_hash immediately");
+
+        k.step(1, 100).unwrap();
+        k2.step(1, 100).unwrap();
+        assert_eq!(k.intents[id].action_type, "action:manual", "{id} preserved (never overwritten)");
+        assert_eq!(k2.intents[id].action_type, "action:manual");
+        assert!(k.intents.contains_key(expected_next) && k2.intents.contains_key(expected_next), "both dispatched {expected_next}");
+        assert_eq!(k.intents[expected_next].action_type, "action:work");
+        assert_eq!(k2.intents, k.intents);
+        assert_eq!(k2.state_hash(), k.state_hash(), "{id}: uninterrupted and restored match hash after stepping");
+    }
+
+    // NEXUS contract `Provider::submit` with numeric `operation_id = "intent.5"` lifts `next_intent_seq` to 6 too.
+    {
+        let mut k = make_planner();
+        let receipt = Provider::submit(
+            &mut k,
+            &Intent {
+                operation_id: "intent.5".into(),
+                issuer_id: "host".into(),
+                actor_ref: Some("agent:b".into()),
+                action_type: "action:work".into(),
+                schema_version: 1,
+                effective_tick: Some(0),
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: Some(1),
+                parameters: Value::Null,
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt.status, nexus::Status::Accepted);
+        let snap = k.export_snapshot();
+        let mut k2 = make_planner();
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.state_hash(), k.state_hash(), "Provider::submit(\"intent.5\") matches restore immediately");
+        k.step(1, 100).unwrap();
+        k2.step(1, 100).unwrap();
+        assert!(k.intents.contains_key("intent.5") && k.intents.contains_key("intent.6"));
+        assert_eq!(k2.state_hash(), k.state_hash());
+    }
+
+    // Refused `submit_intent("intent.99")` (stale epoch or Observation mode) does NOT lift `next_intent_seq`.
+    {
+        let mut k = make_planner();
+        let _ = k.fidelity.leases.grant("agent:b", animus::DEFAULT_EXECUTOR);
+        let before = k.state_hash();
+        assert_eq!(k.submit_intent(manual_intent("intent.99", "agent:b", 0)).unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(k.state_hash(), before, "stale-epoch submit_intent does not lift next_intent_seq");
+        k.step(1, 100).unwrap();
+        assert!(k.intents.contains_key("intent.1") && !k.intents.contains_key("intent.100"));
+
+        let mut cfg = KernelConfig::new("live-int-obs", 13);
+        cfg.deployment_mode = DeploymentMode::Observation;
+        let mut k_obs = AnimusKernel::new(cfg);
+        k_obs.create_agent(AgentRecord::new("agent:b", "worker")).unwrap();
+        k_obs.start().unwrap();
+        assert_eq!(k_obs.submit_intent(manual_intent("intent.99", "agent:b", 1)).unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(
+            k_obs.export_snapshot().get("body").and_then(|b| b.get("next_intent_seq")).and_then(Value::as_int),
+            Some(1),
+            "observation refusal does not lift next_intent_seq"
+        );
+    }
+
+    // 3. `propose_assignment`: numeric `"assignment.5"` and `"assignment.0"`, unmodified save/restore parity,
+    // both autonomous collective (`run_autonomous_collectives`) and content collective (`run_collectives`) issue
+    // `"assignment.6"` / `"assignment.1"` without overwriting, duplicate refusal (`DuplicateConflict`), and failed
+    // validation leaves `next_assignment_seq` unchanged.
+    let make_collective_kernel = || {
+        let mut k = AnimusKernel::new(KernelConfig::new("live-asgn", 17));
+        let mut a = AgentRecord::new("agent:a", "guard");
+        a.capabilities.insert("patrol".into());
+        a.memberships.insert("watch".into());
+        let mut b = AgentRecord::new("agent:b", "guard");
+        b.capabilities.insert("patrol".into());
+        b.memberships.insert("watch".into());
+        k.create_agent(a).unwrap();
+        k.create_agent(b).unwrap();
+        k.goals.push(GoalDef {
+            id: "goal:patrol".into(),
+            priority_class: 5,
+            urgency: 100,
+            preference: 0,
+            obligation: 0,
+            expected_benefit: 50,
+            estimated_cost: 0,
+            risk: 0,
+            desired_state: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            min_commitment_ticks: 0,
+            interruptible: true,
+            need_trigger: None,
+            eligibility: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
+            terms: vec![],
+        });
+        k.actions.push(AgentActionDef {
+            id: "action:patrol".into(),
+            preconditions: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
+            predicted_effects: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            cost: 1,
+            duration_ticks: 1,
+            required_capabilities: BTreeSet::from(["patrol".to_string()]),
+            required_reservations: vec![],
+            interruptible: true,
+            parameters: vec![],
+        });
+        let mut col = CollectiveAgent::new("collective:watch");
+        col.members.insert("agent:a".into());
+        col.members.insert("agent:b".into());
+        col.delegated_scopes.insert("patrol".into());
+        col.assignment_scope = "patrol".into();
+        col.autonomous = true;
+        col.priority_class = 5;
+        k.register_collective(col).unwrap();
+        k.start().unwrap();
+        k
+    };
+    let manual_asgn = |id: &str, scope: &str| AssignmentRecord {
+        assignment_id: id.into(),
+        issuer_id: "collective:watch".into(),
+        recipient_id: "agent:b".into(),
+        activity_def_id: "manual_post".into(),
+        scope: scope.into(),
+        priority_class: 5,
+        deadline_tick: Some(50),
+        compulsory: true,
+        status: AssignmentStatus::Proposed,
+        cause: "manual".into(),
+    };
+
+    for (id, expected_next) in [("assignment.5", "assignment.6"), ("assignment.0", "assignment.1")] {
+        let mut k = make_collective_kernel();
+        k.propose_assignment(manual_asgn(id, "patrol")).unwrap();
+
+        // Duplicate `assignment_id` is refused with DuplicateConflict and no state mutation (GEN-05).
+        let hash_before_dup = k.state_hash();
+        let events_before_dup = k.event_log.len();
+        assert_eq!(
+            k.propose_assignment(manual_asgn(id, "patrol")).unwrap_err().code,
+            ErrorCode::DuplicateConflict,
+            "duplicate assignment_id {id} refused"
+        );
+        assert_eq!(k.state_hash(), hash_before_dup);
+        assert_eq!(k.event_log.len(), events_before_dup);
+        assert_eq!(k.assignments[id].activity_def_id, "manual_post");
+
+        // Trigger the autonomous collective to issue a new assignment on tick 1.
+        tell(&mut k, "collective:watch", "gate", "threat", Value::Bool(true));
+
+        let snap = k.export_snapshot();
+        let mut k2 = make_collective_kernel();
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.state_hash(), k.state_hash(), "{id}: unmodified restore matches uninterrupted state_hash immediately");
+
+        k.step(1, 100).unwrap();
+        k2.step(1, 100).unwrap();
+        assert_eq!(k.assignments[id].activity_def_id, "manual_post", "{id} preserved (never overwritten)");
+        assert!(k.assignments.contains_key(expected_next) && k2.assignments.contains_key(expected_next), "both issued {expected_next}");
+        assert_eq!(k2.assignments, k.assignments);
+        assert_eq!(k2.next_assignment_seq, k.next_assignment_seq);
+        assert_eq!(k2.state_hash(), k.state_hash(), "{id}: uninterrupted and restored match hash after stepping");
+    }
+
+    // Content collective (`CollectiveDef` / `run_collectives`) also continues past `"assignment.5"` with matching hash.
+    {
+        let make_content = || {
+            let mut k = AnimusKernel::new(KernelConfig::new("live-asgn-def", 17));
+            for id in ["agent:a", "agent:b"] {
+                let mut a = AgentRecord::new(id, "guard");
+                a.memberships.insert("watch".into());
+                k.create_agent(a).unwrap();
+            }
+            let mut col = CollectiveAgent::new("collective:watch");
+            col.members.insert("agent:a".into());
+            col.members.insert("agent:b".into());
+            col.delegated_scopes.insert("patrol".into());
+            col.delegated_scopes.insert("watch".into());
+            k.register_collective(col).unwrap();
+            k.collective_defs.push(watch());
+            k.start().unwrap();
+            k
+        };
+        let mut k = make_content();
+        k.propose_assignment(manual_asgn("assignment.5", "patrol")).unwrap();
+        tell(&mut k, "agent:a", "site:north", "unrest", Value::Bool(true));
+        tell(&mut k, "agent:a", "site:north", "notice", 10.into());
+        let snap = k.export_snapshot();
+        let mut k2 = make_content();
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.state_hash(), k.state_hash());
+        k.step(1, 100).unwrap();
+        k2.step(1, 100).unwrap();
+        assert!(k.assignments.contains_key("assignment.5") && k.assignments.contains_key("assignment.6"));
+        assert_eq!(k2.state_hash(), k.state_hash());
+    }
+
+    // Failed `propose_assignment("assignment.99")` (unauthorized scope) does NOT lift `next_assignment_seq`.
+    {
+        let mut k = make_collective_kernel();
+        let before = k.state_hash();
+        assert_eq!(k.propose_assignment(manual_asgn("assignment.99", "unauthorised_scope")).unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(k.next_assignment_seq, 0, "failed propose_assignment does not lift next_assignment_seq");
+        assert_eq!(k.state_hash(), before);
+    }
+}

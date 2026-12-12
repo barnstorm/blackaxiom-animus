@@ -1615,12 +1615,17 @@ impl AnimusKernel {
 
     // ---------------------------------------------------------------- Addendum 01: Activities & Routines (A4)
 
-    /// Starts a persistent activity for an actor (A4.2, A4.3). With activity definitions loaded (A4.1), the
-    /// activity must name one, its subject must be of a archetype the definition permits and hold the capabilities
-    /// it requires, and an instance that cites no goal takes up the definition's. The units and scope it was
-    /// started with are kept: they are the starter's to say (a routine overrides its definition's through its
-    /// own terms). An activity commits no world effect itself (base §11).
+    /// Starts a persistent activity for an actor (A4.2, A4.3). Refuses a duplicate `activity_id` with
+    /// `DuplicateConflict` and lifts `next_activity_seq` past any numeric `activity.<n>` suffix so live and restored
+    /// counters agree (spec 7.2). With activity definitions loaded (A4.1), the activity must name one, its subject
+    /// must be of an archetype the definition permits and hold the capabilities it requires, and an instance that
+    /// cites no goal takes up the definition's. The units and scope it was started with are kept: they are the
+    /// starter's to say (a routine overrides its definition's through its own terms). An activity commits no world
+    /// effect itself (base §11).
     pub fn start_activity(&mut self, mut activity: ActivityInstance) -> Result<String> {
+        if self.activities.contains_key(&activity.activity_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("activity {} already exists", activity.activity_id)));
+        }
         if let Some(def) = self.activity_defs.get(&activity.definition_id) {
             let subject = self.agent(&activity.subject_id)?;
             if !def.subject_archetypes.is_empty() && !def.subject_archetypes.contains(&subject.archetype) {
@@ -1652,6 +1657,9 @@ impl AnimusKernel {
             activity.transition(ActivityStatus::Active)?;
         }
         let id = activity.activity_id.clone();
+        if let Some(n) = id.strip_prefix("activity.").and_then(|s| s.parse::<u64>().ok()) {
+            self.next_activity_seq = self.next_activity_seq.max(n.saturating_add(1));
+        }
         self.record_event(&activity.subject_id, event::ACTIVITY_STARTED, &id, "START");
         self.activities.insert(id.clone(), activity);
         Ok(id)
@@ -1800,11 +1808,16 @@ impl AnimusKernel {
     }
 
     /// Proposes an assignment from `issuer_id` to `recipient_id`.
-    /// Rejects unauthorized issuers and cyclic delegation chains (A5.1-A5.2, AN-V031): the issuer must be a registered
-    /// collective whose authority covers the scope (when a world owns capabilities, the world's grants or the group
-    /// the world holds the recipient a member of; else its registration's), the recipient one of its members, the chain it extends no longer than
-    /// `max_delegation_depth`, and the issuer's open assignments fewer than `max_delegation_fanout`.
+    /// Rejects duplicate `assignment_id` (`DuplicateConflict`), unauthorized issuers and cyclic delegation chains
+    /// (spec 7.2, A5.1-A5.2, AN-V031): the issuer must be a registered collective whose authority covers the scope
+    /// (when a world owns capabilities, the world's grants or the group the world holds the recipient a member of;
+    /// else its registration's), the recipient one of its members, the chain it extends no longer than
+    /// `max_delegation_depth`, and the issuer's open assignments fewer than `max_delegation_fanout`. A numeric
+    /// `assignment.<n>` id advances `next_assignment_seq` past `n` so live and restored counters agree (spec 7.2).
     pub fn propose_assignment(&mut self, assignment: AssignmentRecord) -> Result<String> {
+        if self.assignments.contains_key(&assignment.assignment_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("assignment {} already exists", assignment.assignment_id)));
+        }
         let issuer = self
             .collectives
             .get(&assignment.issuer_id)
@@ -1877,6 +1890,9 @@ impl AnimusKernel {
             }
         }
         let id = assignment.assignment_id.clone();
+        if let Some(n) = id.strip_prefix("assignment.").and_then(|s| s.parse::<u64>().ok()) {
+            self.next_assignment_seq = self.next_assignment_seq.max(n.saturating_add(1));
+        }
         self.record_event(&assignment.recipient_id, &assignment_event(AssignmentStatus::Proposed), &id, &assignment.issuer_id);
         self.assignments.insert(id.clone(), assignment);
         Ok(id)
@@ -5102,7 +5118,8 @@ impl AnimusKernel {
     }
 
     /// Submits a manual or adapter-driven intent through the durable operation journal.
-    /// Rejects world-changing submissions in Observation mode (V-003) and validates execution epoch (V-012).
+    /// Rejects world-changing submissions in Observation mode (V-003), validates execution epoch (V-012), and lifts
+    /// `next_intent_seq` past any numeric `intent.<n>` suffix so live and restored counters agree (spec 7.2).
     pub fn submit_intent(&mut self, mut intent: ActionIntent) -> Result<String> {
         if self.cfg.deployment_mode == DeploymentMode::Observation {
             intent.status = IntentStatus::Proposed;
@@ -5117,6 +5134,9 @@ impl AnimusKernel {
         }
         self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch)?;
         let id = intent.intent_id.clone();
+        if let Some(n) = id.strip_prefix("intent.").and_then(|s| s.parse::<u64>().ok()) {
+            self.next_intent_seq = self.next_intent_seq.max(n.saturating_add(1));
+        }
         intent.status = IntentStatus::Dispatched;
         self.intents.insert(id.clone(), intent);
         Ok(id)
