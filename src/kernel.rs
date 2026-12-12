@@ -2141,6 +2141,11 @@ impl AnimusKernel {
                     continue;
                 }
             };
+            if let Some(profile) = profile.as_ref() {
+                if !self.check_profile_providers(&cid, profile) {
+                    continue;
+                }
+            }
 
             // The goal stage, by the collective's decision profile's provider or the kernel's own, then the decision
             // point in front of it, exactly as for an actor (addendum A6.2; D1).
@@ -2617,6 +2622,36 @@ impl AnimusKernel {
             self.record_decision(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), version, DecisionStage::Plan, request_hash, value));
         }
         res
+    }
+
+    /// Checks that every provider named by `profile`'s stages is registered and at the version the stage is approved
+    /// for (addendum A6.1: "Reject an incompatible required stage"; A5: same decision interface for individuals and
+    /// collectives). On refusal records one `goal.rejected` event (`PROVIDER_UNKNOWN` or `PROVIDER_VERSION`, naming
+    /// the profile and the provider) and returns `false` before any stage runs or mutates state.
+    fn check_profile_providers(&mut self, subject_id: &str, profile: &DecisionProfile) -> bool {
+        let missing = profile
+            .goal
+            .iter()
+            .chain(profile.plan.iter())
+            .map(|s| s.provider.as_str())
+            .find(|name| *name != REFERENCE_PROVIDER && !self.decision_providers.contains_key(*name));
+        if let Some(missing) = missing {
+            self.record_stage_event(subject_id, event::GOAL_REJECTED, &profile.id, "PROVIDER_UNKNOWN", Some(missing), None);
+            return false;
+        }
+        // A stage approved for one version of its provider is not decided by another (addendum A6.1).
+        let unapproved = profile.goal.iter().chain(profile.plan.iter()).find(|s| {
+            s.version.as_deref().map_or(false, |wanted| {
+                let have = if s.provider == REFERENCE_PROVIDER { self.reference.version() } else { self.decision_providers[&s.provider].version() };
+                have != wanted
+            })
+        });
+        if let Some(stage) = unapproved {
+            let name = stage.provider.clone();
+            self.record_stage_event(subject_id, event::GOAL_REJECTED, &profile.id, "PROVIDER_VERSION", Some(&name), None);
+            return false;
+        }
+        true
     }
 
     /// A goal stage that gave no goal (addendum A6.4: "A rejected result may cause a new job, fallback, or wait"):
@@ -4367,24 +4402,10 @@ impl AnimusKernel {
                     continue;
                 }
             };
-            // A profile whose provider the host has not registered gives a defined result: the subject does not
-            // decide, and one event says which name it lacked (addendum A6.1: a host registers a provider by name).
+            // A profile whose provider the host has not registered, or whose version is not approved for a stage,
+            // gives a defined result with nothing changed (addendum A6.1).
             if let Some(profile) = profile.as_ref() {
-                let missing = profile.goal.iter().chain(profile.plan.iter()).map(|s| s.provider.as_str()).find(|name| *name != REFERENCE_PROVIDER && !self.decision_providers.contains_key(*name));
-                if let Some(missing) = missing {
-                    self.record_stage_event(&aid, event::GOAL_REJECTED, &profile.id, "PROVIDER_UNKNOWN", Some(missing), None);
-                    continue;
-                }
-                // A stage approved for one version of its provider is not decided by another (addendum A6.1).
-                let unapproved = profile.goal.iter().chain(profile.plan.iter()).find(|s| {
-                    s.version.as_deref().map_or(false, |wanted| {
-                        let have = if s.provider == REFERENCE_PROVIDER { self.reference.version() } else { self.decision_providers[&s.provider].version() };
-                        have != wanted
-                    })
-                });
-                if let Some(stage) = unapproved {
-                    let name = stage.provider.clone();
-                    self.record_stage_event(&aid, event::GOAL_REJECTED, &profile.id, "PROVIDER_VERSION", Some(&name), None);
+                if !self.check_profile_providers(&aid, profile) {
                     continue;
                 }
             }

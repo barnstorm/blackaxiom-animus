@@ -1055,3 +1055,261 @@ fn a_refused_contraction_is_reverted_inside_the_minimum_residence_to_the_previou
     assert_eq!(k.revert_contraction("cohort:odd").unwrap_err().code, ErrorCode::PreconditionFailed);
     assert_eq!(k.state_hash(), hash);
 }
+
+struct VersionedCollectiveProvider {
+    name: String,
+    version: String,
+    calls: Rc<RefCell<Vec<(String, &'static str, String, u64)>>>,
+    pick: String,
+    plan_steps: Vec<String>,
+}
+
+impl animus::decision::DecisionProvider for VersionedCollectiveProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn version(&self) -> &str {
+        &self.version
+    }
+    fn select_goal(&mut self, request: &animus::decision::GoalRequest) -> nexus::Result<animus::decision::GoalResult> {
+        self.calls.borrow_mut().push((self.name.clone(), "goal", request.agent_id.clone(), request.budget));
+        Ok(animus::decision::GoalResult::Selected(self.pick.clone()))
+    }
+    fn plan(&mut self, request: &animus::decision::PlanRequest) -> nexus::Result<animus::decision::PlanOutcome> {
+        self.calls.borrow_mut().push((self.name.clone(), "plan", request.agent_id.clone(), request.budget));
+        let plan = animus::ActivePlan { goal_id: request.goal.id.clone(), steps: self.plan_steps.clone(), next_step: 0, cost: 2, dependencies: Default::default(), valid: true };
+        Ok(animus::decision::PlanOutcome { work: Some(1), ..animus::decision::PlanOutcome::planned(plan) })
+    }
+}
+
+/// BA-CAR-001 AN-04.T2 ("Two subjects can use different approved decision providers and budgets in one session"),
+/// addendum A5 ("A collective agent must use the same lifecycle, observation, decision, intent, and outcome interfaces
+/// as an individual agent") and A6.1 ("Reject an incompatible required stage").
+///
+/// An autonomous collective enforces both PROVIDER_UNKNOWN and PROVIDER_VERSION across its goal and plan stages before
+/// calling either provider, so an unapproved version or missing plan provider leaves active_goal, shared_plan,
+/// assignments and decision_records untouched (GEN-05) while another subject with an approved provider advances in the
+/// same session; restoring a checkpoint taken after refusal and supplying the approved provider matches the
+/// uninterrupted run hash for hash (GEN-04).
+#[test]
+fn an_autonomous_collective_enforces_approved_provider_names_and_versions() {
+    use animus::content::{DecisionProfile, StageSetting};
+    use animus::decision::REFERENCE_PROVIDER;
+
+    let stage_events = |k: &AnimusKernel, subject: &str, kind: &str| -> Vec<(String, String, Option<String>)> {
+        k.filter_events(Some(subject), Some(kind))
+            .iter()
+            .map(|e| (e.correlation_id.clone(), e.reason_code.clone(), e.provider.clone()))
+            .collect()
+    };
+
+    // 1. Two autonomous collectives in one session: watch pins host:decider v2 (only v1 registered -> refused);
+    // reserve uses approved host:approved v1 with its own budget -> decides, plans and assigns.
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let setup = |calls: &Rc<RefCell<Vec<(String, &'static str, String, u64)>>>, decider_ver: &str| -> AnimusKernel {
+        let mut k = AnimusKernel::new(KernelConfig::new("an04-collectives", 42));
+        k.start().unwrap();
+        k.create_agent(make_agent("agent:guard_a", &["patrol", "bar"])).unwrap();
+        k.create_agent(make_agent("agent:guard_b", &["patrol", "bar"])).unwrap();
+        k.create_agent(make_agent("agent:guard_c", &["patrol"])).unwrap();
+        content(&mut k);
+        k.register_collective(watch(CollectiveFailurePolicy::Replan)).unwrap();
+        let mut reserve = CollectiveAgent::new("collective:reserve");
+        reserve.members = BTreeSet::from(["agent:guard_c".into()]);
+        reserve.delegated_scopes = BTreeSet::from(["scope:reserve".into()]);
+        reserve.collective_goals = vec!["goal:secure_vault".into()];
+        reserve.assignment_scope = "scope:reserve".into();
+        reserve.autonomous = true;
+        reserve.lease_ticks = 5;
+        k.register_collective(reserve).unwrap();
+        k.decision_profiles.insert(
+            "profile:watch".into(),
+            DecisionProfile {
+                id: "profile:watch".into(),
+                agent: Some("collective:watch".into()),
+                goal: Some(StageSetting { provider: "host:decider".into(), budget: 15, version: Some("2".into()) }),
+                plan: Some(StageSetting { provider: "host:decider".into(), budget: 25, version: Some("2".into()) }),
+                ..Default::default()
+            },
+        );
+        k.decision_profiles.insert(
+            "profile:reserve".into(),
+            DecisionProfile {
+                id: "profile:reserve".into(),
+                agent: Some("collective:reserve".into()),
+                goal: Some(StageSetting { provider: "host:approved".into(), budget: 7, version: Some("1".into()) }),
+                ..Default::default()
+            },
+        );
+        k.register_decision_provider(
+            "host:decider",
+            Box::new(VersionedCollectiveProvider {
+                name: "host:decider".into(),
+                version: decider_ver.into(),
+                calls: calls.clone(),
+                pick: "goal:secure_gate".into(),
+                plan_steps: vec!["inspect_gate".into(), "bar_gate".into()],
+            }),
+        )
+        .unwrap();
+        k.register_decision_provider(
+            "host:approved",
+            Box::new(VersionedCollectiveProvider {
+                name: "host:approved".into(),
+                version: "1".into(),
+                calls: calls.clone(),
+                pick: "goal:secure_vault".into(),
+                plan_steps: vec!["seal_vault".into()],
+            }),
+        )
+        .unwrap();
+        k
+    };
+
+    let mut k = setup(&calls, "1");
+    let rev_before = k.collectives["collective:watch"].revision;
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    tell(&mut k, "collective:reserve", "vault", "threat", true);
+    step_once(&mut k);
+
+    assert_eq!(
+        stage_events(&k, "collective:watch", event::GOAL_REJECTED),
+        vec![("profile:watch".into(), "PROVIDER_VERSION".into(), Some("host:decider".into()))],
+        "watch is refused with PROVIDER_VERSION when only v1 is registered for a v2-pinned stage"
+    );
+    assert!(calls.borrow().iter().all(|(_, _, who, _)| who != "collective:watch"), "unapproved provider must never be called for watch");
+    assert!(k.decision_records().iter().all(|r| r.agent_id != "collective:watch"), "no decision record written for refused watch");
+    assert_eq!(k.collectives["collective:watch"].active_goal, None, "active_goal untouched on refusal");
+    assert!(k.collectives["collective:watch"].shared_plan.is_empty(), "shared_plan untouched on refusal");
+    assert_eq!(k.collectives["collective:watch"].revision, rev_before, "collective revision untouched on refusal");
+    assert!(k.assignments.values().all(|a| a.issuer_id != "collective:watch"), "no assignments issued by refused watch");
+
+    // Meanwhile collective:reserve used its own approved provider and budget in the same session.
+    assert_eq!(k.collectives["collective:reserve"].active_goal.as_deref(), Some("goal:secure_vault"));
+    assert_eq!(k.collectives["collective:reserve"].shared_plan_steps, vec!["seal_vault"]);
+    assert!(calls.borrow().contains(&("host:approved".into(), "goal", "collective:reserve".into(), 7)));
+    assert_eq!(k.assignments.values().filter(|a| a.issuer_id == "collective:reserve").count(), 1);
+
+    // 2. Restore the post-refusal checkpoint into a kernel with approved v2 registered: watch now decides, plans and
+    // assigns using its approved provider and per-stage budgets (GEN-04).
+    let snap = k.export_snapshot();
+    let v2_calls = Rc::new(RefCell::new(Vec::new()));
+    let mut k2 = setup(&v2_calls, "2");
+    k2.restore_snapshot(&snap).unwrap();
+    assert_eq!(k2.state_hash(), k.state_hash(), "restored kernel matches saved state hash before stepping");
+    step_once(&mut k2);
+
+    assert_eq!(k2.collectives["collective:watch"].active_goal.as_deref(), Some("goal:secure_gate"));
+    assert_eq!(k2.collectives["collective:watch"].shared_plan_steps, vec!["inspect_gate", "bar_gate"]);
+    assert_eq!(k2.assignments.values().filter(|a| a.issuer_id == "collective:watch").count(), 1);
+    assert!(v2_calls.borrow().contains(&("host:decider".into(), "goal", "collective:watch".into(), 15)));
+    assert!(v2_calls.borrow().contains(&("host:decider".into(), "plan", "collective:watch".into(), 25)));
+    assert!(k2.decision_records().iter().any(|rec| rec.agent_id == "collective:watch" && rec.provider_version == "2"));
+
+    // Checkpoint/restore parity with approved provider: restored twin equals uninterrupted kernel hash for hash (GEN-04).
+    let mid_snap = k2.export_snapshot();
+    let twin_calls = Rc::new(RefCell::new(Vec::new()));
+    let mut twin = setup(&twin_calls, "2");
+    twin.restore_snapshot(&mid_snap).unwrap();
+    assert_eq!(twin.state_hash(), k2.state_hash());
+    step_once(&mut k2);
+    step_once(&mut twin);
+    assert_eq!(twin.state_hash(), k2.state_hash(), "restored and uninterrupted kernels match hash for hash");
+    assert_eq!(twin.collectives["collective:watch"], k2.collectives["collective:watch"]);
+    assert_eq!(twin.decision_records(), k2.decision_records());
+
+    // 3. Restoring that active collective into a kernel whose provider is unapproved (v1) refuses without mutating
+    // existing active_goal, shared_plan, revision or decision_records (GEN-05).
+    let down_calls = Rc::new(RefCell::new(Vec::new()));
+    let mut down = setup(&down_calls, "1");
+    down.restore_snapshot(&mid_snap).unwrap();
+    let goal_before = down.collectives["collective:watch"].active_goal.clone();
+    let plan_before = down.collectives["collective:watch"].shared_plan.clone();
+    let rev_before = down.collectives["collective:watch"].revision;
+    let watch_records_before = down.decision_records().iter().filter(|r| r.agent_id == "collective:watch").count();
+    step_once(&mut down);
+    assert_eq!(stage_events(&down, "collective:watch", event::GOAL_REJECTED).last(), Some(&("profile:watch".into(), "PROVIDER_VERSION".into(), Some("host:decider".into()))));
+    assert!(down_calls.borrow().iter().all(|(_, _, who, _)| who != "collective:watch"), "downgraded provider was not invoked");
+    assert_eq!(down.decision_records().iter().filter(|r| r.agent_id == "collective:watch").count(), watch_records_before, "no new record for watch");
+    assert_eq!(down.collectives["collective:watch"].active_goal, goal_before);
+    assert_eq!(down.collectives["collective:watch"].shared_plan, plan_before);
+    assert_eq!(down.collectives["collective:watch"].revision, rev_before);
+
+    // 4. Archetype-bound profile ("collective"): approved goal provider + unapproved plan version fails BEFORE goal_stage.
+    let calls4 = Rc::new(RefCell::new(Vec::new()));
+    let mut k4 = setup_collective_kernel();
+    k4.register_collective(watch(CollectiveFailurePolicy::Replan)).unwrap();
+    k4.register_decision_provider(
+        "host:goal",
+        Box::new(VersionedCollectiveProvider { name: "host:goal".into(), version: "1".into(), calls: calls4.clone(), pick: "goal:secure_gate".into(), plan_steps: vec![] }),
+    )
+    .unwrap();
+    k4.register_decision_provider(
+        "host:plan",
+        Box::new(VersionedCollectiveProvider { name: "host:plan".into(), version: "1".into(), calls: calls4.clone(), pick: "goal:secure_gate".into(), plan_steps: vec!["inspect_gate".into(), "bar_gate".into()] }),
+    )
+    .unwrap();
+    k4.decision_profiles.insert(
+        "profile:col_arch".into(),
+        DecisionProfile {
+            id: "profile:col_arch".into(),
+            archetype: Some("collective".into()),
+            goal: Some(StageSetting { provider: "host:goal".into(), budget: 10, version: Some("1".into()) }),
+            plan: Some(StageSetting { provider: "host:plan".into(), budget: 10, version: Some("2".into()) }),
+            ..Default::default()
+        },
+    );
+    tell(&mut k4, "collective:watch", "gate", "threat", true);
+    let rev4 = k4.collectives["collective:watch"].revision;
+    step_once(&mut k4);
+    assert_eq!(
+        stage_events(&k4, "collective:watch", event::GOAL_REJECTED),
+        vec![("profile:col_arch".into(), "PROVIDER_VERSION".into(), Some("host:plan".into()))]
+    );
+    assert!(calls4.borrow().is_empty(), "plan version mismatch must stop before goal_stage is called");
+    assert!(k4.decision_records().is_empty());
+    assert_eq!(k4.collectives["collective:watch"].active_goal, None, "active_goal must not be mutated before plan check");
+    assert_eq!(k4.collectives["collective:watch"].revision, rev4);
+
+    // 5. Unregistered plan provider fails up-front with PROVIDER_UNKNOWN before mutating active_goal.
+    k4.decision_profiles.get_mut("profile:col_arch").unwrap().plan = Some(StageSetting { provider: "host:missing_plan".into(), budget: 10, version: None });
+    step_once(&mut k4);
+    assert_eq!(
+        stage_events(&k4, "collective:watch", event::GOAL_REJECTED).last(),
+        Some(&("profile:col_arch".into(), "PROVIDER_UNKNOWN".into(), Some("host:missing_plan".into())))
+    );
+    assert!(calls4.borrow().is_empty(), "missing plan provider must stop before goal_stage is called");
+    assert!(k4.decision_records().is_empty());
+    assert_eq!(k4.collectives["collective:watch"].active_goal, None);
+    assert_eq!(k4.collectives["collective:watch"].revision, rev4);
+
+    // 6. Unregistered goal provider fails with PROVIDER_UNKNOWN.
+    k4.decision_profiles.get_mut("profile:col_arch").unwrap().goal = Some(StageSetting { provider: "host:missing_goal".into(), budget: 10, version: None });
+    k4.decision_profiles.get_mut("profile:col_arch").unwrap().plan = None;
+    step_once(&mut k4);
+    assert_eq!(
+        stage_events(&k4, "collective:watch", event::GOAL_REJECTED).last(),
+        Some(&("profile:col_arch".into(), "PROVIDER_UNKNOWN".into(), Some("host:missing_goal".into())))
+    );
+    assert_eq!(k4.collectives["collective:watch"].active_goal, None);
+
+    // 7. Reference provider pinned to an unapproved version fails with PROVIDER_VERSION on either stage.
+    k4.decision_profiles.get_mut("profile:col_arch").unwrap().goal = Some(StageSetting { provider: REFERENCE_PROVIDER.into(), budget: 10, version: Some("99".into()) });
+    k4.decision_profiles.get_mut("profile:col_arch").unwrap().plan = None;
+    step_once(&mut k4);
+    assert_eq!(
+        stage_events(&k4, "collective:watch", event::GOAL_REJECTED).last(),
+        Some(&("profile:col_arch".into(), "PROVIDER_VERSION".into(), Some(REFERENCE_PROVIDER.into())))
+    );
+    assert_eq!(k4.collectives["collective:watch"].active_goal, None);
+
+    k4.decision_profiles.get_mut("profile:col_arch").unwrap().goal = Some(StageSetting { provider: "host:goal".into(), budget: 10, version: Some("1".into()) });
+    k4.decision_profiles.get_mut("profile:col_arch").unwrap().plan = Some(StageSetting { provider: REFERENCE_PROVIDER.into(), budget: 10, version: Some("99".into()) });
+    step_once(&mut k4);
+    assert_eq!(
+        stage_events(&k4, "collective:watch", event::GOAL_REJECTED).last(),
+        Some(&("profile:col_arch".into(), "PROVIDER_VERSION".into(), Some(REFERENCE_PROVIDER.into())))
+    );
+    assert!(calls4.borrow().is_empty(), "reference plan version mismatch must stop before goal_stage");
+    assert_eq!(k4.collectives["collective:watch"].active_goal, None);
+}
