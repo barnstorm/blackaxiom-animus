@@ -5914,9 +5914,7 @@ impl Restored {
             .map(|t| t as u64)
             .unwrap_or(1)
             .max(scheduled_events.keys().map(|(_, _, t)| t.saturating_add(1)).max().unwrap_or(1));
-        // Activity ids are never reused (spec 7.2): the counter is not below the number of activities the snapshot holds.
-        let saved_activities = st.get("activities").and_then(Value::as_map).map_or(0, |m| m.len() as u64);
-        let next_activity_seq = body.get("next_activity_seq").and_then(Value::as_int).map(|t| t as u64).unwrap_or(1).max(saved_activities + 1);
+
         let observation_queue: VecDeque<Observation> = list_of(body, "observation_queue").iter().filter_map(Observation::from_value).collect();
         let sources = list_of(body, "deferred_sources");
         let mut deferred_events = VecDeque::new();
@@ -5996,6 +5994,19 @@ impl Restored {
             .and_then(Value::as_map)
             .map(|m| m.iter().filter_map(|(id, av)| Some((id.clone(), ActivityInstance::from_value(av)?))).collect())
             .unwrap_or_default();
+        // Activity ids are never reused (spec 7.2): the counter is not below the number of any `activity.N` the
+        // snapshot holds, whatever a damaged snapshot says.
+        let highest = activities
+            .keys()
+            .filter_map(|id| id.strip_prefix("activity.").and_then(|n| n.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(0);
+        let next_activity_seq = body
+            .get("next_activity_seq")
+            .and_then(Value::as_int)
+            .map(|t| t.max(1) as u64)
+            .unwrap_or(1)
+            .max(highest.saturating_add(1));
         let routines: BTreeMap<String, RoutineDef> = st
             .get("routines")
             .and_then(Value::as_map)

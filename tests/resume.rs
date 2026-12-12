@@ -400,3 +400,121 @@ fn a_restored_kernel_continues_its_decision_journal_under_the_same_ids_and_seque
     k3.restore_snapshot(&k2.export_snapshot()).unwrap();
     assert_eq!(journal_from(&k3, 0), journal_from(&k, 0));
 }
+
+/// BA-CAR-001 AN-11.T2 ("A restored session and an uninterrupted session produce equivalent future decisions,
+/// committed outcomes and event order under identical inputs"), spec 7.2 ("Do not reuse an identifier within a
+/// simulation instance"), GEN-04 and GEN-05.
+///
+/// Restoring a snapshot lifts `next_activity_seq` from the highest numeric `activity.<n>` suffix held in the snapshot
+/// (not `activities.len() + 1`). Host-named activities (`activity.watch`, `custom:patrol`, `activity.watch2`) therefore
+/// do not bump `next_activity_seq`, preserving immediate `state_hash()` equality and producing identical routine
+/// activity IDs (`activity.1`, `activity.2`, ...) in restored and uninterrupted runs; conversely, a snapshot holding
+/// `activity.5` with a lowered or absent `next_activity_seq` lifts to 6 so `activity.5` is never overwritten.
+#[test]
+fn restored_activity_sequence_matches_uninterrupted_and_never_reuses_numeric_ids() {
+    use animus::agency::{ActivityInstance, RoutineDef};
+    use nexus::json;
+
+    let make = || {
+        let mut k = AnimusKernel::new(KernelConfig::new("act-seq", 7));
+        k.create_agent(AgentRecord::new("agent:g", "guard")).unwrap();
+        k.start().unwrap();
+        k
+    };
+    let resign = |mut snap: Value, edit: &dyn Fn(&mut std::collections::BTreeMap<String, Value>)| -> Value {
+        let mut body = snap.get("body").unwrap().as_map().unwrap().clone();
+        edit(&mut body);
+        let body = Value::Map(body);
+        let checksum = json::hash(&body);
+        snap = Value::map([("body", body), ("checksum", checksum.as_str().into())]);
+        snap
+    };
+
+    // 1. Host-named activities (non-numeric `activity.*` and custom prefix) + due recurring routine: restored kernel
+    // matches uninterrupted state_hash() immediately and emits identical routine activity IDs (`activity.1`, `activity.2`).
+    let mut k = make();
+    k.start_activity(ActivityInstance::new("activity.watch", "def:watch", "agent:g", 4, 0)).unwrap();
+    k.start_activity(ActivityInstance::new("custom:patrol", "def:patrol", "agent:g", 4, 0)).unwrap();
+    k.start_activity(ActivityInstance::new("activity.watch2", "def:watch", "agent:g", 4, 0)).unwrap();
+    let mut routine = RoutineDef::new("routine:shift", "def:shift", "agent:g", 2, 2);
+    routine.max_overlap = 4;
+    k.register_routine(routine).unwrap();
+    k.step(1, 100).unwrap();
+
+    let snap = k.export_snapshot();
+    let mut k2 = make();
+    k2.restore_snapshot(&snap).unwrap();
+    assert_eq!(k2.state_hash(), k.state_hash(), "host-named activities must not bump next_activity_seq on restore");
+
+    for tick in [2, 3, 4] {
+        k.step(tick, 100).unwrap();
+        k2.step(tick, 100).unwrap();
+        assert_eq!(k2.state_hash(), k.state_hash(), "tick {tick}: state_hash matches uninterrupted kernel");
+        assert_eq!(k2.activities, k.activities, "tick {tick}: identical activity records");
+    }
+    assert!(k.activities.contains_key("activity.1") && k2.activities.contains_key("activity.1"), "both created activity.1");
+    assert!(k.activities.contains_key("activity.2") && k2.activities.contains_key("activity.2"), "both created activity.2");
+    assert!(!k2.activities.contains_key("activity.4"), "restored kernel must not skip ids past host-named activities");
+
+    // Second save/restore mixing host-named and numeric activities: counter stays at 3 (not bumped to 6).
+    let snap2 = k.export_snapshot();
+    let mut k3 = make();
+    k3.restore_snapshot(&snap2).unwrap();
+    assert_eq!(k3.state_hash(), k.state_hash());
+    k.step(6, 100).unwrap();
+    k3.step(6, 100).unwrap();
+    assert!(k.activities.contains_key("activity.3") && k3.activities.contains_key("activity.3"));
+    assert_eq!(k3.state_hash(), k.state_hash());
+
+    // 2. Snapshot holding a single numeric `activity.5` with lowered `next_activity_seq: 1` lifts to 6 so `activity.5`
+    // is never reused or overwritten (spec 7.2).
+    let mut k_five = make();
+    k_five.start_activity(ActivityInstance::new("activity.5", "def:watch", "agent:g", 4, 0)).unwrap();
+    let mut r_five = RoutineDef::new("routine:shift", "def:shift", "agent:g", 1, 1);
+    r_five.max_overlap = 10;
+    k_five.register_routine(r_five).unwrap();
+    let lowered = resign(k_five.export_snapshot(), &|body| {
+        body.insert("next_activity_seq".into(), 1.into());
+    });
+    let mut k_low = make();
+    k_low.restore_snapshot(&lowered).unwrap();
+    assert_eq!(k_low.export_snapshot().get("body").and_then(|b| b.get("next_activity_seq")).and_then(Value::as_int), Some(6));
+    k_low.step(1, 100).unwrap();
+    assert!(k_low.activities.contains_key("activity.5"), "existing activity.5 preserved");
+    assert!(k_low.activities.contains_key("activity.6"), "routine creates activity.6 past highest numeric suffix");
+    assert!(!k_low.activities.contains_key("activity.2"), "must not lift only to len()+1");
+
+    // 3. Schema-1 snapshot (omitting `next_activity_seq`) holding `activity.5` also lifts to 6.
+    let v1_missing_seq = resign(k_five.export_snapshot(), &|body| {
+        body.insert("schema_version".into(), 1.into());
+        body.remove("next_activity_seq");
+        body.remove("journal");
+        body.remove("decision_records");
+        body.remove("put_receipts");
+        body.remove("goal_choices");
+    });
+    let mut k_v1 = make();
+    k_v1.restore_snapshot(&v1_missing_seq).unwrap();
+    assert_eq!(k_v1.export_snapshot().get("body").and_then(|b| b.get("next_activity_seq")).and_then(Value::as_int), Some(6));
+    k_v1.step(1, 100).unwrap();
+    assert!(k_v1.activities.contains_key("activity.6"));
+
+    // 4. Saved `next_activity_seq: 10` above highest present `activity.5` is preserved (never lowered to 6).
+    let high_seq = resign(k_five.export_snapshot(), &|body| {
+        body.insert("next_activity_seq".into(), 10.into());
+    });
+    let mut k_high = make();
+    k_high.restore_snapshot(&high_seq).unwrap();
+    assert_eq!(k_high.export_snapshot().get("body").and_then(|b| b.get("next_activity_seq")).and_then(Value::as_int), Some(10));
+    k_high.step(1, 100).unwrap();
+    assert!(k_high.activities.contains_key("activity.10"));
+
+    // 5. Damaged non-integer `next_activity_seq` is refused without mutating target kernel (GEN-05).
+    let damaged = resign(k_five.export_snapshot(), &|body| {
+        body.insert("next_activity_seq".into(), "not-a-number".into());
+    });
+    let mut k_target = make();
+    let before_hash = k_target.state_hash();
+    assert_eq!(k_target.restore_snapshot(&damaged).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(k_target.state_hash(), before_hash, "damaged snapshot must not partially mutate kernel");
+}

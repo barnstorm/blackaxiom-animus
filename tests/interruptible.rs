@@ -639,10 +639,7 @@ fn a_held_goal_and_an_action_running_to_its_outcome_survive_a_save_and_a_restore
             kernel(inst).resume_activity("activity.watch").ok();
             assert_eq!(al_step(inst, 5, 100), AL_OK);
             sent.push(intents(&polled(inst)).into_iter().map(|(_, a)| a).collect());
-            // The canonical state: a restore lifts the activity counter past the activities it holds, which an
-            // activity a host started by its own id leaves behind in the saved kernel (a loose end of the snapshot, not
-            // of this rule); everything an actor decides by is compared.
-            (sent, goal_of(kernel(inst), "agent:g"), progress, json::encode(&kernel(inst).canonical_state()))
+            (sent, goal_of(kernel(inst), "agent:g"), progress, kernel(inst).state_hash())
         };
 
         let inst = guard_instance("interrupt:restore", false, false);
@@ -651,12 +648,14 @@ fn a_held_goal_and_an_action_running_to_its_outcome_survive_a_save_and_a_restore
         assert_eq!(send(inst, r#"{"type":"interrupt","agent_id":"agent:g","conflict_scope":"post","cause":"FIRE"}"#), AL_OK);
         assert_eq!(al_step(inst, 3, 100), AL_OK);
         assert!(polled(inst).is_empty());
+        let saved_hash = kernel(inst).state_hash();
         let saved = snapshot(inst);
         let uninterrupted = run(inst, &watch);
         al_destroy(inst);
 
         let restored = guard_instance("interrupt:restore", false, false);
         restore(restored, &saved);
+        assert_eq!(kernel(restored).state_hash(), saved_hash, "restored kernel matches saved state hash immediately");
         assert_eq!(kernel(restored).intents[&watch].status, IntentStatus::Running);
         assert_eq!(activity(kernel(restored)), (ActivityStatus::Suspending, 1, vec![watch.clone()]));
         let after = run(restored, &watch);
