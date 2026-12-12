@@ -421,6 +421,17 @@ fn channel_of(obs: &Observation) -> String {
     ["channel", "rule"].into_iter().find_map(|k| obs.evidence.get(k).and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "observation".into())
 }
 
+/// The provider id a belief's source names: a direct event source (`<pid>`), a replacement snapshot
+/// (`snapshot:<pid>`) or an authorized query (`query:<pid>`).
+fn source_provider(source: &str) -> &str {
+    source.strip_prefix("snapshot:").or_else(|| source.strip_prefix("query:")).unwrap_or(source)
+}
+
+/// Whether `belief` carries provenance from provider `pid` (direct event, replacement snapshot or query).
+fn belief_from_provider(belief: &Belief, pid: &str) -> bool {
+    belief.sources.iter().any(|s| s == pid || s.strip_prefix("snapshot:") == Some(pid) || s.strip_prefix("query:") == Some(pid))
+}
+
 /// A committed world event the kernel read and did not perceive, because the observation queue had no room for
 /// what it teaches an actor; perceived first at the next collection, in order, before anything newer (spec 13:
 /// deferred work is carried forward, nothing dropped). `source` is the name its observations take: the
@@ -3831,16 +3842,15 @@ impl AnimusKernel {
             self.perceive_event(pid, ev, now);
         }
         // The snapshot's word goes only to an actor this world told of the fact before (a source of its belief is the
-        // world or its snapshot): the world's facts reach an actor through what it may perceive (spec 8; V-005), and a
-        // gap does not widen that. An actor that believes the same thing from elsewhere is told nothing.
-        let snapshot_source = format!("snapshot:{pid}");
+        // world, its snapshot or a query to it): the world's facts reach an actor through what it may perceive (spec 8;
+        // V-005), and a gap does not widen that. An actor that believes the same thing from elsewhere is told nothing.
         for fact in &snap.facts {
             if fact.arguments.is_empty() {
                 let key = (fact.subject.clone(), fact.predicate.clone());
                 let holders: Vec<String> = self
                     .beliefs
                     .iter()
-                    .filter(|(_, bs)| bs.beliefs.get(&key).is_some_and(|b| b.sources.contains(pid) || b.sources.contains(&snapshot_source)))
+                    .filter(|(_, bs)| bs.beliefs.get(&key).is_some_and(|b| belief_from_provider(b, pid)))
                     .map(|(id, _)| id.clone())
                     .collect();
                 for recipient in holders {
@@ -3871,7 +3881,7 @@ impl AnimusKernel {
                 plan.dependencies.iter().any(|key| {
                     crate::content::split_fact(key)
                         .and_then(|(s, p)| bs.beliefs.get(&(s.to_string(), p.to_string())))
-                        .is_some_and(|b| b.sources.contains(pid))
+                        .is_some_and(|b| belief_from_provider(b, pid))
                 })
             });
             if rests_on_provider {
@@ -4934,7 +4944,7 @@ impl AnimusKernel {
             let Some((subject, predicate)) = crate::content::split_fact(&key) else { continue };
             let Some(belief) = bs.beliefs.get(&(subject.to_string(), predicate.to_string())) else { continue };
             for source in &belief.sources {
-                let world = source.strip_prefix("snapshot:").or_else(|| source.strip_prefix("query:")).unwrap_or(source);
+                let world = source_provider(source);
                 if self.pending_revisions.contains_key(world) {
                     return Err(world.to_string());
                 }

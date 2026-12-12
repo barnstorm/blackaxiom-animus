@@ -712,3 +712,346 @@ fn unrelated_subjects_decide_and_dispatch_while_a_provider_fails() {
     let sent = k.take_dispatched();
     assert_eq!(sent.iter().map(|i| (i.agent_id.as_str(), i.action_type.as_str())).collect::<Vec<_>>(), [("agent:a", "action:rest")], "and the actor decides and dispatches");
 }
+
+/// Configurable world provider supporting custom id, sequence gaps, explicit HistoryGap errors, and queries.
+#[derive(Clone)]
+struct GapFeed {
+    id: String,
+    inner: Arc<Mutex<GapFeedInner>>,
+}
+
+#[derive(Default)]
+struct GapFeedInner {
+    events: Vec<Event>,
+    facts: Vec<Fact>,
+    snapshot_cursor: u64,
+    answers: BTreeMap<String, Value>,
+    history_gap: bool,
+}
+
+impl GapFeed {
+    fn new(id: &str) -> Self {
+        GapFeed { id: id.into(), inner: Arc::new(Mutex::new(GapFeedInner::default())) }
+    }
+    fn commit(&self, sequence: u64, subject: &str, payload: Value, witnesses: Option<Vec<&str>>) {
+        let payload = match witnesses {
+            Some(ref names) => {
+                let mut fields = payload.as_map().cloned().unwrap_or_default();
+                fields.insert("witnesses".into(), Value::List(names.iter().map(|n| Value::from(*n)).collect()));
+                Value::Map(fields)
+            }
+            None => payload,
+        };
+        self.inner.lock().unwrap().events.push(Event {
+            event_id: format!("{}:event:{sequence}", self.id),
+            source: self.id.clone(),
+            sequence,
+            tick: 1,
+            event_type: "thing.changed".into(),
+            actor_id: None,
+            subject_ids: vec![subject.into()],
+            payload,
+            cause_event_ids: vec![],
+            correlation_id: None,
+            visibility: witnesses.map_or_else(|| PUBLIC_POLICY.to_string(), |_| WITNESSED.to_string()),
+            schema_version: 1,
+        });
+    }
+    fn answers(&self, kind: &str, value: Value) {
+        self.inner.lock().unwrap().answers.insert(kind.into(), value);
+    }
+    fn snapshot_is(&self, cursor: u64, facts: Vec<Fact>) {
+        let mut f = self.inner.lock().unwrap();
+        f.snapshot_cursor = cursor;
+        f.facts = facts;
+    }
+    fn set_history_gap(&self, gap: bool) {
+        self.inner.lock().unwrap().history_gap = gap;
+    }
+    fn snapshot_clone(&self) -> GapFeed {
+        let g = self.inner.lock().unwrap();
+        GapFeed {
+            id: self.id.clone(),
+            inner: Arc::new(Mutex::new(GapFeedInner {
+                events: g.events.clone(),
+                facts: g.facts.clone(),
+                snapshot_cursor: g.snapshot_cursor,
+                answers: g.answers.clone(),
+                history_gap: g.history_gap,
+            })),
+        }
+    }
+}
+
+impl WorldProvider for GapFeed {
+    fn describe(&self) -> ProviderInfo {
+        ProviderInfo { id: self.id.clone(), read_only: true, supports_cancel: false, authority_scopes: vec![] }
+    }
+    fn snapshot(&self) -> Result<WorldSnapshot> {
+        let f = self.inner.lock().unwrap();
+        Ok(WorldSnapshot { revision: format!("r{}", f.snapshot_cursor), cursor: f.snapshot_cursor, watermark: 1000, facts: f.facts.clone() })
+    }
+    fn watermark(&self) -> Tick {
+        1000
+    }
+    fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<Event>> {
+        let f = self.inner.lock().unwrap();
+        if f.history_gap {
+            return Err(NexusError::new(ErrorCode::HistoryGap, "history compacted"));
+        }
+        Ok(f.events.iter().filter(|e| e.sequence > after_cursor).take(limit).cloned().collect())
+    }
+    fn query(&self, query: &Value) -> Result<Value> {
+        Ok(query.get("kind").and_then(Value::as_str).and_then(|kind| self.inner.lock().unwrap().answers.get(kind).cloned()).unwrap_or(Value::Null))
+    }
+    fn validate(&self, _command_type: &str, _params: &Value) -> Result<bool> {
+        Ok(true)
+    }
+    fn submit(&mut self, _command_id: &str, _command_type: &str, _params: &Value) -> Result<Receipt> {
+        Err(NexusError::new(ErrorCode::Unsupported, "read only"))
+    }
+    fn status(&self, command_id: &str) -> Result<Receipt> {
+        Err(NexusError::new(ErrorCode::UnknownReference, command_id))
+    }
+    fn boxed_clone(&self) -> Box<dyn WorldProvider> {
+        Box::new(self.clone())
+    }
+}
+
+/// BA-CAR-001 AN-08.T3 ("A simulated event gap produces the correct permitted belief state after resynchronization.
+/// Stale beliefs and dependent plans are reconciled."), spec 6.3 ("On a gap, suspend operations that depend on
+/// affected facts and request a replacement snapshot"), V-005, V-016, V-017, GEN-04 and GEN-05.
+///
+/// Resynchronization normalises both `snapshot:<pid>` (left as sole source after a first gap replaces a conflicting
+/// belief) and `query:<pid>` (created by `ask_location` / `ask_route`) against `pid` in both fact refresh and
+/// dependent-plan invalidation / waiting-intent cancellation, without touching beliefs or plans sourced from another
+/// provider or the host, and without teaching uninformed actors.
+#[test]
+fn resynchronize_reconciles_snapshot_and_query_sourced_beliefs_and_plans() {
+    use animus::types::{ActionIntent, IntentStatus};
+
+    let submit_waiting = |k: &mut AnimusKernel, id: &str, agent: &str, to: &str| {
+        k.submit_intent(ActionIntent {
+            intent_id: id.into(),
+            agent_id: agent.into(),
+            action_type: "go".into(),
+            parameters: Value::map([("to", to.into())]),
+            requested_tick: k.tick(),
+            deadline_tick: Some(50),
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: format!("gap/{id}"),
+            execution_epoch: 1,
+            status: IntentStatus::Dispatched,
+            executor_id: animus::DEFAULT_EXECUTOR.into(),
+            progress: 0,
+            reservations: vec![],
+        })
+        .unwrap()
+    };
+
+    // 1. Second gap on a belief whose sole source is `snapshot:provider:world`: both refresh (when value flips)
+    // and invalidation/cancellation (even when value stays equal) must fire; other providers and host beliefs stand.
+    let world = GapFeed::new("provider:world");
+    let other = GapFeed::new("provider:other");
+    let mut k = AnimusKernel::new(KernelConfig::new("gap-second", 1));
+    for id in ["agent:a", "agent:same", "agent:other", "agent:host", "agent:uninformed"] {
+        k.create_agent(AgentRecord::new(id, "resident")).unwrap();
+    }
+    k.register_provider(Box::new(world.clone())).unwrap();
+    k.register_provider(Box::new(other.clone())).unwrap();
+    k.start().unwrap();
+
+    // Tick 1: initial beliefs from each provider; uninformed sees neither.
+    world.commit(1, "gate", Value::map([("open", false.into())]), Some(vec!["agent:a", "agent:same"]));
+    other.commit(1, "bridge", Value::map([("open", true.into())]), Some(vec!["agent:other"]));
+    k.step(1, 100).unwrap();
+    assert_eq!(sources_of(&k, "agent:a", "gate.open"), BTreeSet::from(["provider:world".to_string()]));
+
+    // Tick 2 (Gap #1 on both providers): snapshot replaces conflicting values so sole source is `snapshot:<pid>`.
+    world.commit(3, "bell", Value::map([("open", true.into())]), None);
+    world.snapshot_is(2, vec![Fact::new("gate", "open", true.into(), 2, "r2", "world.gates")]);
+    other.commit(3, "chime", Value::map([("open", true.into())]), None);
+    other.snapshot_is(2, vec![Fact::new("bridge", "open", false.into(), 2, "r2", "other.bridges")]);
+    k.step(2, 100).unwrap();
+
+    assert_eq!(held(&k, "agent:a", "gate.open"), Value::Bool(true));
+    assert_eq!(sources_of(&k, "agent:a", "gate.open"), BTreeSet::from(["snapshot:provider:world".to_string()]));
+    assert_eq!(sources_of(&k, "agent:same", "gate.open"), BTreeSet::from(["snapshot:provider:world".to_string()]));
+    assert_eq!(sources_of(&k, "agent:other", "bridge.open"), BTreeSet::from(["snapshot:provider:other".to_string()]));
+    assert_eq!(held(&k, "agent:uninformed", "gate.open"), Value::Unknown);
+
+    // Install plans + waiting Dispatched intents resting on the snapshot-reconciled beliefs and on a host belief.
+    believe(&mut k, "agent:host", "gate.open", true.into());
+    k.plans.insert("agent:a".into(), plan_on("gate.open"));
+    k.plans.insert("agent:same".into(), plan_on("gate.open"));
+    k.plans.insert("agent:other".into(), plan_on("bridge.open"));
+    k.plans.insert("agent:host".into(), plan_on("gate.open"));
+    for a in k.agents.values_mut() {
+        a.next_decision_tick = 99;
+    }
+    let intent_a = submit_waiting(&mut k, "intent.a", "agent:a", "gate.open");
+    // Attach a held reservation to intent.a so cancellation on gap #2 proves reservation release too.
+    k.active_reservations.insert(
+        "gap-second/res.1".into(),
+        animus::kernel::HeldReservation {
+            reservation: nexus::Reservation {
+                reservation_id: "gap-second/res.1".into(),
+                intent_id: intent_a.clone(),
+                owner: "agent:a".into(),
+                resource: "gate.pass".into(),
+                quantity: 1,
+                expiry_tick: Some(50),
+                lease_epoch: 1,
+            },
+            provider: None,
+        },
+    );
+    k.next_reservation_seq = 2;
+    k.intents.get_mut(&intent_a).unwrap().reservations.push("gap-second/res.1".into());
+    let intent_other = submit_waiting(&mut k, "intent.other", "agent:other", "bridge.open");
+    let intent_host = submit_waiting(&mut k, "intent.host", "agent:host", "gate.open");
+
+    // Checkpoint before Gap #2 (GEN-04).
+    let snap_before_gap2 = k.export_snapshot();
+    let world_r = world.snapshot_clone();
+    let other_r = other.snapshot_clone();
+    let mut kr = AnimusKernel::new(KernelConfig::new("gap-second", 1));
+    kr.restore_snapshot(&snap_before_gap2).unwrap();
+    kr.register_provider(Box::new(world_r.clone())).unwrap();
+    kr.register_provider(Box::new(other_r.clone())).unwrap();
+    kr.start().unwrap();
+    assert_eq!(kr.state_hash(), k.state_hash());
+
+    // Tick 3 (Gap #2 on provider:world only): seq 4 lost, seq 5 present, snapshot omits gate.open altogether (so
+    // plan invalidation and intent cancellation cannot rely on a fact-change observation and must come from resynchronize).
+    for w in [&world, &world_r] {
+        w.commit(5, "horn", Value::map([("open", true.into())]), None);
+        w.snapshot_is(4, vec![]);
+    }
+    k.step(3, 100).unwrap();
+    kr.step(3, 100).unwrap();
+
+    for kx in [&k, &kr] {
+        assert!(!kx.plans["agent:a"].valid, "second gap must invalidate plan resting on snapshot:<pid> belief");
+        assert!(!kx.plans["agent:same"].valid, "omitted fact on second gap still invalidates plan resting on snapshot:<pid>");
+        assert!(kx.agents["agent:a"].next_decision_tick <= 3, "agent:a woken on second gap");
+        assert_eq!(kx.intents[&intent_a].status, IntentStatus::Cancelled, "waiting Dispatched intent on snapshot:<pid> cancelled");
+        assert!(kx.active_reservations.is_empty(), "cancellation on second gap releases held reservations");
+        assert_eq!(kx.filter_events(Some("agent:a"), Some(event::INTENT_CANCELLED)).last().map(|e| e.reason_code.as_str()), Some("HISTORY_GAP"));
+        // Unrelated provider (`snapshot:provider:other`) and host (`setup`) beliefs/plans/intents are untouched (GEN-05).
+        assert!(kx.plans["agent:other"].valid, "snapshot from another provider stays valid");
+        assert_eq!(kx.intents[&intent_other].status, IntentStatus::Dispatched);
+        assert!(kx.plans["agent:host"].valid, "host-sourced belief stays valid");
+        assert_eq!(kx.intents[&intent_host].status, IntentStatus::Dispatched);
+        assert_eq!(held(kx, "agent:uninformed", "gate.open"), Value::Unknown, "uninformed actor learns nothing (V-005)");
+    }
+    assert_eq!(kr.state_hash(), k.state_hash(), "restored twin matches uninterrupted kernel hash after second gap (GEN-04)");
+
+    // 2. Query-sourced beliefs (`query:<pid>` via `ask_location` and `ask_route`): refreshed from snapshot AND
+    // dependent plans invalidated + waiting intents cancelled on a HistoryGap error; other provider untouched.
+    let qworld = GapFeed::new("provider:world");
+    let qother = GapFeed::new("provider:other");
+    qworld.answers("location", Value::map([("access", "open".into()), ("capacity", 5.into())]));
+    qworld.answers("route", Value::map([("duration", 4.into()), ("risk", 1.into())]));
+    qother.answers("location", Value::map([("access", "open".into())]));
+
+    let mut kq = AnimusKernel::new(KernelConfig::new("gap-query", 1));
+    for id in ["agent:loc", "agent:route", "agent:other", "agent:uninformed"] {
+        kq.create_agent(AgentRecord::new(id, "resident")).unwrap();
+    }
+    kq.register_provider(Box::new(qworld.clone())).unwrap();
+    kq.register_provider(Box::new(qother.clone())).unwrap();
+    kq.start().unwrap();
+
+    kq.ask_location("provider:world", "agent:loc", "place:market").unwrap();
+    kq.ask_route("provider:world", "agent:route", "place:home", "place:market").unwrap();
+    kq.ask_location("provider:other", "agent:other", "place:market").unwrap();
+    kq.step(1, 100).unwrap();
+
+    assert_eq!(held(&kq, "agent:loc", "place:market.access"), Value::from("open"));
+    assert_eq!(sources_of(&kq, "agent:loc", "place:market.access"), BTreeSet::from(["query:provider:world".to_string()]));
+    assert_eq!(sources_of(&kq, "agent:route", "place:market.route"), BTreeSet::from(["query:provider:world".to_string()]));
+    assert_eq!(sources_of(&kq, "agent:other", "place:market.access"), BTreeSet::from(["query:provider:other".to_string()]));
+    assert_eq!(held(&kq, "agent:uninformed", "place:market.access"), Value::Unknown);
+
+    kq.plans.insert("agent:loc".into(), plan_on("place:market.access"));
+    kq.plans.insert("agent:route".into(), plan_on("place:market.route"));
+    kq.plans.insert("agent:other".into(), plan_on("place:market.access"));
+    for a in kq.agents.values_mut() {
+        a.next_decision_tick = 99;
+    }
+    let iq_loc = submit_waiting(&mut kq, "intent.loc", "agent:loc", "place:market.access");
+    let iq_route = submit_waiting(&mut kq, "intent.route", "agent:route", "place:market.route");
+    let iq_other = submit_waiting(&mut kq, "intent.other", "agent:other", "place:market.access");
+
+    // Checkpoint before query-source gap (GEN-04).
+    let qsnap = kq.export_snapshot();
+    let qworld_r = qworld.snapshot_clone();
+    let qother_r = qother.snapshot_clone();
+    let mut kqr = AnimusKernel::new(KernelConfig::new("gap-query", 1));
+    kqr.restore_snapshot(&qsnap).unwrap();
+    kqr.register_provider(Box::new(qworld_r.clone())).unwrap();
+    kqr.register_provider(Box::new(qother_r.clone())).unwrap();
+    kqr.start().unwrap();
+    assert_eq!(kqr.state_hash(), kq.state_hash());
+
+    // Trigger ErrorCode::HistoryGap on provider:world with snapshot closing place:market.access.
+    for w in [&qworld, &qworld_r] {
+        w.set_history_gap(true);
+        w.snapshot_is(10, vec![Fact::new("place:market", "access", "closed".into(), 2, "r10", "world.places")]);
+    }
+    kq.step(2, 100).unwrap();
+    kqr.step(2, 100).unwrap();
+
+    for kx in [&kq, &kqr] {
+        assert_eq!(held(kx, "agent:loc", "place:market.access"), Value::from("closed"), "query:<pid> belief must be refreshed from snapshot");
+        assert_eq!(sources_of(kx, "agent:loc", "place:market.access"), BTreeSet::from(["snapshot:provider:world".to_string()]));
+        assert!(!kx.plans["agent:loc"].valid, "plan resting on ask_location query:<pid> belief must be invalidated");
+        assert_eq!(kx.intents[&iq_loc].status, IntentStatus::Cancelled, "waiting intent on ask_location belief cancelled");
+        assert!(kx.agents["agent:loc"].next_decision_tick <= 2);
+
+        assert!(!kx.plans["agent:route"].valid, "plan resting on ask_route query:<pid> belief must be invalidated");
+        assert_eq!(kx.intents[&iq_route].status, IntentStatus::Cancelled, "waiting intent on ask_route belief cancelled");
+        assert!(kx.agents["agent:route"].next_decision_tick <= 2);
+
+        assert_eq!(held(kx, "agent:other", "place:market.access"), Value::from("open"), "query from another provider is untouched");
+        assert_eq!(sources_of(kx, "agent:other", "place:market.access"), BTreeSet::from(["query:provider:other".to_string()]));
+        assert!(kx.plans["agent:other"].valid);
+        assert_eq!(kx.intents[&iq_other].status, IntentStatus::Dispatched);
+
+        assert_eq!(held(kx, "agent:uninformed", "place:market.access"), Value::Unknown, "uninformed actor stays unknown (V-005)");
+    }
+    assert_eq!(kqr.state_hash(), kq.state_hash(), "restored twin matches uninterrupted kernel hash after query-source gap (GEN-04)");
+
+    // 3. NEXUS contract path (`DecisionCollector::resynchronize`): second gap on `snapshot:edict:world` also
+    // refreshes and invalidates plans and cancels waiting Dispatched intents.
+    let observer = Observer::unrestricted("animus");
+    let mut knx = AnimusKernel::new(KernelConfig::new("gap-nexus-second", 1));
+    knx.create_agent(AgentRecord::new("agent:a", "watcher")).unwrap();
+    knx.start().unwrap();
+    knx.beliefs.get_mut("agent:a").unwrap().observe(Observation {
+        recipient: "agent:a".into(),
+        subject: "gate".into(),
+        predicate: "open".into(),
+        value: true.into(),
+        tick: 0,
+        source: "edict:world".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    });
+    let w1 = FactWorld { facts: vec![Fact::new("gate", "open", false.into(), 9, "r9", "world.gates")], read: None, answers: true };
+    let f1 = w1.get_frontier("w").unwrap();
+    DecisionCollector::resynchronize(&mut knx, &w1, &observer, &f1).unwrap();
+    knx.step(1, 10).unwrap();
+    assert_eq!(sources_of(&knx, "agent:a", "gate.open"), BTreeSet::from(["snapshot:edict:world".to_string()]));
+
+    knx.plans.insert("agent:a".into(), plan_on("gate.open"));
+    let inx = submit_waiting(&mut knx, "intent.nx", "agent:a", "gate.open");
+    let w2 = FactWorld { facts: vec![Fact::new("gate", "open", true.into(), 10, "r10", "world.gates")], read: None, answers: true };
+    DecisionCollector::resynchronize(&mut knx, &w2, &observer, &f1).unwrap();
+    assert!(!knx.plans["agent:a"].valid, "contract resynchronize invalidates plan on snapshot:<pid>");
+    assert_eq!(knx.intents[&inx].status, IntentStatus::Cancelled, "contract resynchronize cancels waiting intent on snapshot:<pid>");
+    knx.step(2, 10).unwrap();
+    assert_eq!(held(&knx, "agent:a", "gate.open"), Value::Bool(true));
+}
