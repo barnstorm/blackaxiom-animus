@@ -1313,3 +1313,176 @@ fn an_autonomous_collective_enforces_approved_provider_names_and_versions() {
     assert!(calls4.borrow().is_empty(), "reference plan version mismatch must stop before goal_stage");
     assert_eq!(k4.collectives["collective:watch"].active_goal, None);
 }
+
+/// BA-CAR-001 AN-04.T1 ("A subject cannot select a goal excluded by its profile, even when the need threshold is
+/// met"), AN-01.T1, addendum A5 ("A collective agent must use the same lifecycle, observation, decision, intent, and
+/// outcome interfaces as an individual agent") and A6.1 ("Resolve each archetype to a profile; permit per-agent,
+/// per-group, and per-fidelity overrides"), GEN-04, GEN-05 and GEN-06 (pins `README.md:119-120`).
+///
+/// `AnimusKernel::profile_for` resolves a registered collective through `profile_overrides` first (failing closed on
+/// an unknown override) and otherwise through the `"collective"` `ArchetypeProfile` in `self.profiles`, matching
+/// `decision_profile_for`. An autonomous collective with empty (or broader) `collective_goals` therefore cannot
+/// select goals or plan with actions excluded by its `"collective"` profile.
+#[test]
+fn an_autonomous_collective_resolves_its_collective_archetype_profile_and_overrides() {
+    use animus::content::{DecisionProfile, StageSetting};
+    use animus::decision::{DecisionProvider, GoalRequest, GoalResult, PlanOutcome, PlanRequest};
+    use animus::motivation::ArchetypeProfile;
+
+    struct RecordingGoalProvider {
+        seen: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+    }
+    impl DecisionProvider for RecordingGoalProvider {
+        fn name(&self) -> &str {
+            "host:rec"
+        }
+        fn select_goal(&mut self, request: &GoalRequest) -> nexus::Result<GoalResult> {
+            let ids: Vec<String> = request.candidates.iter().map(|c| c.goal_id.clone()).collect();
+            self.seen.borrow_mut().push((request.agent_id.clone(), ids));
+            Ok(request.candidates.iter().filter(|c| c.eligible).max_by_key(|c| c.utility).map_or(GoalResult::None, |c| GoalResult::Selected(c.goal_id.clone())))
+        }
+        fn plan(&mut self, _request: &PlanRequest) -> nexus::Result<PlanOutcome> {
+            Err(nexus::NexusError::new(ErrorCode::Unsupported, "goal only"))
+        }
+    }
+
+    let build = |with_collective_profile: bool, seen: Option<Rc<RefCell<Vec<(String, Vec<String>)>>>>| -> AnimusKernel {
+        let mut k = AnimusKernel::new(KernelConfig::new("col-profile", 19));
+        k.start().unwrap();
+        k.create_agent(make_agent("agent:guard_a", &["patrol", "eat"])).unwrap();
+        k.create_agent(make_agent("agent:guard_b", &["patrol", "eat"])).unwrap();
+        k.goals.push(make_goal("goal:guard", 5, 200, "gate.threat", "gate.secured"));
+        // High-priority, high-urgency goal that would always win if not excluded by the `"collective"` profile.
+        k.goals.push(make_goal("goal:eat", 10, 9000, "food.ready", "belly.full"));
+        k.actions.extend([
+            // Cheaper shortcut action excluded by the `"collective"` profile; proves action filtering too.
+            make_action("action:shortcut", 1, &["patrol"], &[("gate.threat", true)], &[("gate.secured", true)]),
+            make_action("action:guard", 5, &["patrol"], &[("gate.threat", true)], &[("gate.secured", true)]),
+            make_action("action:eat", 1, &["eat"], &[("food.ready", true)], &[("belly.full", true)]),
+        ]);
+        if with_collective_profile {
+            k.profiles.insert(
+                "collective".into(),
+                ArchetypeProfile { id: "collective".into(), goals: vec!["goal:guard".into()], actions: vec!["action:guard".into()] },
+            );
+        }
+        k.profiles.insert(
+            "profile:foragers".into(),
+            ArchetypeProfile { id: "profile:foragers".into(), goals: vec!["goal:eat".into()], actions: vec!["action:eat".into()] },
+        );
+        if let Some(seen) = seen {
+            k.decision_profiles.insert(
+                "dp:collective".into(),
+                DecisionProfile {
+                    id: "dp:collective".into(),
+                    archetype: Some("collective".into()),
+                    goal: Some(StageSetting { provider: "host:rec".into(), budget: 10, version: None }),
+                    ..Default::default()
+                },
+            );
+            k.register_decision_provider("host:rec", Box::new(RecordingGoalProvider { seen })).unwrap();
+        }
+        k
+    };
+
+    let mk_col = |id: &str, scope: &str, goals: Vec<&str>| -> CollectiveAgent {
+        let mut c = CollectiveAgent::new(id);
+        c.members.insert("agent:guard_a".into());
+        c.members.insert("agent:guard_b".into());
+        c.delegated_scopes.insert(scope.into());
+        c.assignment_scope = scope.into();
+        c.collective_goals = goals.into_iter().map(str::to_string).collect();
+        c.autonomous = true;
+        c.priority_class = 5;
+        c
+    };
+
+    // 1. ArchetypeProfile `"collective"` + DecisionProfile(archetype: "collective") both resolve for an autonomous
+    // collective with empty `collective_goals`, excluding high-urgency `goal:eat` and cheaper `action:shortcut`.
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut k = build(true, Some(seen.clone()));
+    k.register_collective(mk_col("collective:watch", "patrol", vec![])).unwrap();
+    // Non-empty `collective_goals` mentioning an excluded goal still intersects with `"collective"` and excludes it.
+    k.register_collective(mk_col("collective:strict", "patrol", vec!["goal:eat", "goal:guard"])).unwrap();
+    // Per-collective override takes precedence over `"collective"`.
+    k.register_collective(mk_col("collective:foragers", "forage", vec![])).unwrap();
+    k.profile_overrides.insert("collective:foragers".into(), "profile:foragers".into());
+    // Unknown per-collective override fails closed (neither `"collective"` nor full catalogue).
+    k.register_collective(mk_col("collective:broken", "patrol", vec![])).unwrap();
+    k.profile_overrides.insert("collective:broken".into(), "profile:missing".into());
+
+    let goal_ids = |k: &AnimusKernel, id: &str| -> Vec<String> { k.profile_for(id).0.into_iter().map(|g| g.id).collect() };
+    let action_ids = |k: &AnimusKernel, id: &str| -> Vec<String> { k.profile_for(id).1.into_iter().map(|a| a.id).collect() };
+
+    assert_eq!(goal_ids(&k, "collective:watch"), vec!["goal:guard".to_string()], "collective resolves archetype `collective` goals");
+    assert_eq!(action_ids(&k, "collective:watch"), vec!["action:guard".to_string()], "collective resolves archetype `collective` actions");
+    assert_eq!(goal_ids(&k, "collective:foragers"), vec!["goal:eat".to_string()], "per-collective override beats `collective`");
+    assert_eq!(action_ids(&k, "collective:foragers"), vec!["action:eat".to_string()]);
+    assert!(goal_ids(&k, "collective:broken").is_empty() && action_ids(&k, "collective:broken").is_empty(), "unknown collective override fails closed");
+    // Individual agent of archetype `guard` is unaffected by `"collective"` profile.
+    assert_eq!(goal_ids(&k, "agent:guard_a"), vec!["goal:guard".to_string(), "goal:eat".to_string()]);
+
+    for cid in ["collective:watch", "collective:strict", "collective:foragers", "collective:broken"] {
+        tell(&mut k, cid, "gate", "threat", true);
+        tell(&mut k, cid, "food", "ready", true);
+    }
+    step_once(&mut k);
+
+    assert_eq!(k.collectives["collective:watch"].active_goal.as_deref(), Some("goal:guard"), "watch selects allowed goal:guard, never excluded goal:eat");
+    assert_eq!(k.collectives["collective:watch"].shared_plan_steps, vec!["action:guard".to_string()], "watch plans only allowed action:guard, never excluded cheaper action:shortcut");
+    assert!(k.filter_events(Some("collective:watch"), None).iter().all(|e| e.correlation_id != "goal:eat"), "watch events never name excluded goal:eat");
+
+    assert_eq!(k.collectives["collective:strict"].active_goal.as_deref(), Some("goal:guard"), "explicit collective_goals cannot bypass profile exclusion");
+    assert_eq!(k.collectives["collective:strict"].shared_plan_steps, vec!["action:guard".to_string()]);
+
+    assert_eq!(k.collectives["collective:foragers"].active_goal.as_deref(), Some("goal:eat"), "per-collective override admits goal:eat");
+    assert_eq!(k.collectives["collective:foragers"].shared_plan_steps, vec!["action:eat".to_string()]);
+
+    assert_eq!(k.collectives["collective:broken"].active_goal, None, "unknown override selects nothing (GEN-05)");
+    assert!(k.collectives["collective:broken"].shared_plan.is_empty());
+    assert!(k.assignments.values().all(|a| a.issuer_id != "collective:broken"), "unknown override issues no assignments");
+
+    // DecisionProfile(archetype: "collective") received ONLY the profile-filtered candidates for each collective.
+    let seen_map: BTreeMap<String, Vec<String>> = seen.borrow().iter().cloned().collect();
+    assert_eq!(seen_map.get("collective:watch"), Some(&vec!["goal:guard".to_string()]));
+    assert_eq!(seen_map.get("collective:strict"), Some(&vec!["goal:guard".to_string()]));
+    assert_eq!(seen_map.get("collective:foragers"), Some(&vec!["goal:eat".to_string()]));
+    assert!(!seen_map.contains_key("collective:broken"), "failed-closed collective never invokes decision provider");
+
+    // 2. Checkpoint/restore parity (GEN-04, AN-04.T3) and refusal when override profile is missing on restore (GEN-05).
+    let mut k_save = build(true, None);
+    k_save.register_collective(mk_col("collective:watch", "patrol", vec![])).unwrap();
+    k_save.register_collective(mk_col("collective:foragers", "forage", vec![])).unwrap();
+    k_save.profile_overrides.insert("collective:foragers".into(), "profile:foragers".into());
+    for cid in ["collective:watch", "collective:foragers"] {
+        tell(&mut k_save, cid, "gate", "threat", true);
+        tell(&mut k_save, cid, "food", "ready", true);
+    }
+    let snap = k_save.export_snapshot();
+    let mut k_restored = build(true, None);
+    k_restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(k_restored.state_hash(), k_save.state_hash(), "restored kernel matches state hash immediately");
+    assert_eq!(goal_ids(&k_restored, "collective:watch"), vec!["goal:guard".to_string()]);
+    assert_eq!(goal_ids(&k_restored, "collective:foragers"), vec!["goal:eat".to_string()]);
+    step_once(&mut k_save);
+    step_once(&mut k_restored);
+    assert_eq!(k_restored.state_hash(), k_save.state_hash(), "restored and uninterrupted collectives match hash after stepping");
+    assert_eq!(k_restored.collectives["collective:watch"].active_goal.as_deref(), Some("goal:guard"));
+    assert_eq!(k_restored.collectives["collective:foragers"].active_goal.as_deref(), Some("goal:eat"));
+
+    // Restoring into a kernel missing the collective's override profile fails with IncompatibleVersion without mutation.
+    let mut k_missing = build(true, None);
+    k_missing.profiles.remove("profile:foragers");
+    let before = k_missing.state_hash();
+    assert_eq!(k_missing.restore_snapshot(&snap).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    assert_eq!(k_missing.state_hash(), before);
+
+    // 3. Without a `"collective"` profile loaded, a collective with no override falls back to all registered goals/actions.
+    let mut k_plain = build(false, None);
+    k_plain.register_collective(mk_col("collective:watch", "patrol", vec![])).unwrap();
+    assert_eq!(goal_ids(&k_plain, "collective:watch"), vec!["goal:guard".to_string(), "goal:eat".to_string()]);
+    tell(&mut k_plain, "collective:watch", "gate", "threat", true);
+    tell(&mut k_plain, "collective:watch", "food", "ready", true);
+    step_once(&mut k_plain);
+    assert_eq!(k_plain.collectives["collective:watch"].active_goal.as_deref(), Some("goal:eat"));
+}

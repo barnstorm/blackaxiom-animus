@@ -4984,9 +4984,11 @@ impl AnimusKernel {
         DecisionProfile::resolve(self.decision_profiles.values(), agent_id, &a.archetype, &a.memberships, a.fidelity.as_str()).map(|p| p.cloned())
     }
 
-    /// The goals and actions an agent uses: its override profile, else its archetype's, else everything registered.
+    /// The goals and actions a subject uses: its override profile, else its archetype's (for an individual agent,
+    /// its declared archetype; for a registered collective, `"collective"`, matching `decision_profile_for`, addendum
+    /// A5 and A6.1), else everything registered.
     ///
-    /// An override that names a profile the kernel has not loaded gives the actor nothing to choose from: it fails
+    /// An override that names a profile the kernel has not loaded gives the subject nothing to choose from: it fails
     /// closed (addendum A6.1; BA-CAR-001 AN-04.T1, AN-11.T3), and a restore refuses a snapshot whose override names one.
     pub fn profile_for(&self, agent_id: &str) -> (Vec<GoalDef>, Vec<AgentActionDef>) {
         if self.profile_overrides.get(agent_id).map_or(false, |pid| !self.profiles.contains_key(pid)) {
@@ -4995,7 +4997,9 @@ impl AnimusKernel {
         let profile = self
             .profile_overrides
             .get(agent_id)
-            .or_else(|| self.agents.get(agent_id).map(|a| &a.archetype))
+            .map(String::as_str)
+            .or_else(|| self.agents.get(agent_id).map(|a| a.archetype.as_str()))
+            .or_else(|| self.collectives.contains_key(agent_id).then_some("collective"))
             .and_then(|pid| self.profiles.get(pid));
         match profile {
             None => (self.goals.clone(), self.actions.clone()),
