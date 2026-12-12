@@ -861,3 +861,442 @@ fn live_registration_with_numeric_ids_matches_restored_counters_and_forbids_reus
         assert_eq!(k.state_hash(), before);
     }
 }
+
+/// BA-CAR-001 AN-11.T2, spec 7.2, spec 17, NEXUS §9, GEN-04, GEN-05:
+/// (1) Rejected first collective assignment attempts (both autonomous `run_autonomous_collectives` and content
+/// `CollectiveDef` / `run_collectives`) do not leak `next_assignment_seq`, and `life_snapshot` persists `/life`
+/// whenever `next_assignment_seq != 0` even with empty `assignments` (just as `NegotiationLedger::is_empty` persists
+/// `/state/negotiations` when its counters are non-zero, and `NegotiationLedger::from_value` + `LIFTED_COUNTERS` lift
+/// both `next_proposal_seq` and `next_commitment_seq`);
+/// (2) `submit_intent` allows idempotent exact replay while refusing a duplicate `intent_id` whose content differs
+/// (`DuplicateConflict`) without mutating state or `next_intent_seq`, and `Provider::submit` colliding with an
+/// existing planned `"intent.1"` or manual `"intent.5"` (or cross-path `agent.create` / unsupported op) returns
+/// `DuplicateConflict` without caching an `Accepted` receipt;
+/// (3) `register_provider` rejects multi-scope authority conflicts atomically without partially claiming earlier scopes.
+#[test]
+fn rejected_collective_assignment_nonzero_counters_and_duplicate_intents_preserve_twin_parity() {
+    use animus::agency::{CollectiveAgent, ProposalRecord};
+    use animus::motivation::{AgentActionDef, GoalDef};
+    use animus::types::{ActionIntent, IntentStatus};
+    use animus::vocabulary::event;
+    use animus::world_provider::{ProviderInfo, WorldProvider, WorldSnapshot};
+    use nexus::{json, Intent, Provider, Receipt, Result, Status};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let make_auto_collective = |with_scope: bool| {
+        let mut k = AnimusKernel::new(KernelConfig::new("life-counter-auto", 23));
+        let mut a = AgentRecord::new("agent:a", "guard");
+        a.capabilities.insert("patrol".into());
+        k.create_agent(a).unwrap();
+        k.goals.push(GoalDef {
+            id: "goal:patrol".into(),
+            priority_class: 5,
+            urgency: 100,
+            preference: 0,
+            obligation: 0,
+            expected_benefit: 50,
+            estimated_cost: 0,
+            risk: 0,
+            desired_state: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            min_commitment_ticks: 0,
+            interruptible: true,
+            need_trigger: None,
+            eligibility: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
+            terms: vec![],
+        });
+        k.actions.push(AgentActionDef {
+            id: "action:patrol".into(),
+            preconditions: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
+            predicted_effects: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            cost: 1,
+            duration_ticks: 1,
+            required_capabilities: BTreeSet::from(["patrol".to_string()]),
+            required_reservations: vec![],
+            interruptible: true,
+            parameters: vec![],
+        });
+        let mut col = CollectiveAgent::new("collective:watch");
+        col.members.insert("agent:a".into());
+        if with_scope {
+            col.delegated_scopes.insert("patrol".into());
+        }
+        col.assignment_scope = "patrol".into();
+        col.autonomous = true;
+        k.register_collective(col).unwrap();
+        k.start().unwrap();
+        k
+    };
+
+    // (1a) Autonomous collective whose first assignment attempt is rejected (unauthorized scope):
+    // `next_assignment_seq` does not leak, save/restore matches immediately, and after granting scope both twins
+    // issue the exact same assignment ID and state_hash().
+    {
+        let mut k = make_auto_collective(false);
+        tell(&mut k, "collective:watch", "gate", "threat", Value::Bool(true));
+        k.step(1, 100).unwrap();
+        assert!(k.assignments.is_empty(), "unauthorized assignment was rejected");
+        assert!(
+            !k.filter_events(Some("collective:watch"), Some(event::ASSIGNMENT_REJECTED)).is_empty(),
+            "collective attempted and rejected its first assignment"
+        );
+        assert_eq!(k.next_assignment_seq, 0, "rejected collective assignment must not advance next_assignment_seq");
+
+        let snap = k.export_snapshot();
+        let mut k2 = make_auto_collective(false);
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.next_assignment_seq, k.next_assignment_seq);
+        assert_eq!(k2.state_hash(), k.state_hash());
+
+        // Grant scope on both twins and step: identical next assignment ID and state_hash().
+        for kx in [&mut k, &mut k2] {
+            kx.collectives.get_mut("collective:watch").unwrap().delegated_scopes.insert("patrol".into());
+            kx.step(2, 100).unwrap();
+        }
+        assert!(k.assignments.contains_key("assignment.0") && k2.assignments.contains_key("assignment.0"));
+        assert_eq!(k2.assignments, k.assignments);
+        assert_eq!(k2.next_assignment_seq, k.next_assignment_seq);
+        assert_eq!(k2.state_hash(), k.state_hash());
+    }
+
+    // (1b) Content collective (`CollectiveDef` / `run_collectives`) whose first assignment attempt is rejected:
+    {
+        let make_def_collective = || {
+            let mut k = AnimusKernel::new(KernelConfig::new("life-counter-def", 29));
+            let mut a = AgentRecord::new("agent:a", "guard");
+            a.memberships.insert("watch".into());
+            k.create_agent(a).unwrap();
+            let mut col = CollectiveAgent::new("collective:watch");
+            col.members.insert("agent:a".into());
+            // Missing "watch" scope initially -> propose_assignment fails with NotAuthorised.
+            k.register_collective(col).unwrap();
+            k.collective_defs.push(watch());
+            k.start().unwrap();
+            k
+        };
+        let mut k = make_def_collective();
+        tell(&mut k, "agent:a", "site:north", "unrest", Value::Bool(true));
+        tell(&mut k, "agent:a", "site:north", "notice", 10.into());
+        k.step(1, 100).unwrap();
+        assert!(k.assignments.is_empty(), "unauthorized CollectiveDef assignment rejected");
+        assert_eq!(k.next_assignment_seq, 0, "rejected CollectiveDef assignment must not advance next_assignment_seq");
+
+        let snap = k.export_snapshot();
+        let mut k2 = make_def_collective();
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.next_assignment_seq, k.next_assignment_seq);
+        assert_eq!(k2.state_hash(), k.state_hash());
+
+        for kx in [&mut k, &mut k2] {
+            kx.collectives.get_mut("collective:watch").unwrap().delegated_scopes.insert("watch".into());
+            kx.step(2, 100).unwrap();
+        }
+        assert!(k.assignments.contains_key("assignment.0") && k2.assignments.contains_key("assignment.0"));
+        assert_eq!(k2.assignments, k.assignments);
+        assert_eq!(k2.state_hash(), k.state_hash());
+    }
+
+    // (1c) Direct non-zero `next_assignment_seq` with empty `assignments` (and empty demand/requests/released/cooldowns)
+    // MUST serialize `/life/next_assignment_seq`, restore identically, and continue at `assignment.3` in both twins.
+    {
+        let mut k = make_auto_collective(true);
+        k.next_assignment_seq = 3;
+        let snap = k.export_snapshot();
+        assert_eq!(
+            snap.get("body").and_then(|b| b.get("life")).and_then(|l| l.get("next_assignment_seq")).and_then(Value::as_int),
+            Some(3),
+            "life_snapshot writes /life whenever next_assignment_seq != 0"
+        );
+        let mut k2 = make_auto_collective(true);
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.next_assignment_seq, 3);
+        assert_eq!(k2.state_hash(), k.state_hash());
+        for kx in [&mut k, &mut k2] {
+            tell(kx, "collective:watch", "gate", "threat", Value::Bool(true));
+            kx.step(1, 100).unwrap();
+        }
+        assert!(k.assignments.contains_key("assignment.3") && k2.assignments.contains_key("assignment.3"));
+        assert_eq!(k2.next_assignment_seq, 4);
+        assert_eq!(k2.state_hash(), k.state_hash());
+    }
+
+    // (1d) Sibling: `NegotiationLedger` non-zero `next_proposal_seq` / `next_commitment_seq` with empty maps
+    // persists `/state/negotiations`, and damaged/lowered counters on restore lift past `proposal.<n>` / `commitment.<n>`.
+    {
+        let mut k = make_auto_collective(true);
+        k.negotiations.next_proposal_seq = 4;
+        k.negotiations.next_commitment_seq = 2;
+        let snap = k.export_snapshot();
+        let neg = snap.get("body").and_then(|b| b.get("state")).and_then(|s| s.get("negotiations")).expect("negotiations section written for non-zero counters");
+        assert_eq!(neg.get("next_proposal_seq").and_then(Value::as_int), Some(4));
+        assert_eq!(neg.get("next_commitment_seq").and_then(Value::as_int), Some(2));
+        let mut k2 = make_auto_collective(true);
+        k2.restore_snapshot(&snap).unwrap();
+        assert_eq!(k2.negotiations, k.negotiations);
+        assert_eq!(k2.state_hash(), k.state_hash());
+
+        // Legacy/lowered negotiation counters with existing `proposal.5` and `commitment.4` lift cleanly via LIFTED_COUNTERS.
+        let mut k3 = make_auto_collective(true);
+        k3.negotiations.proposals.insert(
+            "proposal.5".into(),
+            ProposalRecord::new("proposal.5", "agent:a", "agent:a", Value::map([("price", 10.into())]), 0, "k/p5"),
+        );
+        k3.negotiations.commitments.insert("commitment.4".into(), Value::map([("commitment_id", "commitment.4".into())]));
+        k3.negotiations.next_proposal_seq = 5;
+        k3.negotiations.next_commitment_seq = 4;
+        let mut body = k3.export_snapshot().get("body").cloned().unwrap();
+        if let Value::Map(m) = &mut body {
+            if let Some(Value::Map(st)) = m.get_mut("state") {
+                if let Some(Value::Map(nm)) = st.get_mut("negotiations") {
+                    nm.insert("next_proposal_seq".into(), 1.into());
+                    nm.insert("next_commitment_seq".into(), 1.into());
+                }
+            }
+        }
+        let checksum = json::hash(&body);
+        let lowered = Value::map([("body", body), ("checksum", checksum.as_str().into())]);
+        let mut k4 = make_auto_collective(true);
+        k4.restore_snapshot(&lowered).unwrap();
+        assert_eq!(k4.negotiations.next_proposal_seq, 5, "next_proposal_seq lifted past proposal.5");
+        assert_eq!(k4.negotiations.next_commitment_seq, 4, "next_commitment_seq lifted past commitment.4");
+    }
+
+    // (2) Duplicate `submit_intent` (idempotent exact replay vs conflicting content) and conflicting `Provider::submit`
+    // colliding with planned `"intent.1"` or manual `"intent.5"` or cross-path `agent.create`.
+    {
+        let make_planner = || {
+            let mut k = AnimusKernel::new(KernelConfig::new("dup-intent", 31));
+            k.goals.push(GoalDef {
+                id: "goal:work".into(),
+                priority_class: 5,
+                urgency: 100,
+                preference: 0,
+                obligation: 0,
+                expected_benefit: 50,
+                estimated_cost: 0,
+                risk: 0,
+                desired_state: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+                min_commitment_ticks: 0,
+                interruptible: true,
+                need_trigger: None,
+                eligibility: BTreeMap::new(),
+                terms: vec![],
+            });
+            k.actions.push(AgentActionDef {
+                id: "action:work".into(),
+                preconditions: BTreeMap::new(),
+                predicted_effects: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+                cost: 1,
+                duration_ticks: 1,
+                required_capabilities: BTreeSet::new(),
+                required_reservations: vec![],
+                interruptible: true,
+                parameters: vec![],
+            });
+            k.actions.push(AgentActionDef {
+                id: "action:other".into(),
+                preconditions: BTreeMap::new(),
+                predicted_effects: BTreeMap::from([("other.done".to_string(), Value::Bool(true))]),
+                cost: 1,
+                duration_ticks: 1,
+                required_capabilities: BTreeSet::new(),
+                required_reservations: vec![],
+                interruptible: true,
+                parameters: vec![],
+            });
+            k.create_agent(AgentRecord::new("agent:a", "worker")).unwrap();
+            k.create_agent(AgentRecord::new("agent:b", "worker")).unwrap();
+            k.start().unwrap();
+            k
+        };
+        let make_intent = |id: &str, agent: &str, action: &str, params: Value, idemp: &str| ActionIntent {
+            intent_id: id.into(),
+            agent_id: agent.into(),
+            action_type: action.into(),
+            parameters: params,
+            requested_tick: 0,
+            deadline_tick: Some(50),
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: idemp.into(),
+            execution_epoch: 1,
+            status: IntentStatus::Dispatched,
+            executor_id: animus::DEFAULT_EXECUTOR.into(),
+            progress: 0,
+            reservations: vec![],
+        };
+
+        let mut k = make_planner();
+        // Step tick 1 so agent:a dispatches planned `"intent.1"` (in `self.intents`, NOT in `self.nexus_receipts`).
+        k.step(1, 100).unwrap();
+        assert!(k.intents.contains_key("intent.1"));
+        assert_eq!(k.intents["intent.1"].agent_id, "agent:a");
+        assert_eq!(k.intents["intent.1"].action_type, "action:work");
+
+        // Manual `submit_intent("intent.5")`: exact replay is idempotent Ok, differing content is DuplicateConflict.
+        let orig = make_intent("intent.5", "agent:b", "action:work", Value::map([("k", 1.into())]), "dup/intent.5");
+        assert_eq!(k.submit_intent(orig.clone()).unwrap(), "intent.5");
+        let hash_after_orig = k.state_hash();
+
+        // Exact replay (even with updated requested_tick / expected_revisions per NEXUS §9) returns Ok without mutation.
+        let mut replay = orig.clone();
+        replay.requested_tick = 7;
+        replay.expected_revisions.insert("world".into(), "r9".into());
+        assert_eq!(k.submit_intent(replay).unwrap(), "intent.5");
+        assert_eq!(k.state_hash(), hash_after_orig);
+
+        // Differing agent_id, action_type, parameters, or idempotency_key -> DuplicateConflict, zero mutation.
+        let conflicts = [
+            ("agent_id", make_intent("intent.5", "agent:a", "action:work", Value::map([("k", 1.into())]), "dup/intent.5")),
+            ("action_type", make_intent("intent.5", "agent:b", "action:other", Value::map([("k", 1.into())]), "dup/intent.5")),
+            ("parameters", make_intent("intent.5", "agent:b", "action:work", Value::map([("k", 2.into())]), "dup/intent.5")),
+            ("idempotency_key", make_intent("intent.5", "agent:b", "action:work", Value::map([("k", 1.into())]), "dup/other")),
+        ];
+        for (field, bad) in conflicts {
+            let err = k.submit_intent(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::DuplicateConflict, "conflicting {field} refused with DuplicateConflict");
+            assert_eq!(k.state_hash(), hash_after_orig, "conflicting {field} leaves state unchanged");
+            assert_eq!(k.intents["intent.5"], orig);
+        }
+
+        // `Provider::submit` colliding with planned `"intent.1"` or manual `"intent.5"` -> DuplicateConflict,
+        // NO receipt cached in `nexus_receipts`, and repeated call STILL returns DuplicateConflict (never Accepted).
+        let nexus_collisions = [
+            Intent {
+                operation_id: "intent.1".into(),
+                issuer_id: "host".into(),
+                actor_ref: Some("agent:b".into()),
+                action_type: "action:other".into(),
+                schema_version: 1,
+                effective_tick: Some(1),
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: Some(1),
+                parameters: Value::map([("x", 9.into())]),
+            },
+            Intent {
+                operation_id: "intent.5".into(),
+                issuer_id: "host".into(),
+                actor_ref: Some("agent:a".into()),
+                action_type: "action:other".into(),
+                schema_version: 1,
+                effective_tick: Some(1),
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: Some(1),
+                parameters: Value::map([("k", 99.into())]),
+            },
+            Intent {
+                operation_id: "intent.5".into(),
+                issuer_id: "host".into(),
+                actor_ref: None,
+                action_type: animus::vocabulary::message::AGENT_CREATE.into(),
+                schema_version: 1,
+                effective_tick: Some(1),
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: None,
+                parameters: Value::map([("agent_id", "agent:sneaky".into()), ("archetype", "worker".into())]),
+            },
+            Intent {
+                operation_id: "intent.5".into(),
+                issuer_id: "host".into(),
+                actor_ref: Some("agent:b".into()),
+                action_type: "action:nonexistent".into(),
+                schema_version: 1,
+                effective_tick: Some(1),
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: Some(1),
+                parameters: Value::Null,
+            },
+        ];
+        for collision in &nexus_collisions {
+            for attempt in 0..2 {
+                let err = Provider::submit(&mut k, collision).unwrap_err();
+                assert_eq!(
+                    err.code,
+                    ErrorCode::DuplicateConflict,
+                    "Provider::submit collision on {} (action {}, attempt {}) returns DuplicateConflict",
+                    collision.operation_id,
+                    collision.action_type,
+                    attempt
+                );
+            }
+            assert_eq!(k.state_hash(), hash_after_orig, "collision must not mutate state or cache receipt");
+            assert!(!k.agents.contains_key("agent:sneaky"));
+            let receipts = k.export_snapshot().get("body").and_then(|b| b.get("nexus_receipts")).cloned().unwrap();
+            assert!(receipts.get(&collision.operation_id).is_none(), "no false receipt cached for {}", collision.operation_id);
+        }
+
+        // Cross-path reverse: `Provider::submit` `agent.create` takes `op:create:9`, then `submit_intent` reusing
+        // `op:create:9` returns `DuplicateConflict` with zero mutation.
+        let created = Provider::submit(
+            &mut k,
+            &Intent {
+                operation_id: "op:create:9".into(),
+                issuer_id: "host".into(),
+                actor_ref: None,
+                action_type: animus::vocabulary::message::AGENT_CREATE.into(),
+                schema_version: 1,
+                effective_tick: Some(1),
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: None,
+                parameters: Value::map([("agent_id", "agent:c".into()), ("archetype", "worker".into())]),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.status, Status::Completed);
+        let hash_after_create = k.state_hash();
+        let err = k
+            .submit_intent(make_intent("op:create:9", "agent:b", "action:work", Value::Null, "dup/c9"))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::DuplicateConflict);
+        assert_eq!(k.state_hash(), hash_after_create);
+        assert!(!k.intents.contains_key("op:create:9"));
+    }
+
+    // (3) Atomic multi-scope `register_provider`: conflicting second scope must not partially register the first scope.
+    {
+        #[derive(Clone)]
+        struct ScopedWorld {
+            id: String,
+            scopes: Vec<String>,
+        }
+        impl WorldProvider for ScopedWorld {
+            fn describe(&self) -> ProviderInfo {
+                ProviderInfo { id: self.id.clone(), read_only: true, supports_cancel: false, authority_scopes: self.scopes.clone() }
+            }
+            fn snapshot(&self) -> Result<WorldSnapshot> {
+                Ok(WorldSnapshot { revision: "r0".into(), cursor: 0, watermark: 100, facts: vec![] })
+            }
+            fn watermark(&self) -> nexus::Tick {
+                100
+            }
+            fn poll_events(&self, _after: u64, _limit: usize) -> Result<Vec<nexus::Event>> {
+                Ok(vec![])
+            }
+            fn query(&self, _q: &Value) -> Result<Value> {
+                Ok(Value::Null)
+            }
+            fn validate(&self, _c: &str, _p: &Value) -> Result<bool> {
+                Ok(true)
+            }
+            fn submit(&mut self, _id: &str, _c: &str, _p: &Value) -> Result<Receipt> {
+                Err(nexus::NexusError::new(ErrorCode::Unsupported, "ro"))
+            }
+            fn status(&self, id: &str) -> Result<Receipt> {
+                Err(nexus::NexusError::new(ErrorCode::UnknownReference, id))
+            }
+            fn boxed_clone(&self) -> Box<dyn WorldProvider> {
+                Box::new(self.clone())
+            }
+        }
+        let mut k = AnimusKernel::new(KernelConfig::new("atomic-scopes", 37));
+        k.register_provider(Box::new(ScopedWorld { id: "world:a".into(), scopes: vec!["scope:taken".into()] })).unwrap();
+        let hash_before = k.state_hash();
+        let err = k
+            .register_provider(Box::new(ScopedWorld {
+                id: "world:b".into(),
+                scopes: vec!["scope:fresh".into(), "scope:taken".into()],
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::DuplicateConflict);
+        assert_eq!(k.state_hash(), hash_before, "conflicting multi-scope register_provider leaves authority_map unchanged");
+        k.register_provider(Box::new(ScopedWorld { id: "world:c".into(), scopes: vec!["scope:fresh".into()] })).unwrap();
+    }
+}

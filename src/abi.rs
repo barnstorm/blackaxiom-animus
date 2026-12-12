@@ -126,9 +126,7 @@ pub unsafe extern "C" fn al_register_provider(i: *mut AlInstance, descriptor: Al
             .and_then(Value::as_list)
             .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        for sc in scopes {
-            (*i).kernel.register_authority(&sc, &id)?;
-        }
+        (*i).kernel.register_authorities(&scopes, &id)?;
         Ok(())
     })) {
         Ok(Ok(())) => AL_OK,

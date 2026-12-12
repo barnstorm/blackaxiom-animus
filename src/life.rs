@@ -673,7 +673,6 @@ impl AnimusKernel {
                 while slots > 0 && !free.is_empty() && (def.max_active == 0 || total < def.max_active) {
                     let member = free.remove(0);
                     let id = format!("assignment.{}", self.next_assignment_seq);
-                    self.next_assignment_seq += 1;
                     let record = AssignmentRecord {
                         assignment_id: id.clone(),
                         issuer_id: def.id.clone(),
@@ -751,9 +750,15 @@ impl AnimusKernel {
         Value::List(self.assignments.values().map(|a| assignment_value(a, self.assignment_targets.get(&a.assignment_id))).collect())
     }
 
-    /// The part of a snapshot this module owns; `Null` when there is nothing to save.
+    /// The part of a snapshot this module owns; `Null` when every field and counter is at its initial value.
     pub(crate) fn life_snapshot(&self) -> Value {
-        if self.observation_demand.is_empty() && self.fidelity_requests.is_empty() && self.fidelity_released.is_empty() && self.assignments.is_empty() && self.collective_cooldowns.is_empty() {
+        if self.observation_demand.is_empty()
+            && self.fidelity_requests.is_empty()
+            && self.fidelity_released.is_empty()
+            && self.assignments.is_empty()
+            && self.collective_cooldowns.is_empty()
+            && self.next_assignment_seq == 0
+        {
             return Value::Null;
         }
         Value::map([

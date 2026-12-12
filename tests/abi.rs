@@ -213,3 +213,214 @@ fn a_cancellation_asked_of_an_executor_leaves_through_the_outbox_once() {
         al_destroy(inst);
     }
 }
+
+/// BA-CAR-001 AN-11.T2, spec 7.2, V-004, V-020, GEN-04, GEN-05 at the C ABI (`src/abi.rs`):
+/// (1) duplicate `al_receive` `agent.create` returns `AL_CONFLICT` with no duplicate `agent.created` in outbox;
+/// (2) `al_register_provider` accepts same-owner re-registration (`AL_OK`), refuses conflicting ownership
+/// (`AL_CONFLICT`), and refuses multi-scope conflicts atomically without partially claiming earlier scopes;
+/// (3) `al_snapshot` / `al_restore` matches `al_query` `state_hash` immediately and across `al_step` / `al_poll`
+/// after live numeric-ID registrations (`activity.5`, `intent.5`, `assignment.5`) as well as non-zero
+/// `next_assignment_seq` with empty `assignments`.
+#[test]
+fn abi_duplicate_registration_and_snapshot_restore_preserve_numeric_id_continuation() {
+    use animus::agency::{ActivityInstance, AssignmentRecord, AssignmentStatus, CollectiveAgent, RoutineDef};
+    use animus::types::ActionIntent;
+
+    unsafe fn inspect_hash(inst: *mut AlInstance) -> String {
+        let q = br#"{"kind":"inspect"}"#;
+        let mut buf = AlBuffer { data: std::ptr::null_mut(), len: 0 };
+        assert_eq!(al_query(inst, AlView { data: q.as_ptr(), len: q.len() }, &mut buf), AL_OK);
+        let v = json::parse_bytes(std::slice::from_raw_parts(buf.data, buf.len)).unwrap();
+        al_buffer_free(buf);
+        v.get("state_hash").and_then(Value::as_str).unwrap().to_string()
+    }
+
+    unsafe fn take_snapshot(inst: *mut AlInstance) -> Vec<u8> {
+        let mut buf = AlBuffer { data: std::ptr::null_mut(), len: 0 };
+        assert_eq!(al_snapshot(inst, &mut buf), AL_OK);
+        let bytes = std::slice::from_raw_parts(buf.data, buf.len).to_vec();
+        al_buffer_free(buf);
+        bytes
+    }
+
+    unsafe fn register_provider_json(inst: *mut AlInstance, body: &str) -> AlStatus {
+        al_register_provider(inst, AlView { data: body.as_ptr(), len: body.len() })
+    }
+
+    unsafe {
+        // 1. Duplicate `agent.create` -> AL_CONFLICT with no extra `agent.created` in outbox; state unchanged.
+        let inst = scout();
+        assert_eq!(polled(inst).iter().map(kind).collect::<Vec<_>>(), ["agent.created"]);
+        let hash_before = inspect_hash(inst);
+        assert_eq!(send(inst, r#"{"type":"agent.create","agent_id":"agent:c1","archetype":"scout"}"#), AL_CONFLICT);
+        assert!(polled(inst).is_empty(), "duplicate agent.create must not enqueue a second agent.created");
+        assert_eq!(inspect_hash(inst), hash_before);
+
+        // 2. `al_register_provider`: same-owner AL_OK, conflicting-owner AL_CONFLICT, and atomic multi-scope rejection.
+        assert_eq!(register_provider_json(inst, r#"{"id":"world:a","authority_scopes":["world.facts"]}"#), AL_OK);
+        assert_eq!(register_provider_json(inst, r#"{"id":"world:a","authority_scopes":["world.facts"]}"#), AL_OK);
+        let hash_before_conflict = inspect_hash(inst);
+        assert_eq!(
+            register_provider_json(inst, r#"{"id":"world:b","authority_scopes":["world.fresh","world.facts"]}"#),
+            AL_CONFLICT,
+            "conflicting scope is refused"
+        );
+        assert_eq!(inspect_hash(inst), hash_before_conflict, "multi-scope conflict must not partially claim world.fresh");
+        assert_eq!(
+            register_provider_json(inst, r#"{"id":"world:c","authority_scopes":["world.fresh"]}"#),
+            AL_OK,
+            "world.fresh stayed free after world:b's rejected multi-scope registration"
+        );
+        al_destroy(inst);
+
+        // 3. `al_snapshot` / `al_restore` twin parity at once and across `al_step` / `al_poll` after numeric-ID live
+        // registrations (`activity.5`, `intent.5`, `assignment.5`).
+        let make_twin = || {
+            let config = br#"{"id":"abi:numeric","seed":19}"#;
+            let mut inst: *mut AlInstance = std::ptr::null_mut();
+            assert_eq!(al_create(AlView { data: config.as_ptr(), len: config.len() }, &mut inst), AL_OK);
+            let executor = br#"{"id":"executor:default"}"#;
+            assert_eq!(al_register_executor(inst, AlView { data: executor.as_ptr(), len: executor.len() }), AL_OK);
+            assert_eq!(al_start(inst), AL_OK);
+            let k = kernel(inst);
+            k.goals.push(GoalDef {
+                id: "goal:scout".into(),
+                priority_class: 1,
+                urgency: 100,
+                preference: 0,
+                obligation: 0,
+                expected_benefit: 100,
+                estimated_cost: 0,
+                risk: 0,
+                desired_state: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+                min_commitment_ticks: 0,
+                interruptible: true,
+                need_trigger: None,
+                eligibility: BTreeMap::from([("ridge.reachable".to_string(), Value::Bool(true))]),
+                terms: Vec::new(),
+            });
+            k.actions.push(AgentActionDef {
+                id: "scout_ridge".into(),
+                preconditions: BTreeMap::from([("ridge.reachable".to_string(), Value::Bool(true))]),
+                predicted_effects: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+                cost: 1,
+                duration_ticks: 1,
+                required_capabilities: BTreeSet::new(),
+                required_reservations: Vec::new(),
+                interruptible: true,
+                parameters: Vec::new(),
+            });
+            inst
+        };
+
+        let live = make_twin();
+        assert_eq!(send(live, r#"{"type":"agent.create","agent_id":"agent:a","archetype":"scout"}"#), AL_OK);
+        assert_eq!(send(live, r#"{"type":"agent.create","agent_id":"agent:b","archetype":"scout"}"#), AL_OK);
+        let _ = polled(live);
+
+        {
+            let k = kernel(live);
+            k.start_activity(ActivityInstance::new("activity.5", "def:watch", "agent:a", 4, 0)).unwrap();
+            let mut routine = RoutineDef::new("routine:shift", "def:shift", "agent:a", 1, 1);
+            routine.max_overlap = 10;
+            k.register_routine(routine).unwrap();
+
+            k.submit_intent(ActionIntent {
+                intent_id: "intent.5".into(),
+                agent_id: "agent:b".into(),
+                action_type: "scout_ridge".into(),
+                parameters: Value::Null,
+                requested_tick: 0,
+                deadline_tick: Some(50),
+                expected_revisions: BTreeMap::new(),
+                idempotency_key: "abi-num/intent.5".into(),
+                execution_epoch: 1,
+                status: IntentStatus::Dispatched,
+                executor_id: animus::DEFAULT_EXECUTOR.into(),
+                progress: 0,
+                reservations: vec![],
+            })
+            .unwrap();
+            // Clear intent.5 from take_dispatched so both twins start with identical outboxes.
+            let _ = k.take_dispatched();
+
+            let mut col = CollectiveAgent::new("collective:watch");
+            col.members.insert("agent:a".into());
+            col.members.insert("agent:b".into());
+            col.delegated_scopes.insert("patrol".into());
+            col.assignment_scope = "patrol".into();
+            col.autonomous = true;
+            k.register_collective(col).unwrap();
+            k.propose_assignment(AssignmentRecord {
+                assignment_id: "assignment.5".into(),
+                issuer_id: "collective:watch".into(),
+                recipient_id: "agent:b".into(),
+                activity_def_id: "manual_post".into(),
+                scope: "patrol".into(),
+                priority_class: 1,
+                deadline_tick: Some(50),
+                compulsory: true,
+                status: AssignmentStatus::Proposed,
+                cause: "manual".into(),
+            })
+            .unwrap();
+        }
+
+        let snap = take_snapshot(live);
+        let restored = make_twin();
+        assert_eq!(al_restore(restored, AlView { data: snap.as_ptr(), len: snap.len() }), AL_OK);
+        assert_eq!(inspect_hash(restored), inspect_hash(live), "al_restore matches live state_hash immediately");
+
+        for inst in [live, restored] {
+            assert_eq!(send(inst, r#"{"type":"observation","recipient":"agent:a","subject":"ridge","predicate":"reachable","value":true,"tick":1,"source":"host","confidence":1000}"#), AL_OK);
+            assert_eq!(send(inst, r#"{"type":"observation","recipient":"collective:watch","subject":"ridge","predicate":"reachable","value":true,"tick":1,"source":"host","confidence":1000}"#), AL_OK);
+            assert_eq!(al_step(inst, 1, 100), AL_OK);
+        }
+
+        let out_live = polled(live);
+        let out_restored = polled(restored);
+        assert_eq!(out_restored, out_live, "live and restored C ABI twins emit identical outbox messages");
+        assert!(
+            out_live.iter().any(|m| kind(m) == "intent" && m.get("intent_id") == Some(&Value::from("intent.6"))),
+            "next dispatched intent is intent.6: {out_live:?}"
+        );
+        for inst in [live, restored] {
+            let k = kernel(inst);
+            assert!(k.activities.contains_key("activity.5") && k.activities.contains_key("activity.6"));
+            assert!(k.intents.contains_key("intent.5") && k.intents.contains_key("intent.6"));
+            assert!(k.assignments.contains_key("assignment.5") && k.assignments.contains_key("assignment.6"));
+        }
+        assert_eq!(inspect_hash(restored), inspect_hash(live), "live and restored C ABI twins match state_hash after al_step");
+
+        al_destroy(live);
+        al_destroy(restored);
+
+        // 4. `al_snapshot` / `al_restore` also preserves non-zero `next_assignment_seq` when `assignments` is empty.
+        let live2 = make_twin();
+        assert_eq!(send(live2, r#"{"type":"agent.create","agent_id":"agent:a","archetype":"scout"}"#), AL_OK);
+        let _ = polled(live2);
+        {
+            let k = kernel(live2);
+            let mut col = CollectiveAgent::new("collective:watch");
+            col.members.insert("agent:a".into());
+            col.delegated_scopes.insert("patrol".into());
+            col.assignment_scope = "patrol".into();
+            col.autonomous = true;
+            k.register_collective(col).unwrap();
+            k.next_assignment_seq = 2;
+        }
+        let snap2 = take_snapshot(live2);
+        let restored2 = make_twin();
+        assert_eq!(al_restore(restored2, AlView { data: snap2.as_ptr(), len: snap2.len() }), AL_OK);
+        assert_eq!(inspect_hash(restored2), inspect_hash(live2), "non-zero next_assignment_seq with empty assignments survives al_restore");
+        for inst in [live2, restored2] {
+            assert_eq!(send(inst, r#"{"type":"observation","recipient":"collective:watch","subject":"ridge","predicate":"reachable","value":true,"tick":1,"source":"host","confidence":1000}"#), AL_OK);
+            assert_eq!(al_step(inst, 1, 100), AL_OK);
+        }
+        assert!(kernel(live2).assignments.contains_key("assignment.2"));
+        assert!(kernel(restored2).assignments.contains_key("assignment.2"));
+        assert_eq!(inspect_hash(restored2), inspect_hash(live2));
+        al_destroy(live2);
+        al_destroy(restored2);
+    }
+}

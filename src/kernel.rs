@@ -2404,7 +2404,6 @@ impl AnimusKernel {
                 eligible.sort();
                 if let Some((_, member)) = eligible.into_iter().next() {
                     let id = format!("assignment.{}", self.next_assignment_seq);
-                    self.next_assignment_seq += 1;
                     let record = AssignmentRecord {
                         assignment_id: id.clone(),
                         issuer_id: cid.clone(),
@@ -2779,6 +2778,25 @@ impl AnimusKernel {
         Ok(())
     }
 
+    /// Registers a provider's authority scopes atomically: every scope is checked for conflict before any is written,
+    /// so a conflicting later scope leaves `authority_map` unchanged (AUTH-001, V-004, GEN-05).
+    pub(crate) fn register_authorities(&mut self, scopes: &[String], owner: &str) -> Result<()> {
+        for scope in scopes {
+            if let Some(prev) = self.authority_map.get(scope) {
+                if prev != owner {
+                    return Err(NexusError::new(
+                        ErrorCode::DuplicateConflict,
+                        format!("authority conflict on scope {scope}: already owned by {prev}, cannot assign to {owner}"),
+                    ));
+                }
+            }
+        }
+        for scope in scopes {
+            self.authority_map.insert(scope.clone(), owner.into());
+        }
+        Ok(())
+    }
+
     /// The hash of the kernel's configuration (spec 17: "A kernel snapshot must contain the configuration hash"):
     /// what a host compares with the one a snapshot was saved under.
     pub fn configuration_hash(&self) -> String {
@@ -2854,9 +2872,7 @@ impl AnimusKernel {
         if self.providers.contains_key(&info.id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("provider {} already registered", info.id)));
         }
-        for sc in &info.authority_scopes {
-            self.register_authority(sc, &info.id)?;
-        }
+        self.register_authorities(&info.authority_scopes, &info.id)?;
         if !self.provider_cursors.contains_key(&info.id) {
             let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
             self.provider_cursors.insert(info.id.clone(), cursor);
@@ -5128,8 +5144,11 @@ impl AnimusKernel {
     }
 
     /// Submits a manual or adapter-driven intent through the durable operation journal.
-    /// Rejects world-changing submissions in Observation mode (V-003), validates execution epoch (V-012), and lifts
-    /// `next_intent_seq` past any numeric `intent.<n>` suffix so live and restored counters agree (spec 7.2).
+    /// Rejects world-changing submissions in Observation mode (V-003), allows idempotent replay of an identical
+    /// existing intent (`agent_id`, `action_type`, `parameters`, `idempotency_key`), refuses reuse of an existing
+    /// intent or operation id with different content (`DuplicateConflict`, spec 7.2, NEXUS §9, GEN-05), validates
+    /// execution epoch (V-012), and lifts `next_intent_seq` past any numeric `intent.<n>` suffix so live and
+    /// restored counters agree (spec 7.2).
     pub fn submit_intent(&mut self, mut intent: ActionIntent) -> Result<String> {
         if self.cfg.deployment_mode == DeploymentMode::Observation {
             intent.status = IntentStatus::Proposed;
@@ -5137,10 +5156,27 @@ impl AnimusKernel {
             self.observation_proposals.push(intent);
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode forbids mutating intent {id}")));
         }
-        // An intent already in the journal is not taken again (spec 7.2: "Do not reuse an identifier within a
-        // simulation instance"): a second delivery of it changes nothing.
-        if self.intents.contains_key(&intent.intent_id) {
-            return Ok(intent.intent_id);
+        // An intent already in the journal is accepted again only when its semantic content matches (spec 7.2:
+        // "Do not reuse an identifier within a simulation instance"; NEXUS §9: "Return the original receipt on
+        // identical duplicate submission. Reject the same ID with a different payload").
+        if let Some(existing) = self.intents.get(&intent.intent_id) {
+            if existing.agent_id == intent.agent_id
+                && existing.action_type == intent.action_type
+                && existing.parameters == intent.parameters
+                && existing.idempotency_key == intent.idempotency_key
+            {
+                return Ok(intent.intent_id);
+            }
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("intent {} already exists with different content", intent.intent_id),
+            ));
+        }
+        if self.nexus_receipts.contains_key(&intent.intent_id) {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("operation id {} already used", intent.intent_id),
+            ));
         }
         self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch)?;
         let id = intent.intent_id.clone();
@@ -5723,7 +5759,15 @@ pub const MAX_DECISION_RECORDS: usize = 4096;
 
 /// The counters a restore lifts past every id the snapshot holds (spec 7.2: "Do not reuse an identifier"): given
 /// back at or above what the snapshot wrote.
-const LIFTED_COUNTERS: &[&str] = &["/next_intent_seq", "/next_sched_token", "/next_activity_seq", "/life/next_assignment_seq", "/state/reservations/next_seq"];
+const LIFTED_COUNTERS: &[&str] = &[
+    "/next_intent_seq",
+    "/next_sched_token",
+    "/next_activity_seq",
+    "/life/next_assignment_seq",
+    "/state/reservations/next_seq",
+    "/state/negotiations/next_proposal_seq",
+    "/state/negotiations/next_commitment_seq",
+];
 /// What a restore checks against the kernel rather than reads (`check_dependencies`), and the schema version.
 const NOT_READ: &[&str] = &["/schema_version", "/configuration_hash", "/content", "/decision_profiles", "/state/instance_id", "/state/seed"];
 
@@ -6501,6 +6545,9 @@ impl nexus::Provider for AnimusKernel {
         let mut r = nexus::Receipt::new(&intent.operation_id, Status::Rejected);
         r.authority_revision = Some(format!("r{}", self.tick));
         if intent.action_type == crate::vocabulary::message::AGENT_CREATE {
+            if self.intents.contains_key(&intent.operation_id) {
+                return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
+            }
             let id = req_str(&intent.parameters, crate::vocabulary::message::AGENT_ID)?;
             let archetype = intent.parameters.get(crate::vocabulary::message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
             let mut record = AgentRecord::new(&id, archetype);
@@ -6544,10 +6591,16 @@ impl nexus::Provider for AnimusKernel {
                 r.status = Status::Accepted;
                 r.message = format!("intent {} taken into the journal", intent.operation_id);
             } else {
+                if self.intents.contains_key(&intent.operation_id) {
+                    return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
+                }
                 r.code = Some(ErrorCode::Unsupported);
                 r.message = format!("animus takes agent.create, the negotiation messages and its own actions; not {}", intent.action_type);
             }
         } else {
+            if self.intents.contains_key(&intent.operation_id) {
+                return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
+            }
             r.code = Some(ErrorCode::Unsupported);
             r.message = format!("animus takes agent.create and an actor's own actions; not {}", intent.action_type);
         }

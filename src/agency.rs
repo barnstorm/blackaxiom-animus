@@ -909,7 +909,11 @@ pub struct NegotiationLedger {
 
 impl NegotiationLedger {
     pub fn is_empty(&self) -> bool {
-        self.proposals.is_empty() && self.applied_message_keys.is_empty() && self.commitments.is_empty()
+        self.proposals.is_empty()
+            && self.applied_message_keys.is_empty()
+            && self.commitments.is_empty()
+            && self.next_proposal_seq == 0
+            && self.next_commitment_seq == 0
     }
 
     pub fn to_value(&self) -> Value {
@@ -925,8 +929,11 @@ impl NegotiationLedger {
     pub fn from_value(v: &Value) -> Self {
         let proposals: BTreeMap<String, ProposalRecord> =
             v.get("proposals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, pv)| Some((k.clone(), ProposalRecord::from_value(pv)?))).collect()).unwrap_or_default();
-        // Proposal ids are never reused (spec 7.2): the counter is not below the number of any `proposal.N` held.
-        let highest = proposals.keys().filter_map(|id| id.strip_prefix("proposal.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
+        let commitments = v.get("commitments").and_then(Value::as_map).cloned().unwrap_or_default();
+        // Proposal and commitment ids are never reused (spec 7.2): neither counter is below any `proposal.N` or
+        // `commitment.N` the ledger holds.
+        let highest_proposal = proposals.keys().filter_map(|id| id.strip_prefix("proposal.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
+        let highest_commitment = commitments.keys().filter_map(|id| id.strip_prefix("commitment.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
         NegotiationLedger {
             proposals,
             applied_message_keys: v
@@ -934,9 +941,9 @@ impl NegotiationLedger {
                 .and_then(Value::as_list)
                 .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
-            commitments: v.get("commitments").and_then(Value::as_map).cloned().unwrap_or_default(),
-            next_commitment_seq: v.get("next_commitment_seq").and_then(Value::as_int).unwrap_or(0) as u64,
-            next_proposal_seq: (v.get("next_proposal_seq").and_then(Value::as_int).unwrap_or(0).max(0) as u64).max(highest),
+            commitments,
+            next_commitment_seq: (v.get("next_commitment_seq").and_then(Value::as_int).unwrap_or(0).max(0) as u64).max(highest_commitment),
+            next_proposal_seq: (v.get("next_proposal_seq").and_then(Value::as_int).unwrap_or(0).max(0) as u64).max(highest_proposal),
         }
     }
 }
