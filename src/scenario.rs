@@ -132,8 +132,11 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
     }
 
     kernel.start()?;
-    // Steps 2-5: Advance so agents cross hunger threshold, select acquire_food, and plan via cheaper market route.
-    kernel.step(2, 100)?;
+    // Steps 2-5: The scenario supplies one decision opportunity per actor at each tick boundary.
+    // Tick 1 updates hunger; at tick 2 the actors cross the threshold and choose the market route.
+    for tick in 1..=2 {
+        kernel.step(tick, 100)?;
+    }
     assert_eq!(kernel.plans["agent:1"].steps, vec!["travel_to_market", "trade_at_market"]);
     assert_eq!(kernel.plans["agent:2"].steps, vec!["travel_to_market", "trade_at_market"]);
 

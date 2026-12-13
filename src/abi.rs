@@ -221,6 +221,12 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
                 .unwrap_or_default();
             (*i).kernel.create_agent(record)?;
             (*i).outbox.push_back(json::encode(&Value::map([(message::TYPE, message::AGENT_CREATED.into()), (message::AGENT_ID, id.as_str().into())])));
+        } else if mtype == message::AGENT_RETIRE {
+            let id = nexus::message::req_str(&v, message::AGENT_ID)?;
+            (*i).kernel.retire_agent(&id)?;
+            let event = crate::vocabulary::event::AGENT_RETIRED;
+            (*i).kernel.record_event(&id, event, &id, "RETIRED");
+            (*i).outbox.push_back(json::encode(&Value::map([(message::TYPE, event.into()), (message::AGENT_ID, id.as_str().into())])));
         } else if mtype == message::OBSERVATION {
             // An inbound event (spec 16): one observation for one recipient, queued for the next step.
             let obs = Observation::from_value(&v).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "an observation names its recipient, subject and predicate"))?;
@@ -255,7 +261,7 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
             (*i).kernel.interrupt_for_urgent(&agent_id, &scope, &cause)?;
         } else {
             // Nothing is accepted and dropped.
-            return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, observation, outcome and interrupt; not {mtype}")));
+            return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, agent.retire, observation, outcome and interrupt; not {mtype}")));
         }
         Ok(AL_OK)
     })) {

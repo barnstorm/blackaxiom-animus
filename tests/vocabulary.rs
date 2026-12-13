@@ -257,16 +257,18 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
         "observation.backlog",
         // A recorded provider call dropped at the bound (AN-05.T3).
         "decision.record_dropped",
+        "decision.deferred",
         // A goal kept against another because it may not be interrupted, and an action under way left to run to its
         // outcome through urgent work (spec 9.2).
         "goal.held",
         "interruption.deferred",
         // What `al_poll` returns after an `agent.create`.
         "agent.created",
+        "agent.retired",
     ] {
         assert!(v.contains(Event, event), "event {event} is missing");
     }
-    assert_eq!(v.of_kind(Event).count(), 49);
+    assert_eq!(v.of_kind(Event).count(), 51);
     let selected = v.get(Event, "goal.selected").unwrap();
     assert_eq!(selected.definition.get("correlation").and_then(Value::as_str), Some("goal"));
     let fields: Vec<&str> = selected.definition.get("fields").and_then(Value::as_list).unwrap().iter().filter_map(|f| f.get("name").and_then(Value::as_str)).collect();
@@ -279,9 +281,12 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     let create = v.get(Action, "agent.create").unwrap();
     let parameters: Vec<&str> = create.definition.get("parameters").and_then(Value::as_list).unwrap().iter().filter_map(|p| p.get("name").and_then(Value::as_str)).collect();
     assert_eq!(parameters, ["agent_id", "archetype", "observer_policies", "needs"]);
+    let retire = v.get(Action, "agent.retire").unwrap();
+    assert_eq!(retire.definition.get("parameters").and_then(Value::as_list).unwrap(),
+        [Value::map([("name", "agent_id".into()), ("type", "string".into())])]);
     // ... and the four messages of a negotiation, each an actor's intent the kernel carries out itself (AN-07).
     let actions: Vec<&str> = v.of_kind(Action).map(|s| s.id.as_str()).collect();
-    assert_eq!(actions, ["agent.create", "proposal.accept", "proposal.counter", "proposal.propose", "proposal.reject"]);
+    assert_eq!(actions, ["agent.create", "agent.retire", "proposal.accept", "proposal.counter", "proposal.propose", "proposal.reject"]);
     let propose: Vec<&str> = v.get(Action, "proposal.propose").unwrap().definition.get("parameters").and_then(Value::as_list).unwrap().iter().filter_map(|p| p.get("name").and_then(Value::as_str)).collect();
     assert_eq!(propose, ["counterparty", "terms", "expires_tick", "reservations", "capabilities", "commit_action", "max_revisions"]);
 
@@ -299,7 +304,7 @@ fn the_kernels_own_names_are_a_vocabulary_that_round_trips() {
     assert_eq!(v.get(Predicate, "route").unwrap().definition.get("query").and_then(Value::as_str), Some("route"));
 
     // The kernel defines no name of the other kinds, and none is invented for it.
-    assert_eq!(v.len(), 49 + 5 + 12);
+    assert_eq!(v.len(), 51 + 6 + 12);
 
     // A symbol file is plain JSON: it survives being written and read back, unchanged.
     let file = v.to_file(VOCABULARY_OWNER, version);

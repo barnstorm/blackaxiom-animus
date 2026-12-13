@@ -1691,6 +1691,9 @@ impl AnimusKernel {
     /// starter's to say (a routine overrides its definition's through its own terms). An activity commits no world
     /// effect itself (base §11).
     pub fn start_activity(&mut self, mut activity: ActivityInstance) -> Result<String> {
+        if self.retired_ids.contains(&activity.subject_id) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "a retired actor cannot start an activity"));
+        }
         if self.activities.contains_key(&activity.activity_id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("activity {} already exists", activity.activity_id)));
         }
@@ -1833,6 +1836,9 @@ impl AnimusKernel {
                 let r = &self.routines[&rid];
                 (r.subject_id.clone(), r.activity_def_id.clone(), r.required_units, r.conflict_scope.clone(), r.max_overlap, r.interval_ticks, r.recurrence_index, r.goal_refs.clone())
             };
+            if self.retired_ids.contains(&subj) {
+                continue;
+            }
             let occ_key = format!("{rid}:{rec_idx}");
             if self.routines[&rid].created_keys.contains(&occ_key) {
                 continue;
@@ -3245,12 +3251,14 @@ impl AnimusKernel {
         Ok(())
     }
 
+    /// Retire the agency record, not its world entity. Retain the record as a tombstone (spec 7.2).
+    /// A host must first reconcile the actor's outstanding execution or move it out of a cohort.
     pub fn retire_agent(&mut self, agent_id: &str) -> Result<()> {
-        let a = self
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
-        a.lifecycle = AgentLifecycle::Retired;
+        let agent = self.agent(agent_id)?;
+        if agent.lifecycle == AgentLifecycle::Retired || self.open_intents_of(agent_id) != 0 || self.cohort_of(agent_id).is_some() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot retire {agent_id}: already retired or still executing")));
+        }
+        self.agents.get_mut(agent_id).expect("validated actor").lifecycle = AgentLifecycle::Retired;
         self.retired_ids.insert(agent_id.into());
         Ok(())
     }
@@ -5465,6 +5473,9 @@ impl AnimusKernel {
                 format!("operation id {} already used", intent.intent_id),
             ));
         }
+        if self.retired_ids.contains(&intent.agent_id) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "a retired actor cannot submit an intent"));
+        }
         self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch)?;
         let id = intent.intent_id.clone();
         if let Some(n) = id.strip_prefix("intent.").and_then(|s| s.parse::<u64>().ok()) {
@@ -6895,6 +6906,7 @@ impl AnimusKernel {
         if matches!(
             e.event_type.as_str(),
             crate::vocabulary::message::AGENT_CREATED
+                | event::AGENT_RETIRED
                 | event::PROVIDER_RESYNCHRONIZED
                 | event::OBSERVATION_BACKLOG
                 | event::TRANSACTION_DISCARDED
@@ -7122,10 +7134,11 @@ impl nexus::Provider for AnimusKernel {
         // refused with a receipt, not accepted and dropped.
         let mut r = nexus::Receipt::new(&intent.operation_id, Status::Rejected);
         r.authority_revision = Some(format!("r{}", self.tick));
+        let administrative = matches!(intent.action_type.as_str(), crate::vocabulary::message::AGENT_CREATE | crate::vocabulary::message::AGENT_RETIRE);
+        if administrative && self.intents.contains_key(&intent.operation_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
+        }
         if intent.action_type == crate::vocabulary::message::AGENT_CREATE {
-            if self.intents.contains_key(&intent.operation_id) {
-                return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
-            }
             let id = req_str(&intent.parameters, crate::vocabulary::message::AGENT_ID)?;
             let archetype = intent.parameters.get(crate::vocabulary::message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
             let mut record = AgentRecord::new(&id, archetype);
@@ -7143,6 +7156,29 @@ impl nexus::Provider for AnimusKernel {
                     self.record_caused_event(&id, crate::vocabulary::message::AGENT_CREATED, &intent.operation_id, "created", causes);
                     r.status = Status::Completed;
                     r.message = format!("agent {id} created");
+                }
+            }
+        } else if intent.action_type == crate::vocabulary::message::AGENT_RETIRE {
+            let lifecycle_authority = !intent.issuer_id.is_empty() && intent.actor_ref.is_none() && intent.execution_epoch.is_none();
+            if !lifecycle_authority {
+                r.code = Some(ErrorCode::NotAuthorised);
+                r.message = "agent.retire is an administrative host operation, not an actor intent".into();
+            } else if intent.schema_version != 1 {
+                r.code = Some(ErrorCode::IncompatibleVersion);
+                r.message = "agent.retire requires schema version 1".into();
+            } else {
+                let id = req_str(&intent.parameters, crate::vocabulary::message::AGENT_ID)?;
+                match self.retire_agent(&id) {
+                    Err(e) => {
+                        r.code = Some(e.code);
+                        r.message = e.message;
+                    }
+                    Ok(()) => {
+                        self.record_caused_event(&id, event::AGENT_RETIRED, &intent.operation_id, "RETIRED", intent.causation_refs().unwrap_or_default());
+                        r.status = Status::Completed;
+                        r.message = format!("agent {id} retired");
+                        r.event_refs.push(format!("animus:ev:{}", self.journal_seq));
+                    }
                 }
             }
         } else if let Some(agent) = intent.actor_ref.clone() {
@@ -7174,14 +7210,14 @@ impl nexus::Provider for AnimusKernel {
                     return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
                 }
                 r.code = Some(ErrorCode::Unsupported);
-                r.message = format!("animus takes agent.create, the negotiation messages and its own actions; not {}", intent.action_type);
+                r.message = format!("animus takes agent.create, agent.retire, the negotiation messages and its own actions; not {}", intent.action_type);
             }
         } else {
             if self.intents.contains_key(&intent.operation_id) {
                 return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
             }
             r.code = Some(ErrorCode::Unsupported);
-            r.message = format!("animus takes agent.create and an actor's own actions; not {}", intent.action_type);
+            r.message = format!("animus takes agent.create, agent.retire and an actor's own actions; not {}", intent.action_type);
         }
         // A submission answered for good at once (an actor created, a refusal) is a closed record from now.
         if r.status != Status::Accepted && self.cfg.journal_retention_ticks.is_some() {

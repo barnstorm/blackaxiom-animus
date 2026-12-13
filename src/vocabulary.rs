@@ -62,6 +62,7 @@ macro_rules! kernel_events {
 }
 
 kernel_events! {
+    AGENT_RETIRED = "agent.retired", "retirement operation";
     ACTIVITY_STARTED = "activity.started", "activity";
     ACTIVITY_SUSPENDED = "activity.suspended", "activity";
     ACTIVITY_RESUMED = "activity.resumed", "activity";
@@ -254,6 +255,7 @@ pub mod message {
     /// The field of every message that says which kind it is.
     pub const TYPE: &str = "type";
     pub const AGENT_CREATE: &str = "agent.create";
+    pub const AGENT_RETIRE: &str = "agent.retire";
     pub const AGENT_CREATED: &str = "agent.created";
     /// Inbound: one observation for one recipient, in the fields `Observation::to_value` writes.
     pub const OBSERVATION: &str = "observation";
@@ -340,6 +342,7 @@ pub fn builtin_vocabulary() -> Vocabulary {
             ]),
         )]),
     );
+    define(SymbolKind::Action, message::AGENT_RETIRE, Value::map([("parameters", Value::List(vec![field(message::AGENT_ID, "string")]))]));
     define(SymbolKind::Event, message::AGENT_CREATED, Value::map([("fields", Value::List(vec![field(message::AGENT_ID, "string")]))]));
     // The four messages of a negotiation, each an actor's intent the kernel carries out itself (AN-07).
     let optional_parameter = |name: &str, kind: &str| Value::map([("name", name.into()), ("type", kind.into()), ("optional", true.into())]);

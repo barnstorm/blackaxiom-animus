@@ -22,6 +22,15 @@ gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/c_smoke.c target/debug/animus
 ./target/debug/c_smoke.exe
 ```
 
+## Actor retirement
+
+An authenticated host can submit the ANIMUS operation `agent.retire` (schema 1, `parameters.agent_id`,
+no `actor_ref` or execution epoch). The provider returns a terminal receipt; an identical operation ID and
+payload replays that receipt without another `agent.retired` event. C clients send `{ "type": "agent.retire",
+"agent_id": "..." }` through `al_receive` and receive `agent.retired` from `al_poll`. The host must reconcile
+open intents and remove the actor from any cohort before retiring it. Retirement stops new decisions and
+retains the actor ID across snapshots; it does not deactivate the corresponding world entity.
+
 ## Individual decision scheduling
 
 `step(target_tick, work_budget)` bounds both clock advancement and individual decision evaluations across

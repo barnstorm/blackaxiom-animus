@@ -1043,6 +1043,14 @@ fn a_stage_is_decided_only_by_the_provider_version_it_is_approved_for() {
     assert_eq!(&again, &records[0], "the version and the job travel with the record");
 }
 
+// These ledger proofs require one evaluation opportunity per participating actor at each logical boundary;
+// they are not overload fixtures. Use exactly one unit per actor for each such boundary.
+fn step_ledger_fixture(kernel: &mut animus::kernel::AnimusKernel, target: i64) {
+    for tick in (kernel.tick() + 1)..=target {
+        assert_eq!(kernel.step(tick, kernel.agents.len()).unwrap(), tick);
+    }
+}
+
 /// AN-05.T3: "Provisional decisions can be aborted without residual changes. Recorded inputs and results permit replay as
 /// specified." A cycle decided by a host provider inside a decision transaction is aborted with nothing of it left: no
 /// goal, plan, intent or recorded call, the state hash as before. The record is bounded (spec 19): past
@@ -1069,7 +1077,7 @@ fn a_host_decided_cycle_aborts_without_residue_and_the_record_is_bounded() {
     k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
     *script.no_goal.borrow_mut() = true;
     let max = animus::kernel::MAX_DECISION_RECORDS as i64;
-    k.step(max + 2, (max + 2) as usize).unwrap();
+    step_ledger_fixture(&mut k, max + 2);
     assert_eq!(k.decision_records().len() as i64, max);
     assert_eq!(k.decision_records()[0].job_id, "agent:a@3/goal", "the two oldest went");
     assert_eq!(k.filter_events(None, Some(event::DECISION_RECORD_DROPPED)).len(), 2);
@@ -1094,7 +1102,7 @@ fn the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_
     let mut k = pkg.instantiate().unwrap();
     k.register_decision_provider("host:script", script.provider("host:script", "1")).unwrap();
     // One goal-stage call a tick, none dropped yet: the ledger is full.
-    k.step(max, max as usize).unwrap();
+    step_ledger_fixture(&mut k, max);
     assert_eq!(k.decision_records().len() as i64, max);
     assert!(k.filter_events(None, Some(event::DECISION_RECORD_DROPPED)).is_empty());
     let snapshot = k.export_snapshot();
@@ -1104,7 +1112,7 @@ fn the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_
     assert_eq!(r.decision_records(), k.decision_records(), "the ledger comes back as saved");
     assert_eq!(r.state_hash(), k.state_hash());
     for kx in [&mut k, &mut r] {
-        kx.step(max + 2, 2).unwrap();
+        step_ledger_fixture(kx, max + 2);
     }
     let dropped = |kx: &animus::kernel::AnimusKernel| kx.filter_events(None, Some(event::DECISION_RECORD_DROPPED)).iter().map(|e| (e.tick, e.correlation_id.clone())).collect::<Vec<_>>();
     assert_eq!(dropped(&r), vec![(max + 1, "agent:a@1/goal".to_string()), (max + 2, "agent:a@2/goal".to_string())], "the restored kernel drops the two oldest at the bound");
