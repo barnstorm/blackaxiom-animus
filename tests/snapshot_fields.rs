@@ -1034,10 +1034,10 @@ fn the_state_inventory_names_every_field_and_every_persistent_one_is_saved_and_h
     // What is left as a trace is named here, so a field is moved there only on purpose: counters and lists the kernel
     // writes and never decides by (spec 19).
     let traces: BTreeSet<&str> = inventory.iter().filter(|(_, c)| **c == "diagnostic").map(|(f, _)| *f).collect();
-    assert_eq!(traces, BTreeSet::from(["executed_scheduled", "resync_count", "backpressure_rejections"]));
+    assert_eq!(traces, BTreeSet::from(["executed_scheduled", "resync_count", "backpressure_rejections", "decision_work_spent"]));
     for f in &traces {
         let reads = source.matches(&format!("self.{f}")).count();
-        let writes = source.matches(&format!("self.{f}.push(")).count() + source.matches(&format!("self.{f} += 1")).count() + source.matches(&format!("{f}: self.{f}")).count();
+        let writes = source.matches(&format!("self.{f}.push(")).count() + source.matches(&format!("self.{f} += 1")).count() + source.matches(&format!("{f}: self.{f}")).count() + source.matches(&format!("self.{f} = 0")).count() + source.matches(&format!("self.{f} += due.len()")).count();
         assert_eq!(reads, writes, "{f} is only written (or reported by inspect), never read to decide");
     }
 

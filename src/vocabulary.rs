@@ -70,6 +70,7 @@ kernel_events! {
     INTENT_CANCELLED = "intent.cancelled", "intent";
     INTERRUPTION_DEFERRED = "interruption.deferred", "intent";
     OBSERVATION_BACKLOG = "observation.backlog", "the number of committed events carried";
+    DECISION_DEFERRED = "decision.deferred", "actor";
     DECISION_RECORD_DROPPED = "decision.record_dropped", "decision job";
     GOAL_SELECTED = "goal.selected", "goal";
     GOAL_HELD = "goal.held", "goal";

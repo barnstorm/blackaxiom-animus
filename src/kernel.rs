@@ -117,6 +117,12 @@ pub struct KernelInspector {
     pub deferred_events: usize,
     pub deferred_observations: usize,
     pub oldest_deferred_age: Option<Tick>,
+    /// Individual decision evaluations performed by the last step (one unit per actor, not per stage).
+    pub decision_work_spent: usize,
+    pub oldest_due_decision_tick: Option<Tick>,
+    /// Due individual actors still awaiting evaluation at this boundary.
+    pub missed_decision_windows: usize,
+    pub decision_starvation_risk: bool,
     pub failed_providers: Vec<String>,
     pub state_hash: String,
 }
@@ -724,6 +730,7 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("offered_ids", "transient"),
     ("belief_offers", "transient"),
     ("belief_offer_ids", "transient"),
+    ("decision_work_spent", "diagnostic"),
     ("resync_count", "diagnostic"),
     ("backpressure_rejections", "diagnostic"),
     ("next_intent_seq", "snapshot:/next_intent_seq"),
@@ -917,6 +924,7 @@ pub struct AnimusKernel {
     /// the end of the step), with each one's id: agent -> [(id, parameters)]. Cleared when flushed.
     belief_offers: BTreeMap<String, Vec<(String, Value)>>,
     belief_offer_ids: BTreeSet<String>,
+    decision_work_spent: usize,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
     next_intent_seq: u64,
@@ -1023,6 +1031,7 @@ impl AnimusKernel {
             belief_receipt_order: VecDeque::new(),
             goal_receipts: BTreeMap::new(),
             goal_receipt_order: VecDeque::new(),
+            decision_work_spent: 0,
             resync_count: 0,
             backpressure_rejections: 0,
             next_intent_seq: 1,
@@ -3189,7 +3198,11 @@ impl AnimusKernel {
     }
 
     /// Graceful drain: stops new intents while preserving outstanding work (spec 5.2).
+    /// Only a running or paused instance can begin draining; a repeat is idempotent.
     pub fn drain(&mut self) -> Result<()> {
+        if !matches!(self.state, InstanceState::Running | InstanceState::Paused | InstanceState::Draining) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot drain from {}", self.state.as_str())));
+        }
         self.state = InstanceState::Draining;
         Ok(())
     }
@@ -3259,7 +3272,9 @@ impl AnimusKernel {
         Ok(())
     }
 
-    /// Runs the 10-step update cycle toward `target_tick` within `work_budget` (spec 5.3, V-016, V-017, V-018).
+    /// Runs up to `work_budget` ticks and performs up to `work_budget` individual decisions across the call
+    /// (both normalized to at least one as before). Planning stages retain their own work limits.
+    /// (Spec 5.3, 13, A9, AN-R02.T3.)
     pub fn step(&mut self, target_tick: Tick, work_budget: usize) -> Result<Tick> {
         if self.state != InstanceState::Running && self.state != InstanceState::Draining {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot step in state {}", self.state.as_str())));
@@ -3281,11 +3296,13 @@ impl AnimusKernel {
             }
         }
 
+        self.decision_work_spent = 0;
         let mut budget_left = work_budget.max(1);
+        let mut decision_budget = budget_left;
         while self.tick < effective_target && budget_left > 0 {
             self.tick += 1;
             budget_left = budget_left.saturating_sub(1);
-            self.step_one_tick()?;
+            self.step_one_tick(&mut decision_budget)?;
         }
         Ok(self.tick)
     }
@@ -4430,8 +4447,8 @@ impl AnimusKernel {
 
     /// One tick of the update cycle (spec 5.3). What the tick read of its own worlds' revisions served its decisions
     /// and is forgotten after it: the next tick reads them again.
-    fn step_one_tick(&mut self) -> Result<()> {
-        let result = self.step_one_tick_inner();
+    fn step_one_tick(&mut self, decision_budget: &mut usize) -> Result<()> {
+        let result = self.step_one_tick_inner(decision_budget);
         let own: Vec<String> = self.providers.keys().cloned().collect();
         for w in own {
             self.provider_revisions.remove(&w);
@@ -4440,7 +4457,7 @@ impl AnimusKernel {
         result
     }
 
-    fn step_one_tick_inner(&mut self) -> Result<()> {
+    fn step_one_tick_inner(&mut self, decision_budget: &mut usize) -> Result<()> {
         let now = self.tick;
         self.prune_journal();
 
@@ -4687,21 +4704,30 @@ impl AnimusKernel {
         self.apply_fidelity();
 
         // 7-9. Evaluate due agents, select goals, plan from beliefs, and dispatch (or propose in Observation mode).
-        for aid in agent_ids {
-            let due = self.agents.get(&aid).map_or(false, |a| now >= a.next_decision_tick);
-            if !due || self.goals.is_empty() {
-                continue;
+        // With room, keep the stable id order. Under overload use oldest due tick first and rotate ties in
+        // stable id order. Leave an unserved actor's existing due tick intact: wakes coalesce via min(), and
+        // the existing agent record carries owed work across checkpoint and provisional abort.
+        let mut due: Vec<_> = agent_ids.into_iter().filter(|id| self.decision_due(id, now)).collect();
+        if due.len() > *decision_budget {
+            let rotating_first = (now.saturating_sub(1) as usize) % due.len();
+            let mut ordered: Vec<_> = due.into_iter().enumerate().collect();
+            let count = ordered.len();
+            ordered.sort_by_key(|(index, id)| (self.agents[id].next_decision_tick, (index + count - rotating_first) % count));
+            due = ordered.into_iter().map(|(_, id)| id).collect();
+            for id in due.drain(*decision_budget..) {
+                let due_tick = self.agents[&id].next_decision_tick;
+                self.record_event(&id, event::DECISION_DEFERRED, &id, "BUDGET_EXHAUSTED");
+                self.detail_last_event(Value::map([("due_tick", due_tick.into())]));
             }
-            // A subject at the aggregate profile decides as its cohort, not as an individual (spec 12.1): it stays due,
-            // and decides at once when it is individual again.
-            if !self.decides_individually(&aid) {
-                continue;
-            }
+        }
+        *decision_budget -= due.len();
+        self.decision_work_spent += due.len();
+        for aid in due {
             // The next decision is one interval on (spec 12.1 decision frequency); an outcome or a new observation
             // brings it forward.
             let interval = self.decision_interval(&aid);
             if let Some(a) = self.agents.get_mut(&aid) {
-                a.next_decision_tick = now + interval;
+                a.next_decision_tick = now.saturating_add(interval);
             }
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
@@ -6098,8 +6124,23 @@ impl AnimusKernel {
         Ok(())
     }
 
+    fn decision_due(&self, id: &str, now: Tick) -> bool {
+        !self.goals.is_empty() && self.agents.get(id).is_some_and(|a| a.lifecycle == AgentLifecycle::Active && a.next_decision_tick <= now) && self.decides_individually(id)
+    }
+
     /// Read-only inspection snapshot (spec 19).
     pub fn inspect(&self) -> KernelInspector {
+        let mut oldest_due_decision_tick = None;
+        let mut missed_decision_windows = 0;
+        if self.state == InstanceState::Running {
+            for (id, agent) in &self.agents {
+                if self.decision_due(id, self.tick) {
+                    let due = agent.next_decision_tick;
+                    oldest_due_decision_tick = Some(oldest_due_decision_tick.map_or(due, |old: Tick| old.min(due)));
+                    missed_decision_windows += 1;
+                }
+            }
+        }
         KernelInspector {
             instance_id: self.cfg.instance_id.clone(),
             state: self.state,
@@ -6113,6 +6154,10 @@ impl AnimusKernel {
             deferred_events: self.deferred_events.len(),
             deferred_observations: self.deferred_observations.len(),
             oldest_deferred_age: self.oldest_deferred_age(),
+            decision_work_spent: self.decision_work_spent,
+            oldest_due_decision_tick,
+            missed_decision_windows,
+            decision_starvation_risk: missed_decision_windows != 0,
             failed_providers: self.failed_providers.iter().cloned().collect(),
             state_hash: self.state_hash(),
         }
@@ -6759,6 +6804,7 @@ impl Restored {
         k.decision_records = decision_records;
         k.goal_choices = goal_choices;
         k.tick = tick;
+        k.decision_work_spent = 0;
         // The decision journal goes on from the saved head (NEXUS §10). A snapshot without one leaves the head where this
         // kernel had it and the journal empty from there: a sequence is never issued twice.
         match journal {

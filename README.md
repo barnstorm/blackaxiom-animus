@@ -7,21 +7,40 @@ Persistent autonomous agent middleware kernel (beliefs, motivations, GOAP planni
 Depends only on `blackaxiom-nexus`. Never links to ORACLE, EDICT, OMEN or any game engine (`ARC-001`, `ARC-002`; `tests/alone.rs`, AN-V044, fails if any of them enters the tree).
 
 ```
-cargo test                                   # 13 suites (V-001..V-022 + Addendum 01 AN-V023..AN-V044)
+cargo test
 cargo build --release                        # builds rlib + cdylib (include/animus_sdk.h)
 cargo run --release --bin animus -- scenario
 cargo run --release --bin animus -- bench 1000
 ```
 
-## Implemented (full specification coverage)
+## C ABI smoke test
 
-- **Core Kernel & Lifecycle (`animus::kernel`, `animus::types`)**: Instance lifecycle (`CREATED`, `READY`, `RUNNING`, `PAUSED`, `DRAINING`, `STOPPED`, `FAILED`), 10-step update cycle, authority map rejecting overlapping ownership (`V-004`), `Observation` read-only mode (`V-003`), external clock & strict watermark enforcement (`V-018`), bounded queue backpressure (`V-021`), provider failure isolation (`V-017`), event-gap resynchronization (`V-016`), read-only `KernelInspector`, and `HostAdapter` portability (`V-019`).
+On Windows with GCC on PATH and the default Cargo target directory, build the shared library with `cargo build --lib`, then run:
+
+```sh
+gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/c_smoke.c target/debug/animus.dll -o target/debug/c_smoke.exe
+./target/debug/c_smoke.exe
+```
+
+## Individual decision scheduling
+
+`step(target_tick, work_budget)` bounds both clock advancement and individual decision evaluations across
+the call; each has an independent quota of `max(1, work_budget)`. Planning stages keep their own limits.
+Under overload the oldest due tick leads, ties rotate by tick in stable actor-ID order, and skipped due actors
+keep their existing due tick across restore. `decision.deferred` reports each missed evaluation.
+`inspect()` reports spent individual evaluations on the current instance and the pending due-work state.
+
+## Implemented runtime paths
+
+See [Addendum field dispositions](ADDENDUM-FIELD-DISPOSITIONS.md) for A4/A5/A8 evidence and limitations.
+
+- **Core Kernel & Lifecycle (`animus::kernel`, `animus::types`)**: Runtime transitions among `CREATED`, `RUNNING`, `PAUSED` and `DRAINING`, 10-step update cycle, authority map rejecting overlapping ownership (`V-004`), `Observation` read-only mode (`V-003`), external clock & strict watermark enforcement (`V-018`), bounded queue backpressure (`V-021`), provider failure isolation (`V-017`), event-gap resynchronization (`V-016`), read-only `KernelInspector`, and `HostAdapter` portability (`V-019`).
 - **Perception, Beliefs & Inference (`animus::beliefs`)**: Strict separation of authoritative world state from agent beliefs (`V-005`), confidence corroboration & conflict reconciliation, expiry/decay, bounded episodic memory, and cycle-safe `InferenceRule` evaluation.
-- **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates with threshold-crossing calculation, utility `GoalDef` selection with hysteresis & minimum commitment and an uninterruptible goal held to its boundary, GOAP planning via the kernel's own reference planner, `animus::reference::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
+- **Motivation & Planning (`animus::motivation`)**: Linear `NeedRule` updates, utility `GoalDef` selection with hysteresis & minimum commitment and an uninterruptible goal held to its boundary, GOAP planning via the kernel's own reference planner, `animus::reference::GoapSearch` (`V-006`, `V-007`), and dependency-tracked `ActivePlan` invalidation.
 - **Reliable Execution & World Provider (`animus::world_provider`, `animus::kernel`)**: `WorldProvider` contract + standalone `ReferenceGraphWorld` with atomic reservations (`V-008`), durable operation journal, idempotent terminal outcomes (`V-009`), timeout reconciliation (`V-010`), and two-phase `TradeCoordinator` with compensation (`V-022`).
 - **Variable Fidelity (`animus::fidelity`)**: `FidelityManager` with hysteresis, pins, 9-step safe transitions (`V-011`), monotonic epoch fencing through NEXUS's `Lease` in a `LeaseManager` (`V-012`), and conserved-quantity `AggregateCohort` contraction/expansion (`V-013`).
 - **Addendum 01 (`animus::agency`, `animus::modules`)**: Persistent `ActivityInstance` with confirmed progress, urgent interrupt/resume without repeating work, recurring `RoutineDef` with idempotent occurrence keys, and both as content (A4.1, A4.4): the actor package's `activities` section (`ActivityDefinition`: the archetypes permitted to carry it out, the capabilities it requires, the goals it serves, the progress units that complete it, its conflict scope, whether it can be interrupted) and `routines` section (`RoutineSpec`: for every actor of an archetype or one named actor, the activity, its interval, first tick, and the units, overlap and scope it overrides), loaded with the rest, validated against the package's goals, archetypes, actors and activities, the required capabilities checked as shared names, and instantiated as one routine per actor named; with definitions loaded an activity must name one its subject may carry out, and an instance cites its definition's goals, `CollectiveAgent` & `AssignmentRecord` with unauthorized/cyclic delegation rejection, bounded idempotent `AdaptationEngine`, `CalibrationFixture` exact-invariant + tolerance checks, `KernelModuleLoader` with cycle rejection, and same-tick provisional `prepare`/`commit`/`abort`.
-- **Persistence, Replay, C ABI & Reference Scenario (`animus::abi`, `animus::scenario`, `include/animus_sdk.h`)**: Checksummed snapshots & restore (`V-015`), deterministic canonical hashing (`V-014`), full `al_*` C ABI (`V-020`), and the §21 14-step reference scenario.
+- **Persistence, Replay, C ABI & Reference Scenario (`animus::abi`, `animus::scenario`, `include/animus_sdk.h`)**: Checksummed snapshots & restore (`V-015`), deterministic canonical hashing (`V-014`), the `al_*` C ABI (`V-020`), and an in-process reference scenario. Separate-process deployment and an adapter-driven repeat are not demonstrated.
 
 ## Beliefs that fade
 
@@ -110,6 +129,12 @@ agent package and are written only when present. See `blackaxiom-nexus/A_LIFE_RE
   assignment is compulsory; a decision point, when one is installed, is put the assignment first
   (`DecisionRequest::Assignment`, the answers `accept` and `decline` with the rule's own first) and what it
   answers stands. Each transition is logged as `assignment.<status>` with the reason.
+- Compulsory proposals also require an explicit right: trusted `CollectiveAgent` registration may specify
+  `compulsory_scopes` (empty on older snapshots). With a capability-owning world, a committed world grant
+  `compulsory:<scope>` (or `compulsory:*`) supplies the right alongside normal delegation; a registered group
+  may also authorize it within the scope of its own verified membership. For authored collectives, `compulsory`
+  in the registered group definition supplies this group declaration. An assignment deadline at or before the
+  kernel tick is refused at proposal (`assignment.rejected`, `DEADLINE`).
 - An assignment ends when the member's intent on that target ends (fulfilled or failed) or its lease runs out
   (expired). The leader hears each ending as the belief `{target}.<assigns>_outcome`.
 - `assignments_value()` lists them; a snapshot keeps them.

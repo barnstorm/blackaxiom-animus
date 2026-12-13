@@ -425,3 +425,81 @@ fn abi_duplicate_registration_and_snapshot_restore_preserve_numeric_id_continuat
         al_destroy(restored2);
     }
 }
+
+/// AN-R02.T5 / spec §16: nullable argument errors, output ownership, and the pause/drain lifecycle.
+#[test]
+fn pause_drain_null_arguments_and_unknown_query_are_answered_with_their_status() {
+    use std::ptr::{null, null_mut};
+    let view = |s: &'static str| AlView { data: s.as_ptr(), len: s.len() };
+    let empty = AlBuffer { data: null_mut(), len: 0 };
+    unsafe {
+        assert_eq!(al_abi_version(), AL_ABI_VERSION);
+        assert_eq!(al_create(view("{}"), null_mut()), AL_INVALID_ARGUMENT);
+        assert_eq!(al_register_provider(null_mut(), view("{}")), AL_INVALID_ARGUMENT);
+        assert_eq!(al_register_executor(null_mut(), view("{}")), AL_INVALID_ARGUMENT);
+        assert_eq!(al_start(null_mut()), AL_INVALID_ARGUMENT);
+        assert_eq!(al_step(null_mut(), 1, 100), AL_INVALID_ARGUMENT);
+        assert_eq!(al_receive(null_mut(), view("{}")), AL_INVALID_ARGUMENT);
+        assert_eq!(al_restore(null_mut(), view("{}")), AL_INVALID_ARGUMENT);
+        assert_eq!(al_pause(null_mut()), AL_INVALID_ARGUMENT);
+        assert_eq!(al_drain(null_mut()), AL_INVALID_ARGUMENT);
+        let mut marker = 42_u8;
+        let mut untouched = AlBuffer { data: &mut marker, len: 7 };
+        assert_eq!(al_poll(null_mut(), &mut untouched), AL_INVALID_ARGUMENT);
+        assert_eq!(al_query(null_mut(), view("{}"), &mut untouched), AL_INVALID_ARGUMENT);
+        assert_eq!(al_snapshot(null_mut(), &mut untouched), AL_INVALID_ARGUMENT);
+        assert_eq!(untouched.data, &mut marker as *mut u8);
+        assert_eq!(untouched.len, 7);
+        assert_eq!(marker, 42);
+
+        let mut inst = std::ptr::NonNull::<AlInstance>::dangling().as_ptr();
+        assert_eq!(al_create(view("{"), &mut inst), AL_INVALID_ARGUMENT);
+        assert!(inst.is_null(), "failed creation clears the output handle");
+        al_destroy(inst);
+        al_buffer_free(empty);
+        assert_eq!(al_create(AlView { data: null(), len: 3 }, &mut inst), AL_INVALID_ARGUMENT);
+        assert!(inst.is_null());
+        assert_eq!(al_create(view("{}"), &mut inst), AL_OK);
+        assert_eq!(al_pause(inst), AL_INVALID_STATE);
+        assert_eq!(al_drain(inst), AL_INVALID_STATE);
+        assert_eq!(al_step(inst, 1, 100), AL_INVALID_STATE);
+        assert_eq!(al_register_provider(inst, view("{}")), AL_INVALID_ARGUMENT);
+        assert_eq!(al_register_executor(inst, view("{}")), AL_INVALID_ARGUMENT);
+        assert_eq!(al_restore(inst, AlView { data: null(), len: 1 }), AL_INVALID_ARGUMENT);
+        assert_eq!(al_start(inst), AL_OK);
+        assert_eq!(al_start(inst), AL_INVALID_STATE);
+        al_destroy(inst);
+
+        let inst = scout();
+        assert_eq!(al_poll(inst, null_mut()), AL_INVALID_ARGUMENT);
+        assert_eq!(al_query(inst, view("{}"), null_mut()), AL_INVALID_ARGUMENT);
+        assert_eq!(al_snapshot(inst, null_mut()), AL_INVALID_ARGUMENT);
+        assert_eq!(polled(inst).iter().map(kind).collect::<Vec<_>>(), ["agent.created"], "null out does not consume the message");
+        let mut result = untouched;
+        assert_eq!(al_query(inst, view(r#"{"kind":"absent"}"#), &mut result), AL_INVALID_ARGUMENT);
+        assert!(result.data.is_null());
+        assert_eq!(result.len, 0);
+        let inspect = |inst| {
+            let mut out = empty;
+            assert_eq!(al_query(inst, view("{}"), &mut out), AL_OK);
+            let v = json::parse_bytes(std::slice::from_raw_parts(out.data, out.len)).unwrap();
+            al_buffer_free(out);
+            v
+        };
+        assert_eq!(al_pause(inst), AL_OK);
+        assert_eq!(inspect(inst).get("state").and_then(Value::as_str), Some("PAUSED"));
+        assert_eq!(al_pause(inst), AL_INVALID_STATE);
+        assert_eq!(al_step(inst, 1, 100), AL_INVALID_STATE);
+        assert_eq!(al_start(inst), AL_OK);
+        assert_eq!(send(inst, r#"{"type":"observation","recipient":"agent:c1","subject":"ridge","predicate":"reachable","value":true,"tick":1,"source":"host","confidence":1000}"#), AL_OK);
+        assert_eq!(al_drain(inst), AL_OK);
+        assert_eq!(al_pause(inst), AL_INVALID_STATE);
+        assert_eq!(al_start(inst), AL_INVALID_STATE);
+        assert_eq!(al_step(inst, 1, 100), AL_OK);
+        let state = inspect(inst);
+        assert_eq!(state.get("tick"), Some(&Value::Int(1)));
+        assert_eq!(state.get("state").and_then(Value::as_str), Some("DRAINING"));
+        assert!(polled(inst).is_empty(), "a reachable ridge cannot produce a new intent during drain");
+        al_destroy(inst);
+    }
+}
