@@ -502,15 +502,19 @@ impl ReferenceGraphWorld {
         self.revision += 1;
     }
 
-    pub fn available_stock(&self, loc: &str, resource: &str) -> i64 {
+    pub fn checked_available_stock(&self, loc: &str, resource: &str) -> Result<i64> {
         let total = self.stocks.get(&(loc.into(), resource.into())).copied().unwrap_or(0);
-        let reserved: i64 = self
+        let reserved = self
             .reservations
             .values()
             .filter(|r| r.location == loc && r.resource == resource)
-            .map(|r| r.amount)
-            .sum();
-        total - reserved
+            .try_fold(0i64, |acc, r| acc.checked_add(r.amount))
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "reserved stock arithmetic overflow"))?;
+        total.checked_sub(reserved).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "available stock arithmetic overflow"))
+    }
+
+    pub fn available_stock(&self, loc: &str, resource: &str) -> i64 {
+        self.checked_available_stock(loc, resource).unwrap_or(0)
     }
 
     fn push_event(&mut self, event_type: &str, subject: &str, payload: Value, visible_to: Option<BTreeSet<String>>) -> u64 {
@@ -709,19 +713,31 @@ impl WorldProvider for ReferenceGraphWorld {
             command::RESERVE => {
                 let (res_id, loc, resource, amount, owner) = (s("reservation_id"), s("location"), s("resource"), n("amount"), s("owner"));
                 let capacity = self.locations.get(&loc).and_then(|l| l.capacity).filter(|_| !self.has_room(&loc, &owner));
-                if amount <= 0 || self.available_stock(&loc, &resource) < amount {
-                    Err(NexusError::new(ErrorCode::InsufficientResource, format!("insufficient {resource} at {loc}")))
-                } else if let Some(capacity) = capacity {
-                    // Limited capacity (spec 14.3): the place holds no more owners of reservations.
-                    Err(NexusError::new(ErrorCode::WorkLimitReached, format!("{loc} holds at most {capacity} owners")))
-                } else {
-                    self.reservations.insert(
-                        res_id.clone(),
-                        ResourceReservation { id: res_id.clone(), location: loc.clone(), resource: resource.clone(), amount, owner, expires_tick: self.tick + 100 },
-                    );
-                    self.revision += 1;
-                    let seq = self.push_event(event::RESOURCE_RESERVED, &loc, Value::map([("reservation_id", res_id.as_str().into()), ("amount", amount.into())]), None);
-                    Ok(seq)
+                let avail = self.checked_available_stock(&loc, &resource);
+                let expires_tick = params
+                    .get("expires_tick")
+                    .and_then(Value::as_int)
+                    .map(Ok)
+                    .unwrap_or_else(|| self.tick.checked_add(100).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "reservation expiry arithmetic overflow")));
+                match (avail, expires_tick) {
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                    (Ok(avail), _) if amount <= 0 || avail < amount => {
+                        Err(NexusError::new(ErrorCode::InsufficientResource, format!("insufficient {resource} at {loc}")))
+                    }
+                    _ if capacity.is_some() => {
+                        let capacity = capacity.unwrap();
+                        // Limited capacity (spec 14.3): the place holds no more owners of reservations.
+                        Err(NexusError::new(ErrorCode::WorkLimitReached, format!("{loc} holds at most {capacity} owners")))
+                    }
+                    (Ok(_), Ok(expires_tick)) => {
+                        self.reservations.insert(
+                            res_id.clone(),
+                            ResourceReservation { id: res_id.clone(), location: loc.clone(), resource: resource.clone(), amount, owner, expires_tick },
+                        );
+                        self.revision += 1;
+                        let seq = self.push_event(event::RESOURCE_RESERVED, &loc, Value::map([("reservation_id", res_id.as_str().into()), ("amount", amount.into())]), None);
+                        Ok(seq)
+                    }
                 }
             }
             command::RELEASE => {
@@ -746,27 +762,48 @@ impl WorldProvider for ReferenceGraphWorld {
                     if bal < r.amount {
                         return Err(NexusError::new(ErrorCode::InsufficientResource, "reserved balance missing"));
                     }
-                    self.stocks.insert((r.location.clone(), r.resource.clone()), bal - r.amount);
+                    let next = bal.checked_sub(r.amount).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "stock arithmetic overflow"))?;
+                    self.stocks.insert((r.location.clone(), r.resource.clone()), next);
                     self.revision += 1;
                     let seq = self.push_event(event::RESOURCE_CONSUMED, &r.location, Value::map([("resource", r.resource.as_str().into()), ("amount", r.amount.into())]), None);
                     Ok(seq)
-                } else if amount <= 0 || self.available_stock(&loc, &resource) < amount {
-                    Err(NexusError::new(ErrorCode::InsufficientResource, format!("insufficient {resource} at {loc}")))
                 } else {
-                    let bal = self.stocks.get(&(loc.clone(), resource.clone())).copied().unwrap_or(0);
-                    self.stocks.insert((loc.clone(), resource.clone()), bal - amount);
-                    self.revision += 1;
-                    let seq = self.push_event(event::RESOURCE_CONSUMED, &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
-                    Ok(seq)
+                    match self.checked_available_stock(&loc, &resource) {
+                        Err(e) => Err(e),
+                        Ok(avail) if amount <= 0 || avail < amount => {
+                            Err(NexusError::new(ErrorCode::InsufficientResource, format!("insufficient {resource} at {loc}")))
+                        }
+                        Ok(_) => {
+                            let bal = self.stocks.get(&(loc.clone(), resource.clone())).copied().unwrap_or(0);
+                            match bal.checked_sub(amount) {
+                                Some(next) => {
+                                    self.stocks.insert((loc.clone(), resource.clone()), next);
+                                    self.revision += 1;
+                                    let seq = self.push_event(event::RESOURCE_CONSUMED, &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
+                                    Ok(seq)
+                                }
+                                None => Err(NexusError::new(ErrorCode::InvalidSchema, "stock arithmetic overflow")),
+                            }
+                        }
+                    }
                 }
             }
             command::PRODUCE_STOCK => {
                 let (loc, resource, amount) = (s("location"), s("resource"), n("amount"));
-                let bal = self.stocks.get(&(loc.clone(), resource.clone())).copied().unwrap_or(0);
-                self.stocks.insert((loc.clone(), resource.clone()), bal + amount);
-                self.revision += 1;
-                let seq = self.push_event(event::RESOURCE_PRODUCED, &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
-                Ok(seq)
+                if amount <= 0 {
+                    Err(NexusError::new(ErrorCode::InvalidSchema, "produce_stock amount must be positive"))
+                } else {
+                    let bal = self.stocks.get(&(loc.clone(), resource.clone())).copied().unwrap_or(0);
+                    match bal.checked_add(amount) {
+                        Some(next) => {
+                            self.stocks.insert((loc.clone(), resource.clone()), next);
+                            self.revision += 1;
+                            let seq = self.push_event(event::RESOURCE_PRODUCED, &loc, Value::map([("resource", resource.as_str().into()), ("amount", amount.into())]), None);
+                            Ok(seq)
+                        }
+                        None => Err(NexusError::new(ErrorCode::InvalidSchema, "stock arithmetic overflow")),
+                    }
+                }
             }
             command::TRAVEL => {
                 let (from, to) = (s("from"), s("to"));

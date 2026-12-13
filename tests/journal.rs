@@ -227,3 +227,101 @@ fn registered_executors_can_be_read_back() {
     k.register_executor("executor:embodied");
     assert_eq!(k.registered_executors(), vec!["executor:abstract", "executor:embodied"]);
 }
+
+/// tw 409 (ANIMUS SPECIFICATION.md §11.2: "A terminal outcome must include the intent identifier,
+/// status, completion tick, actual effects or committed event references, consumed resources, and
+/// reason code"): explicit `consumed_resources` round-trips as a top-level outcome field, rejects
+/// negative or malformed amounts, is hashed into `payload_hash` (refusing conflicting duplicates),
+/// persists across snapshots, and is pruned under explicit journal retention.
+#[test]
+fn terminal_outcome_records_and_validates_consumed_resources() {
+    let mut cfg = KernelConfig::new("journal-consumed", 1);
+    cfg.journal_retention_ticks = Some(2);
+    let mut k = scouts(cfg.clone(), &["agent:a"]);
+    step_once(&mut k);
+    let dispatched = k.take_dispatched();
+    let intent_id = dispatched[0].intent_id.clone();
+
+    // Malformed / negative consumed_resources are rejected fail-closed with zero state mutation.
+    let bad_neg = Value::map([
+        ("intent_id", intent_id.as_str().into()),
+        ("outcome_id", "out:bad".into()),
+        ("status", "committed".into()),
+        ("completion_tick", 1.into()),
+        ("effects", Value::Null),
+        ("event_refs", Value::List(vec![])),
+        ("consumed_resources", Value::map([("rations", (-5).into())])),
+        ("reason_code", "OK".into()),
+    ]);
+    assert_eq!(ActionOutcome::from_value(&bad_neg).unwrap_err().code, nexus::ErrorCode::InvalidSchema);
+    let bad_type = Value::map([
+        ("intent_id", intent_id.as_str().into()),
+        ("outcome_id", "out:bad2".into()),
+        ("status", "committed".into()),
+        ("completion_tick", 1.into()),
+        ("consumed_resources", Value::List(vec![1.into()])),
+        ("reason_code", "OK".into()),
+    ]);
+    assert_eq!(ActionOutcome::from_value(&bad_type).unwrap_err().code, nexus::ErrorCode::InvalidSchema);
+
+    // Valid consumed_resources round-trips through wire value and C ABI/kernel application.
+    let resources = BTreeMap::from([("rations".to_string(), 2i64), ("torches".to_string(), 1i64)]);
+    let out = ActionOutcome {
+        intent_id: intent_id.clone(),
+        outcome_id: "out:1".into(),
+        status: IntentStatus::Committed,
+        completion_tick: 1,
+        effects: Value::map([("ridge.scouted", true.into())]),
+        event_refs: vec!["world:ev:1".into()],
+        reason_code: "OK".into(),
+    }
+    .with_consumed_resources(resources.clone())
+    .unwrap();
+    let encoded = out.to_value();
+    assert_eq!(
+        encoded.get("consumed_resources"),
+        Some(&Value::map([("rations", 2.into()), ("torches", 1.into())])),
+        "consumed_resources must be serialized as an explicit top-level outcome field"
+    );
+    assert_eq!(
+        encoded.get("effects"),
+        Some(&Value::map([("ridge.scouted", true.into())])),
+        "actual effects must stay separate from consumed_resources on the wire"
+    );
+    let parsed = ActionOutcome::from_value(&encoded).unwrap();
+    assert_eq!(parsed.consumed_resources().unwrap(), resources);
+
+    assert!(k.apply_outcome(parsed.clone()).unwrap());
+    assert_eq!(k.consumed_resources_for(&intent_id), Some(&resources));
+
+    // Identical redelivery is idempotent; conflicting consumed_resources under the same outcome_id is refused.
+    assert!(!k.apply_outcome(parsed).unwrap());
+    let conflicting = ActionOutcome {
+        intent_id: intent_id.clone(),
+        outcome_id: "out:1".into(),
+        status: IntentStatus::Committed,
+        completion_tick: 1,
+        effects: Value::map([("ridge.scouted", true.into())]),
+        event_refs: vec!["world:ev:1".into()],
+        reason_code: "OK".into(),
+    }
+    .with_consumed_resources(BTreeMap::from([("rations".to_string(), 99i64)]))
+    .unwrap();
+    assert_eq!(k.apply_outcome(conflicting).unwrap_err().code, nexus::ErrorCode::DuplicateConflict);
+    assert_eq!(k.consumed_resources_for(&intent_id), Some(&resources));
+
+    // Survives snapshot save/restore and matches state hash.
+    let snap = k.export_snapshot();
+    let mut restored = AnimusKernel::new(cfg);
+    restored.start().unwrap();
+    content(&mut restored);
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.consumed_resources_for(&intent_id), Some(&resources));
+    assert_eq!(restored.state_hash(), k.state_hash());
+
+    // Pruned together with the closed intent once retention window elapses.
+    for _ in 0..4 {
+        work(&mut k);
+    }
+    assert_eq!(k.consumed_resources_for(&intent_id), None);
+}

@@ -14,7 +14,7 @@
 
 use crate::agency::{CalibrationFixture, CalibrationSample};
 use nexus::message::req_str;
-use nexus::{Result, Value};
+use nexus::{ErrorCode, NexusError, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a set of outcome records for one action amounts to.
@@ -33,28 +33,78 @@ pub struct OutcomeSummary {
 }
 
 impl OutcomeSummary {
-    /// Summarises the records for `action` among `records`; other actions' records are ignored.
-    pub fn of<'a>(action: &str, records: impl IntoIterator<Item = &'a Value>) -> OutcomeSummary {
+    /// Summarises the records for `action` among `records` using checked `i64` arithmetic, rejecting
+    /// overflow instead of wrapping or saturating (spec §3, tw 405).
+    pub fn try_of<'a>(action: &str, records: impl IntoIterator<Item = &'a Value>) -> Result<OutcomeSummary> {
+        let ov = |what: &str| NexusError::new(ErrorCode::InvalidSchema, format!("calibration {what} arithmetic overflow"));
         let mut n = 0i64;
         let (mut ok, mut duration) = (0i64, 0i64);
         let mut codes: BTreeMap<String, i64> = BTreeMap::new();
         let mut sums: BTreeMap<String, (i64, i64)> = BTreeMap::new();
         for r in records.into_iter().filter(|r| r.get("action").and_then(Value::as_str) == Some(action)) {
+            n = n.checked_add(1).ok_or_else(|| ov("sample count"))?;
+            let succeeded = r.get("ok") == Some(&Value::Bool(true));
+            ok = ok.checked_add(succeeded as i64).ok_or_else(|| ov("success count"))?;
+            let d = r.get("duration").and_then(Value::as_int).unwrap_or(0);
+            duration = duration.checked_add(d).ok_or_else(|| ov("duration sum"))?;
+            let code = r.get("code").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(if succeeded { "OK" } else { "FAILED" });
+            let entry = codes.entry(code.to_string()).or_insert(0);
+            *entry = entry.checked_add(1).ok_or_else(|| ov("code count"))?;
+            for (k, v) in r.get("measures").and_then(Value::as_map).into_iter().flatten() {
+                if let Some(i) = v.as_int() {
+                    let e = sums.entry(k.clone()).or_insert((0, 0));
+                    e.0 = e.0.checked_add(i).ok_or_else(|| ov("measure sum"))?;
+                    e.1 = e.1.checked_add(1).ok_or_else(|| ov("measure count"))?;
+                }
+            }
+        }
+        let per = |x: i64, of: i64, what: &str| -> Result<i64> {
+            if of == 0 {
+                Ok(0)
+            } else {
+                Ok(x.checked_mul(1000).ok_or_else(|| ov(what))? / of)
+            }
+        };
+        let mut out_codes = BTreeMap::new();
+        for (c, k) in codes {
+            out_codes.insert(c, per(k, n, "code permille")?);
+        }
+        let mut out_measures = BTreeMap::new();
+        for (m, (sum, k)) in sums {
+            out_measures.insert(m, per(sum, k, "measure milli")?);
+        }
+        Ok(OutcomeSummary {
+            action: action.to_string(),
+            samples: n as usize,
+            success_permille: per(ok, n, "success permille")?,
+            mean_duration_milli: per(duration, n, "mean duration milli")?,
+            codes: out_codes,
+            measures: out_measures,
+        })
+    }
+
+    /// Summarises the records for `action` among `records`; other actions' records are ignored.
+    pub fn of<'a>(action: &str, records: impl IntoIterator<Item = &'a Value>) -> OutcomeSummary {
+        let mut n = 0i128;
+        let (mut ok, mut duration) = (0i128, 0i128);
+        let mut codes: BTreeMap<String, i128> = BTreeMap::new();
+        let mut sums: BTreeMap<String, (i128, i128)> = BTreeMap::new();
+        for r in records.into_iter().filter(|r| r.get("action").and_then(Value::as_str) == Some(action)) {
             n += 1;
             let succeeded = r.get("ok") == Some(&Value::Bool(true));
-            ok += succeeded as i64;
-            duration += r.get("duration").and_then(Value::as_int).unwrap_or(0);
+            ok += succeeded as i128;
+            duration += r.get("duration").and_then(Value::as_int).unwrap_or(0) as i128;
             let code = r.get("code").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(if succeeded { "OK" } else { "FAILED" });
             *codes.entry(code.to_string()).or_insert(0) += 1;
             for (k, v) in r.get("measures").and_then(Value::as_map).into_iter().flatten() {
                 if let Some(i) = v.as_int() {
                     let e = sums.entry(k.clone()).or_insert((0, 0));
-                    e.0 += i;
+                    e.0 += i as i128;
                     e.1 += 1;
                 }
             }
         }
-        let per = |x: i64, of: i64| if of == 0 { 0 } else { x * 1000 / of };
+        let per = |x: i128, of: i128| if of == 0 { 0 } else { (x * 1000 / of).clamp(i64::MIN as i128, i64::MAX as i128) as i64 };
         OutcomeSummary {
             action: action.to_string(),
             samples: n as usize,
@@ -123,6 +173,66 @@ impl CalibrationCheck {
             ("measures", Value::Map(self.measures.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect())),
             ("exact", Value::List(self.exact.iter().map(|m| m.as_str().into()).collect())),
         ])
+    }
+
+    /// Compares the two sides with checked `i64` arithmetic, rejecting overflow (spec §3, tw 405).
+    pub fn try_compare(&self, abstract_side: &OutcomeSummary, embodied: &OutcomeSummary) -> Result<Value> {
+        let ov = |what: &str| NexusError::new(ErrorCode::InvalidSchema, format!("calibration {what} arithmetic overflow"));
+        let max_dur_milli = self.max_duration_delta.checked_mul(1000).ok_or_else(|| ov("duration delta"))?;
+        let mut findings = Vec::new();
+        let mut find = |what: String, a: i64, e: i64, allowed: i64| -> Result<()> {
+            let delta = a.checked_sub(e).and_then(i64::checked_abs).ok_or_else(|| ov(&what))?;
+            findings.push((what, a, e, delta, allowed, delta <= allowed));
+            Ok(())
+        };
+        let enough = abstract_side.samples >= self.min_samples && embodied.samples >= self.min_samples;
+        let exact = |s: &OutcomeSummary| self.exact.iter().map(|m| (m.clone(), s.measures.get(m).copied().unwrap_or(0))).collect::<BTreeMap<_, _>>();
+        let sample = |s: &OutcomeSummary| CalibrationSample { duration_ticks: s.mean_duration_milli, conserved_resources: exact(s), obligations_fulfilled: 0, success_rate_permille: s.success_permille };
+        let fixture = CalibrationFixture { action_class: self.action.clone(), max_duration_delta: max_dur_milli, max_success_rate_delta: self.max_success_delta };
+        let verdict = fixture.verify(&sample(abstract_side), &sample(embodied));
+        find("success_permille".into(), abstract_side.success_permille, embodied.success_permille, self.max_success_delta)?;
+        find("mean_duration_milli".into(), abstract_side.mean_duration_milli, embodied.mean_duration_milli, max_dur_milli)?;
+        for m in &self.exact {
+            find(format!("measure:{m}"), abstract_side.measures.get(m).copied().unwrap_or(0), embodied.measures.get(m).copied().unwrap_or(0), 0)?;
+        }
+        for (m, allowed) in &self.measures {
+            let allowed_milli = allowed.checked_mul(1000).ok_or_else(|| ov(&format!("measure:{m}")))?;
+            find(format!("measure:{m}"), abstract_side.measures.get(m).copied().unwrap_or(0), embodied.measures.get(m).copied().unwrap_or(0), allowed_milli)?;
+        }
+        if let Some(allowed) = self.max_code_delta {
+            let codes: BTreeSet<&String> = abstract_side.codes.keys().chain(embodied.codes.keys()).collect();
+            for c in codes {
+                find(format!("code:{c}"), abstract_side.codes.get(c).copied().unwrap_or(0), embodied.codes.get(c).copied().unwrap_or(0), allowed)?;
+            }
+        }
+        let failed: Vec<&str> = findings.iter().filter(|f| !f.5).map(|f| f.0.as_str()).collect();
+        let passed = enough && verdict.passed && failed.is_empty();
+        let reason = if !enough {
+            format!("too few outcomes to compare: {} abstract and {} embodied, {} needed of each", abstract_side.samples, embodied.samples, self.min_samples)
+        } else if !failed.is_empty() {
+            format!("outside tolerance: {}", failed.join(", "))
+        } else {
+            "OK".into()
+        };
+        Ok(Value::map([
+            ("id", self.id.as_str().into()),
+            ("action", self.action.as_str().into()),
+            ("passed", passed.into()),
+            ("reason", reason.as_str().into()),
+            ("abstract", abstract_side.to_value()),
+            ("embodied", embodied.to_value()),
+            (
+                "findings",
+                Value::List(
+                    findings
+                        .iter()
+                        .map(|(what, a, e, delta, allowed, ok)| {
+                            Value::map([("what", what.as_str().into()), ("abstract", (*a).into()), ("embodied", (*e).into()), ("delta", (*delta).into()), ("allowed", (*allowed).into()), ("passed", (*ok).into())])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]))
     }
 
     /// Compares the two sides. The report lists every comparison made, with both values, their difference and

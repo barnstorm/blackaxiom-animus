@@ -16,23 +16,52 @@ pub struct NeedRule {
 }
 
 impl NeedRule {
-    pub fn apply(&self, agent: &mut AgentRecord, elapsed_ticks: Tick) {
+    /// Applies this need rule using checked arithmetic, rejecting overflow instead of wrapping or
+    /// silently saturating before clamping to the bounded `0..=1000` range (spec §3, §9.1; tw 405).
+    pub fn try_apply(&self, agent: &mut AgentRecord, elapsed_ticks: Tick) -> Result<()> {
         if elapsed_ticks <= 0 {
-            return;
+            return Ok(());
         }
         let cur = agent.needs.get(&self.need).copied().unwrap_or(0);
-        let next = cur.saturating_add(self.rate_per_tick.saturating_mul(elapsed_ticks)).clamp(0, 1000);
+        let delta = self
+            .rate_per_tick
+            .checked_mul(elapsed_ticks)
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "need update delta arithmetic overflow"))?;
+        let next = cur
+            .checked_add(delta)
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "need update sum arithmetic overflow"))?
+            .clamp(0, 1000);
         agent.needs.insert(self.need.clone(), next);
+        Ok(())
+    }
+
+    pub fn apply(&self, agent: &mut AgentRecord, elapsed_ticks: Tick) {
+        let _ = self.try_apply(agent, elapsed_ticks);
+    }
+
+    /// Calculates the next tick at which `need` will cross `threshold` with checked arithmetic, rejecting
+    /// overflow (spec §3, §9.1; tw 405).
+    pub fn try_next_threshold_tick(&self, current_value: i64, now: Tick) -> Result<Option<Tick>> {
+        if self.rate_per_tick <= 0 || current_value >= self.threshold {
+            return Ok(None);
+        }
+        let gap = self
+            .threshold
+            .checked_sub(current_value)
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "need threshold gap arithmetic overflow"))?;
+        let numerator = gap
+            .checked_add(self.rate_per_tick - 1)
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "need threshold ticks arithmetic overflow"))?;
+        let ticks = numerator / self.rate_per_tick;
+        let target = now
+            .checked_add(ticks)
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "need threshold tick arithmetic overflow"))?;
+        Ok(Some(target))
     }
 
     /// Calculates the next tick at which `need` will cross `threshold` (spec 9.1).
     pub fn next_threshold_tick(&self, current_value: i64, now: Tick) -> Option<Tick> {
-        if self.rate_per_tick <= 0 || current_value >= self.threshold {
-            return None;
-        }
-        let gap = self.threshold - current_value;
-        let ticks = (gap + self.rate_per_tick - 1) / self.rate_per_tick;
-        Some(now + ticks)
+        self.try_next_threshold_tick(current_value, now).ok().flatten()
     }
 }
 
@@ -171,6 +200,47 @@ impl GoalDef {
                     .and_then(|(s, p)| beliefs.beliefs.get(&(s.to_string(), p.to_string())))
                     .map_or(false, |b| b.value != Value::Unknown && &b.value == want)
             })
+    }
+
+    /// The utility and every term that produced it, using checked `i64` arithmetic and rejecting
+    /// overflow (spec §3, §9.2; tw 405).
+    pub fn try_breakdown(&self, agent: &AgentRecord, beliefs: &BeliefStore) -> Result<UtilityBreakdown> {
+        let ov = |what: &str| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("goal utility {what} arithmetic overflow"));
+        let neg_cost = self.estimated_cost.checked_neg().ok_or_else(|| ov("estimated_cost"))?;
+        let neg_risk = self.risk.checked_neg().ok_or_else(|| ov("risk"))?;
+        let mut terms: Vec<(String, Option<i64>)> = vec![
+            ("urgency".into(), Some(self.urgency)),
+            ("preference".into(), Some(self.preference)),
+            ("obligation".into(), Some(self.obligation)),
+            ("expected_benefit".into(), Some(self.expected_benefit)),
+            ("estimated_cost".into(), Some(neg_cost)),
+            ("risk".into(), Some(neg_risk)),
+        ];
+        if let Some((n, _)) = &self.need_trigger {
+            terms.push((format!("need_trigger:{n}"), Some(agent.needs.get(n).copied().unwrap_or(0))));
+        }
+        for t in &self.terms {
+            let c = match t.input.read(agent, beliefs) {
+                Some(v) => Some(t.weight.checked_mul(v).ok_or_else(|| ov(&t.input.label()))? / 1000),
+                None => None,
+            };
+            terms.push((t.input.label(), c));
+        }
+        let mut raw = 0i64;
+        for (label, c) in &terms {
+            if let Some(val) = c {
+                raw = raw.checked_add(*val).ok_or_else(|| ov(label))?;
+            }
+        }
+        let mut keys: Vec<&str> = self.eligibility.keys().map(String::as_str).collect();
+        keys.extend(self.terms.iter().filter_map(|t| match &t.input {
+            UtilityInput::Belief(k) => Some(k.as_str()),
+            _ => None,
+        }));
+        keys.sort_unstable();
+        keys.dedup();
+        let cited = keys.into_iter().map(|k| beliefs.cite(k)).collect();
+        Ok(UtilityBreakdown { goal_id: self.id.clone(), eligible: self.eligible(agent, beliefs), utility: raw.clamp(-10_000, 10_000), terms, beliefs: cited })
     }
 
     /// The utility and every term that produced it.

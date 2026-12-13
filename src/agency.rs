@@ -129,11 +129,16 @@ impl ActivityInstance {
     }
 
     /// Records confirmed progress units (only from committed outcomes) and auto-completes when required_units reached.
+    /// Rejects arithmetic overflow (spec §3, tw 405).
     pub fn record_confirmed_progress(&mut self, units: i64) -> Result<()> {
         if units < 0 {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "progress units must be non-negative"));
         }
-        self.confirmed_units = self.confirmed_units.saturating_add(units).min(self.required_units);
+        let next = self
+            .confirmed_units
+            .checked_add(units)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "activity progress arithmetic overflow"))?;
+        self.confirmed_units = next.min(self.required_units);
         self.estimated_units = self.estimated_units.max(self.confirmed_units);
         self.revision += 1;
         if self.confirmed_units >= self.required_units && self.status == ActivityStatus::Active {
@@ -701,14 +706,31 @@ impl AdaptationEngine {
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown adaptation rule {rule_id}")))?
             .clone();
         let key = format!("{rule_id}:{subject_id}:{source_id}");
-        if !self.applied_keys.insert(key) {
+        if self.applied_keys.contains(&key) {
             return Ok(None);
         }
         let ek = (subject_id.to_string(), rule.target_field.clone());
-        let old = self.estimates.get(&ek).copied().unwrap_or((rule.min_value + rule.max_value) / 2);
+        let old = match self.estimates.get(&ek).copied() {
+            Some(v) => v,
+            None => rule
+                .min_value
+                .checked_add(rule.max_value)
+                .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation bounds arithmetic overflow"))?
+                / 2,
+        };
         let rate = rule.learning_rate.clamp(0, 1000);
-        let delta = (observed_value - old).saturating_mul(rate) / 1000;
-        let updated = old.saturating_add(delta).clamp(rule.min_value, rule.max_value);
+        let diff = observed_value
+            .checked_sub(old)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation delta arithmetic overflow"))?;
+        let scaled = diff
+            .checked_mul(rate)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation rate arithmetic overflow"))?;
+        let delta = scaled / 1000;
+        let updated = old
+            .checked_add(delta)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation estimate arithmetic overflow"))?
+            .clamp(rule.min_value, rule.max_value);
+        self.applied_keys.insert(key);
         self.estimates.insert(ek, updated);
         Ok(Some(updated))
     }

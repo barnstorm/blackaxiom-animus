@@ -38,6 +38,35 @@ pub struct UtilityRanking {
 }
 
 impl UtilityEvaluator {
+    /// Evaluates candidates with checked `i64` arithmetic, rejecting overflow instead of panicking or
+    /// wrapping (spec §3, tw 405).
+    pub fn try_evaluate(&self, candidates: &[UtilityCandidate], budget: u64) -> Result<UtilityRanking> {
+        let mut ranked = Vec::new();
+        let mut evaluated = 0u64;
+        let mut exhausted = false;
+        for c in candidates {
+            if evaluated >= budget {
+                exhausted = true;
+                break;
+            }
+            evaluated += 1;
+            if !c.eligible {
+                continue;
+            }
+            let mut total = 0i64;
+            for (k, v) in &c.factors {
+                let w = self.weights.get(k).copied().unwrap_or(1);
+                let prod = v.checked_mul(w).ok_or_else(|| bad(format!("utility factor {k} arithmetic overflow")))?;
+                total = total.checked_add(prod).ok_or_else(|| bad(format!("utility total arithmetic overflow on {k}")))?;
+            }
+            if total >= self.min_score {
+                ranked.push((c.id.clone(), total, c.payload.clone()));
+            }
+        }
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(UtilityRanking { ranked, evaluated, budget_exhausted: exhausted })
+    }
+
     pub fn evaluate(&self, candidates: &[UtilityCandidate], budget: u64) -> UtilityRanking {
         let mut ranked = Vec::new();
         let mut evaluated = 0u64;
@@ -156,6 +185,48 @@ impl GoapSearch {
         let mut best_g = BTreeMap::new();
         best_g.insert(initial, 0);
         Ok(GoapSearch { actions, goal, open, best_g, expansions: 0, finished: None })
+    }
+
+    /// Advances the search by at most `slice_expansions` node expansions, rejecting `i64` cost overflow
+    /// instead of wrapping or panicking (spec §3, tw 405).
+    pub fn try_step(&mut self, slice_expansions: u64) -> Result<GoapOutcome> {
+        if let Some(done) = &self.finished {
+            return Ok(done.clone());
+        }
+        let mut used = 0u64;
+        while used < slice_expansions {
+            let Some((_, g, path, state)) = self.open.pop_first() else {
+                let res = GoapOutcome::ProvenInfeasible { expansions: self.expansions };
+                self.finished = Some(res.clone());
+                return Ok(res);
+            };
+            if self.best_g.get(&state).map_or(false, |&bg| g > bg) {
+                continue;
+            }
+            self.expansions += 1;
+            used += 1;
+            if self.goal.iter().all(|(k, v)| state.get(k) == Some(v)) {
+                let res = GoapOutcome::Solved { plan: path, cost: g, expansions: self.expansions };
+                self.finished = Some(res.clone());
+                return Ok(res);
+            }
+            for act in &self.actions {
+                if !act.applicable(&state) {
+                    continue;
+                }
+                let next = act.apply(&state);
+                let ng = g.checked_add(act.cost).ok_or_else(|| bad(format!("GOAP cost arithmetic overflow on action {}", act.id)))?;
+                if self.best_g.get(&next).map_or(true, |&bg| ng < bg) {
+                    self.best_g.insert(next.clone(), ng);
+                    let mut np = path.clone();
+                    np.push(act.id.clone());
+                    let h = heuristic(&next, &self.goal);
+                    let f = ng.checked_add(h).ok_or_else(|| bad(format!("GOAP f-cost arithmetic overflow on action {}", act.id)))?;
+                    self.open.insert((f, ng, np, next));
+                }
+            }
+        }
+        Ok(GoapOutcome::BudgetExhausted { expansions: self.expansions })
     }
 
     /// Advances the search by at most `slice_expansions` node expansions.

@@ -221,8 +221,10 @@ fn company() -> CollectiveDef {
 
 fn outcome(k: &mut AnimusKernel, intent_id: &str, committed: bool) {
     let status = if committed { IntentStatus::Committed } else { IntentStatus::Failed };
-    k.apply_outcome(ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: k.tick(), effects: Value::Null, event_refs: vec![], reason_code: if committed { "OK" } else { "REFUSED" }.into() })
+    let out = ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("outcome:{intent_id}"), status, completion_tick: k.tick(), effects: Value::Null, event_refs: vec![], reason_code: if committed { "OK" } else { "REFUSED" }.into() }
+        .with_consumed_resources(BTreeMap::from([("effort".to_string(), 1)]))
         .unwrap();
+    k.apply_outcome(out).unwrap();
 }
 
 /// The fixture's handed-over intent committed, reported by the executor that took it, under its own name and epoch
@@ -785,6 +787,11 @@ fn a_damaged_record_anywhere_is_refused_with_the_kernel_unchanged() {
         ("an applied outcome hash names no applied outcome", Box::new(|b| {
             let Value::Map(m) = at(b, "applied_outcome_hashes") else { panic!() };
             m.insert("outcome:orphan".into(), "deadbeef".into());
+        })),
+        ("a consumed resource amount is negative", Box::new(|b| {
+            let Value::Map(m) = at(b, "outcome_consumed_resources") else { panic!() };
+            let key = m.keys().next().unwrap().clone();
+            m.insert(key, Value::map([("effort", (-2).into())]));
         })),
         ("a cancelled token is text", Box::new(|b| *at(b, "cancelled_tokens/0") = "x".into())),
         ("a request names a profile the kernel does not know", Box::new(|b| *at(b, "life/requests/agent:3/profile") = "ghostly".into())),

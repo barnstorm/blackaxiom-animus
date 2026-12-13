@@ -541,6 +541,7 @@ struct CycleState {
     observation_proposals: Vec<ActionIntent>,
     cancel_requests: BTreeMap<String, String>,
     applied_outcomes: BTreeMap<String, Option<String>>,
+    outcome_consumed_resources: BTreeMap<String, BTreeMap<String, i64>>,
     handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     observation_queue: VecDeque<Observation>,
@@ -589,7 +590,7 @@ macro_rules! cycle_fields {
         $apply!($source, $target:
             tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
             intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
-            observation_proposals, cancel_requests, applied_outcomes, handed_over, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
+            observation_proposals, cancel_requests, applied_outcomes, outcome_consumed_resources, handed_over, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
             contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
@@ -691,6 +692,7 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("observation_proposals", "snapshot:/observation_proposals"),
     ("cancel_requests", "snapshot:/cancel_requests"),
     ("applied_outcomes", "snapshot:/applied_outcomes"),
+    ("outcome_consumed_resources", "snapshot:/outcome_consumed_resources"),
     ("handed_over", "snapshot:/handed_over"),
     ("journal_closed", "snapshot:/journal_closed"),
     ("observation_queue", "snapshot:/observation_queue"),
@@ -833,6 +835,8 @@ pub struct AnimusKernel {
     /// Deduplication map of applied terminal outcome IDs to their canonical payload hashes (`None` only for legacy
     /// snapshots written before hashes were persisted; V-009, NEXUS §9, I-12; BA-CAR-002 INT-02.T2).
     applied_outcomes: BTreeMap<String, Option<String>>,
+    /// Authoritative consumed resources reported on terminal intent outcomes (spec §11.2, tw 409), keyed by intent_id.
+    outcome_consumed_resources: BTreeMap<String, BTreeMap<String, i64>>,
     /// The open intents a hand-over moved to a new lease (`hand_off`), until the journal lets them go: an outcome for
     /// one must name the executor that reports it and its epoch (`apply_outcome_from`), since one that names nobody
     /// may be the fenced executor's (spec 12.2: "Reject stale executor commands with an old epoch"; I-14). Saved in
@@ -997,6 +1001,7 @@ impl AnimusKernel {
             observation_proposals: Vec::new(),
             cancel_requests: BTreeMap::new(),
             applied_outcomes: BTreeMap::new(),
+            outcome_consumed_resources: BTreeMap::new(),
             handed_over: BTreeSet::new(),
             journal_closed: BTreeMap::new(),
             observation_queue: VecDeque::new(),
@@ -3180,6 +3185,7 @@ impl AnimusKernel {
             }
             self.intents.remove(&id);
             self.applied_outcomes.remove(&outcome_id);
+            self.outcome_consumed_resources.remove(&id);
             self.handed_over.remove(&id);
             self.nexus_receipts.remove(&id);
             self.intent_steps.remove(&id);
@@ -5515,6 +5521,11 @@ impl AnimusKernel {
         Ok(None)
     }
 
+    /// Authoritative consumed resources recorded on the terminal outcome of `intent_id` (spec §11.2, tw 409).
+    pub fn consumed_resources_for(&self, intent_id: &str) -> Option<&BTreeMap<String, i64>> {
+        self.outcome_consumed_resources.get(intent_id)
+    }
+
     pub fn apply_outcome(&mut self, outcome: ActionOutcome) -> Result<bool> {
         if let Some(dup) = self.check_applied_outcome(&outcome)? {
             return Ok(dup);
@@ -5640,12 +5651,17 @@ impl AnimusKernel {
         if let Some(dup) = self.check_applied_outcome(&outcome)? {
             return Ok(dup);
         }
+        // Validate explicit consumed_resources before mutating any state (spec §11.2, tw 409).
+        let consumed = outcome.consumed_resources()?;
         // An outcome for an intent the journal does not hold (one never issued, or one closed and removed under
         // the retention rule) is refused, and leaves no record of itself behind.
         if !self.intents.contains_key(&outcome.intent_id) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)));
         }
         self.applied_outcomes.insert(outcome.outcome_id.clone(), Some(outcome.payload_hash()));
+        if !consumed.is_empty() {
+            self.outcome_consumed_resources.insert(outcome.intent_id.clone(), consumed);
+        }
         let intent = self
             .intents
             .get_mut(&outcome.intent_id)
@@ -6016,6 +6032,17 @@ impl AnimusKernel {
             if !outcome_hashes.is_empty() {
                 m.insert("applied_outcome_hashes".into(), Value::Map(outcome_hashes));
             }
+            if !self.outcome_consumed_resources.is_empty() {
+                m.insert(
+                    "outcome_consumed_resources".into(),
+                    Value::Map(
+                        self.outcome_consumed_resources
+                            .iter()
+                            .map(|(id, res)| (id.clone(), Value::Map(res.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())))
+                            .collect(),
+                    ),
+                );
+            }
             // Proposals an Observation deployment emitted and the host has not taken (V-003): written when there are any.
             if !self.observation_proposals.is_empty() {
                 m.insert("observation_proposals".into(), Value::List(self.observation_proposals.iter().map(ActionIntent::to_value).collect()));
@@ -6369,6 +6396,7 @@ struct Restored {
     /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
     provider_cursors: Option<BTreeMap<String, u64>>,
     applied_outcomes: BTreeMap<String, Option<String>>,
+    outcome_consumed_resources: BTreeMap<String, BTreeMap<String, i64>>,
     handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
@@ -6482,6 +6510,15 @@ impl Restored {
                     NexusError::new(ErrorCode::InvalidSchema, format!("applied_outcome_hashes names unknown applied outcome {id}"))
                 })?;
                 *slot = Some(hash.to_string());
+            }
+        }
+        let mut outcome_consumed_resources = BTreeMap::new();
+        if let Some(cr_map) = body.get("outcome_consumed_resources") {
+            let map = cr_map
+                .as_map()
+                .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "outcome_consumed_resources must be a map"))?;
+            for (intent_id, res_v) in map {
+                outcome_consumed_resources.insert(intent_id.clone(), crate::types::parse_consumed_resources(res_v)?);
             }
         }
         let provider_cursors = st
@@ -6737,6 +6774,7 @@ impl Restored {
             intents,
             provider_cursors,
             applied_outcomes,
+            outcome_consumed_resources,
             handed_over,
             journal_closed,
             provisional_tx,
@@ -6784,6 +6822,7 @@ impl Restored {
             intents,
             provider_cursors,
             applied_outcomes,
+            outcome_consumed_resources,
             handed_over,
             journal_closed,
             provisional_tx,
@@ -6850,6 +6889,7 @@ impl Restored {
         k.next_sched_token = next_sched_token;
         k.next_activity_seq = next_activity_seq;
         k.applied_outcomes = applied_outcomes;
+        k.outcome_consumed_resources = outcome_consumed_resources;
         k.handed_over = handed_over;
         k.journal_closed = journal_closed;
         if let Some(cursors) = provider_cursors {

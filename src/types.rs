@@ -314,6 +314,32 @@ impl ActionIntent {
     }
 }
 
+/// Internal carrier key inside `ActionOutcome::effects` that preserves source compatibility with external
+/// struct literals while exposing explicit top-level `"consumed_resources"` on the wire, in `payload_hash`,
+/// and in kernel accounting (ANIMUS SPECIFICATION.md §11.2; tw 409).
+pub const CONSUMED_RESOURCES_CARRIER_KEY: &str = "$animus.consumed_resources";
+const WRAPPED_EFFECTS_CARRIER_KEY: &str = "$animus.effects";
+
+pub fn parse_consumed_resources(v: &Value) -> Result<BTreeMap<String, i64>> {
+    let m = v
+        .as_map()
+        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "consumed_resources must be a map of resource name to non-negative integer"))?;
+    let mut out = BTreeMap::new();
+    for (k, val) in m {
+        if k.trim().is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "consumed_resources keys must be non-empty"));
+        }
+        let n = val
+            .as_int()
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("consumed_resources[{k}] must be an integer")))?;
+        if n < 0 {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("consumed_resources[{k}] must not be negative")));
+        }
+        out.insert(k.clone(), n);
+    }
+    Ok(out)
+}
+
 /// Authoritative terminal outcome delivered back to the kernel (spec 11.2, V-009).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionOutcome {
@@ -327,11 +353,64 @@ pub struct ActionOutcome {
 }
 
 impl ActionOutcome {
+    /// Attaches explicit `consumed_resources` accounting to this outcome (spec §11.2, tw 409).
+    /// Validates that every resource name is non-empty and every amount is non-negative.
+    pub fn with_consumed_resources(mut self, resources: BTreeMap<String, i64>) -> Result<Self> {
+        for (k, v) in &resources {
+            if k.trim().is_empty() {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "consumed_resources keys must be non-empty"));
+            }
+            if *v < 0 {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, format!("consumed_resources[{k}] must not be negative")));
+            }
+        }
+        let cr_val = Value::Map(resources.into_iter().map(|(k, v)| (k, Value::Int(v))).collect());
+        match &mut self.effects {
+            Value::Map(m) => {
+                m.insert(CONSUMED_RESOURCES_CARRIER_KEY.into(), cr_val);
+            }
+            other => {
+                let prev = std::mem::replace(other, Value::Null);
+                let mut m = BTreeMap::new();
+                if prev != Value::Null {
+                    m.insert(WRAPPED_EFFECTS_CARRIER_KEY.into(), prev);
+                }
+                m.insert(CONSUMED_RESOURCES_CARRIER_KEY.into(), cr_val);
+                self.effects = Value::Map(m);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Reads and validates explicit `consumed_resources` attached to this outcome (spec §11.2, tw 409).
+    pub fn consumed_resources(&self) -> Result<BTreeMap<String, i64>> {
+        match self.effects.get(CONSUMED_RESOURCES_CARRIER_KEY) {
+            None | Some(Value::Null) => Ok(BTreeMap::new()),
+            Some(v) => parse_consumed_resources(v),
+        }
+    }
+
+    /// Returns the actual effects payload without the internal `consumed_resources` carrier.
+    pub fn actual_effects(&self) -> Value {
+        match &self.effects {
+            Value::Map(m) if m.contains_key(CONSUMED_RESOURCES_CARRIER_KEY) => {
+                if let Some(wrapped) = m.get(WRAPPED_EFFECTS_CARRIER_KEY) {
+                    wrapped.clone()
+                } else {
+                    let mut cleaned = m.clone();
+                    cleaned.remove(CONSUMED_RESOURCES_CARRIER_KEY);
+                    if cleaned.is_empty() { Value::Null } else { Value::Map(cleaned) }
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
     /// Canonical SHA-256 hash of the outcome's semantic payload (NEXUS §9, I-12; BA-CAR-002 INT-02.T2):
-    /// covers `intent_id`, `status`, `effects`, `event_refs`, and `reason_code`. `outcome_id` and `completion_tick`
-    /// are excluded (mirroring `nexus::Intent::payload_hash` excluding `operation_id` and `effective_tick`) so a
-    /// redelivery at a later tick stays idempotent while any conflicting semantic payload under the same `outcome_id`
-    /// is refused with `DuplicateConflict`.
+    /// covers `intent_id`, `status`, `effects`, `consumed_resources`, `event_refs`, and `reason_code`.
+    /// `outcome_id` and `completion_tick` are excluded (mirroring `nexus::Intent::payload_hash` excluding
+    /// `operation_id` and `effective_tick`) so a redelivery at a later tick stays idempotent while any
+    /// conflicting semantic payload under the same `outcome_id` is refused with `DuplicateConflict`.
     pub fn payload_hash(&self) -> String {
         let mut v = self.to_value();
         if let Value::Map(m) = &mut v {
@@ -343,17 +422,25 @@ impl ActionOutcome {
 
     /// The outcome as a message carries it (spec 11.2: "A terminal outcome must include the intent identifier,
     /// status, completion tick, actual effects or committed event references, consumed resources, and reason
-    /// code"). What an executor consumed is among the effects it reports.
+    /// code").
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("intent_id", self.intent_id.as_str().into()),
             ("outcome_id", self.outcome_id.as_str().into()),
             ("status", self.status.as_str().into()),
             ("completion_tick", self.completion_tick.into()),
-            ("effects", self.effects.clone()),
+            ("effects", self.actual_effects()),
             ("event_refs", Value::List(self.event_refs.iter().map(|s| s.as_str().into()).collect())),
             ("reason_code", self.reason_code.as_str().into()),
-        ])
+        ]);
+        if let Ok(cr) = self.consumed_resources() {
+            if !cr.is_empty() {
+                if let Value::Map(m) = &mut v {
+                    m.insert("consumed_resources".into(), Value::Map(cr.into_iter().map(|(k, n)| (k, Value::Int(n))).collect()));
+                }
+            }
+        }
+        v
     }
 
     /// The outcome as an executor reports it: the message with the executor that reports it and the execution epoch
@@ -393,7 +480,7 @@ impl ActionOutcome {
         } else {
             (v.get("completion_tick").and_then(Value::as_int).unwrap_or(0), v.get("reason_code").and_then(Value::as_str).unwrap_or("").to_string())
         };
-        Ok(ActionOutcome {
+        let mut outcome = ActionOutcome {
             intent_id: req_str(v, "intent_id")?,
             outcome_id: req_str(v, "outcome_id")?,
             status,
@@ -401,6 +488,15 @@ impl ActionOutcome {
             effects: v.get("effects").cloned().unwrap_or(Value::Null),
             event_refs: v.get("event_refs").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             reason_code,
-        })
+        };
+        if let Some(cr) = v.get("consumed_resources") {
+            if !matches!(cr, Value::Null) {
+                let parsed = parse_consumed_resources(cr)?;
+                if !parsed.is_empty() {
+                    outcome = outcome.with_consumed_resources(parsed)?;
+                }
+            }
+        }
+        Ok(outcome)
     }
 }
