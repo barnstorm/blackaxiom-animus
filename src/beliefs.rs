@@ -311,10 +311,25 @@ impl BeliefStore {
         for r in rules {
             let mut min_conf = 1000i64;
             let mut ok = true;
+            let mut premise_events: Vec<String> = Vec::new();
             for (subj, pred, expected) in &r.premises {
                 match self.beliefs.get(&(subj.clone(), pred.clone())) {
                     Some(b) if &b.value == expected => {
                         min_conf = min_conf.min(b.confidence);
+                        for key in ["event", "event_id"] {
+                            if let Some(id) = b.evidence.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                if !premise_events.iter().any(|e| e == id) {
+                                    premise_events.push(id.to_string());
+                                }
+                            }
+                        }
+                        if let Some(list) = b.evidence.get("cause_events").and_then(Value::as_list) {
+                            for id in list.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+                                if !premise_events.iter().any(|e| e == id) {
+                                    premise_events.push(id.to_string());
+                                }
+                            }
+                        }
                     }
                     _ => {
                         ok = false;
@@ -340,6 +355,10 @@ impl BeliefStore {
                 }
                 None => {
                     fired.push(r);
+                    let mut evidence = BTreeMap::from([("inferred_by".to_string(), Value::from(prov.as_str()))]);
+                    if !premise_events.is_empty() {
+                        evidence.insert("cause_events".into(), Value::List(premise_events.into_iter().map(Value::from).collect()));
+                    }
                     self.beliefs.insert(
                         key,
                         Belief {
@@ -347,7 +366,7 @@ impl BeliefStore {
                             predicate: r.output_predicate.clone(),
                             value: r.output_value.clone(),
                             confidence: derived_conf,
-                            evidence: Value::map([("inferred_by", prov.as_str().into())]),
+                            evidence: Value::Map(evidence),
                             sources: BTreeSet::from([prov]),
                             updated_tick: tick,
                             expiry_tick: None,

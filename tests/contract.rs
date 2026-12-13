@@ -1054,5 +1054,206 @@ fn nx_r01_t1_provider_passes_full_nexus_conformance_including_observer_cancel_ch
     );
 }
 
+/// BA-CAR-002 NX-R01.T3 ("Each committed event and result retains required causal and correlation references across
+/// parts"); NEXUS §10 ("Each event shall identify its source journal, sequence, event ID, effective tick, schema,
+/// visibility, correlation ID, and causal references ... Use causal references, not a fabricated global sequence, to
+/// connect them. Reject unverified cause references and cycles"), §20. Proves `AnimusKernel::read_events` populates
+/// `cause_event_ids` across world projections, observation-driven goal selection and planning, outcome cooldowns,
+/// narrative requests, and `Provider::submit` commands, preserves them across snapshots, and rejects cyclic/forward
+/// or malformed causal references on restore.
+#[test]
+fn nx_r01_t3_committed_decision_journal_events_retain_causal_event_ids_across_parts_and_restore() {
+    use animus::beliefs::{InferenceRule, PerceptionRecipients, PerceptionRule, PerceptionSource};
+    use animus::motivation::{AgentActionDef, GoalDef};
+    use animus::types::AgentRecord;
+    use animus::GoapState;
+    use std::collections::BTreeMap;
+
+    let mut k = running_kernel("causal");
+    let mut alice = AgentRecord::new("agent:alice", "scout");
+    alice.world_entity = Some(nexus::RecordRef::new("tiny:world", "person", "alice").unwrap());
+    k.create_agent(alice).unwrap();
+
+    // Perception rule turning a world alert into a belief, plus an inference rule deriving a second belief.
+    k.perception_rules.push(PerceptionRule {
+        id: "perception:alert".into(),
+        event_type: "world:alert".into(),
+        subject: PerceptionSource::Payload("site".into()),
+        predicate: PerceptionSource::Literal("alert".into()),
+        value: PerceptionSource::Literal(true.into()),
+        confidence: 1000,
+        confidence_from: None,
+        recipients: PerceptionRecipients::Visible,
+        expires_after: None,
+        evidence_fields: vec![],
+    });
+    k.inference_rules.push(InferenceRule {
+        id: "infer:urgent".into(),
+        premises: vec![("site:gate".into(), "alert".into(), true.into())],
+        output_subject: "site:gate".into(),
+        output_predicate: "needs_scout".into(),
+        output_value: true.into(),
+        confidence_factor: 1000,
+    });
+    k.goals.push(GoalDef {
+        id: "goal:respond".into(),
+        priority_class: 5,
+        urgency: 100,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: GoapState::from([("site:gate.checked".into(), true.into())]),
+        min_commitment_ticks: 0,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: GoapState::from([("site:gate.needs_scout".into(), true.into())]),
+        terms: vec![],
+    });
+    k.actions.push(AgentActionDef {
+        id: "action:check_gate".into(),
+        preconditions: GoapState::from([("site:gate.needs_scout".into(), true.into())]),
+        predicted_effects: GoapState::from([("site:gate.checked".into(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::from(["scout".into()]),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    });
+
+    // 1. World projections carry their originating world event_id in cause_event_ids.
+    let ev = |seq: u64, etype: &str, subjects: Vec<&str>, payload: Value| Event {
+        event_id: format!("world:ev:{seq}"),
+        source: "tiny:world".into(),
+        sequence: seq,
+        tick: 1,
+        event_type: etype.into(),
+        actor_id: None,
+        subject_ids: subjects.into_iter().map(str::to_string).collect(),
+        payload,
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: PUBLIC_POLICY.into(),
+        schema_version: 1,
+    };
+    let world_events = vec![
+        ev(1, "individual.arrived", vec!["person:alice"], Value::map([("individual", "person:alice".into()), ("place", "place:hall".into())])),
+        ev(2, "relationship.dimension_changed", vec!["person:alice", "person:bob"], Value::map([("dimension", "trust".into()), ("value", 600.into())])),
+        ev(3, "membership.started", vec!["guild:watch", "person:alice"], Value::map([])),
+        ev(4, "authority.granted", vec!["person:alice"], Value::map([("action", "scout".into()), ("effect", "allow".into())])),
+        ev(5, "belief.updated", vec!["person:alice", "weather"], Value::map([("holder", "person:alice".into()), ("subject", "weather".into()), ("predicate", "clear".into()), ("value", true.into()), ("confidence", 900.into())])),
+        ev(6, "goal.set", vec!["person:alice"], Value::map([("individual", "person:alice".into()), ("name", "goal:unknown_demo".into())])),
+        ev(7, "world:alert", vec!["site:gate"], Value::map([("site", "site:gate".into())])),
+    ];
+    DecisionCollector::observe_events(&mut k, &world_events).unwrap();
+
+    // 2. Step to evaluate observation -> inference -> goal.selected -> plan.generated -> intent dispatch.
+    k.step(1, 100).unwrap();
+    let dispatched = k.take_dispatched();
+    assert_eq!(dispatched.len(), 1);
+    let intent_id = dispatched[0].intent_id.clone();
+
+    // 3. Failed world receipt causes action.cooldown citing the committed world event_refs.
+    let mut fail_receipt = Receipt::new(&intent_id, Status::Failed);
+    fail_receipt.code = Some(ErrorCode::PreconditionFailed);
+    fail_receipt.event_refs = vec!["world:ev:8".into()];
+    DecisionCollector::apply_outcome(&mut k, &fail_receipt).unwrap();
+
+    // 4. Narrative request carries its causation_refs onto the narrative.request journal event.
+    let nreq = nexus::NarrativeRequest {
+        request_id: "req:causal:1".into(),
+        class: nexus::InterventionClass::RequestMotivation,
+        graph_id: "graph:watch".into(),
+        occurrence_id: "occ:1".into(),
+        role_id: Some("scout".into()),
+        actor_id: Some("agent:alice".into()),
+        action_type: "action:check_gate".into(),
+        parameters: Value::Map(BTreeMap::new()),
+        expiry_tick: Some(10),
+        correlation_id: "corr:watch:1".into(),
+    }
+    .with_causation(vec!["world:ev:9".into(), "coord:ev:1".into()]);
+    let _ = DecisionCollector::narrative_request(&mut k, &nreq).unwrap();
+
+    // 5. Provider::submit carries Intent causation_refs onto agent.created.
+    let create = Intent {
+        operation_id: "op:promote:bob".into(),
+        issuer_id: "host:test".into(),
+        actor_ref: None,
+        action_type: animus::vocabulary::message::AGENT_CREATE.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([("agent_id", "agent:bob".into()), ("archetype", "scout".into())]),
+    }
+    .with_causation(vec!["world:ev:10".into()]);
+    assert_eq!(Provider::submit(&mut k, &create).unwrap().status, Status::Completed);
+
+    let obs = Observer::unrestricted("inspector");
+    let page = Provider::read_events(&k, nexus::journal::DECISION, 0, None, &nexus::EventFilter::any(), &obs, 500).unwrap();
+    let find = |etype: &str| page.events.iter().find(|e| e.event_type == etype).unwrap_or_else(|| panic!("missing {etype} in {:?}", page.events.iter().map(|e| &e.event_type).collect::<Vec<_>>()));
+
+    assert_eq!(find("location.projected").cause_event_ids, vec!["world:ev:1".to_string()]);
+    assert_eq!(find("relationship.summarized").cause_event_ids, vec!["world:ev:2".to_string()]);
+    assert_eq!(find("membership.projected").cause_event_ids, vec!["world:ev:3".to_string()]);
+    assert_eq!(find("capability.projected").cause_event_ids, vec!["world:ev:4".to_string()]);
+    assert_eq!(find("belief.projected").cause_event_ids, vec!["world:ev:5".to_string()]);
+    assert_eq!(find("goal.unknown").cause_event_ids, vec!["world:ev:6".to_string()]);
+
+    let goal_ev = find("goal.selected");
+    assert!(goal_ev.cause_event_ids.contains(&"world:ev:7".to_string()), "goal.selected must cite triggering world event: {:?}", goal_ev.cause_event_ids);
+    let plan_ev = find("plan.generated");
+    assert!(plan_ev.cause_event_ids.contains(&goal_ev.event_id), "plan.generated must cite goal.selected ({}): {:?}", goal_ev.event_id, plan_ev.cause_event_ids);
+    assert!(plan_ev.cause_event_ids.contains(&"world:ev:7".to_string()), "plan.generated must cite dependency world event: {:?}", plan_ev.cause_event_ids);
+
+    let intent_causes = k.intent_cause_event_ids(&intent_id);
+    assert!(intent_causes.contains(&plan_ev.event_id) && intent_causes.contains(&"world:ev:7".to_string()), "intent causes: {intent_causes:?}");
+
+    let cooldown_ev = find("action.cooldown");
+    assert!(cooldown_ev.cause_event_ids.contains(&"world:ev:8".to_string()), "action.cooldown must cite outcome event_refs: {:?}", cooldown_ev.cause_event_ids);
+
+    let nar_ev = find("narrative.request");
+    assert_eq!(nar_ev.cause_event_ids, vec!["world:ev:9".to_string(), "coord:ev:1".to_string()]);
+
+    let created_ev = find("agent.created");
+    assert_eq!(created_ev.cause_event_ids, vec!["world:ev:10".to_string()]);
+
+    // Acyclicity: no decision-journal event cites itself or a later decision-journal sequence.
+    for e in &page.events {
+        for c in &e.cause_event_ids {
+            if let Some(n) = c.strip_prefix("animus:ev:").and_then(|s| s.parse::<u64>().ok()) {
+                assert!(n < e.sequence, "event {} cites non-prior decision event {}", e.event_id, c);
+            }
+        }
+    }
+
+    // Snapshot persistence preserves cause_event_ids identically across restore.
+    let snap = k.export_snapshot();
+    let mut restored = running_kernel("causal");
+    restored.restore_snapshot(&snap).unwrap();
+    let r_page = Provider::read_events(&restored, nexus::journal::DECISION, 0, None, &nexus::EventFilter::any(), &obs, 500).unwrap();
+    assert_eq!(r_page.events, page.events, "cause_event_ids survive snapshot/restore unchanged");
+
+    // A tampered snapshot introducing a self-cycle or forward decision-journal cause reference is refused atomically.
+    let mut bad_body = snap.get("body").cloned().unwrap();
+    if let Value::Map(m) = &mut bad_body {
+        if let Some(Value::Map(j)) = m.get_mut("journal") {
+            if let Some(Value::List(evs)) = j.get_mut("events") {
+                if let Some(Value::Map(first)) = evs.get_mut(0) {
+                    first.insert("cause_event_ids".into(), Value::List(vec!["animus:ev:1".into()]));
+                }
+            }
+        }
+    }
+    let bad_snap = Value::map([("checksum", nexus::json::hash(&bad_body).into()), ("body", bad_body)]);
+    let before = restored.state_hash();
+    assert_eq!(restored.restore_snapshot(&bad_snap).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(restored.state_hash(), before);
+}
+
+
 
 

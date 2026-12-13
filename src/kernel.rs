@@ -222,6 +222,9 @@ pub struct KernelEvent {
     /// terms and input references"): the selected goal's utility, each term with its contribution (`unknown` when its
     /// input was), and each belief the evaluation read, cited with its sources and evidence. `Null` for other events.
     pub detail: Value,
+    /// Causal event identifiers (world events, coordinator/narrative causes, or earlier `animus:ev:<n>` decision
+    /// events) that led to this event (NEXUS §10; BA-CAR-002 NX-R01.T3). Serialized when non-empty.
+    pub cause_event_ids: Vec<String>,
 }
 
 impl KernelEvent {
@@ -248,6 +251,9 @@ impl KernelEvent {
         if self.detail != Value::Null {
             m.insert("detail".into(), self.detail.clone());
         }
+        if !self.cause_event_ids.is_empty() {
+            m.insert("cause_event_ids".into(), Value::List(self.cause_event_ids.iter().map(|c| c.as_str().into()).collect()));
+        }
         Value::Map(m)
     }
 
@@ -261,6 +267,19 @@ impl KernelEvent {
             None => None,
             Some(p) => Some(p.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a journal event's provider is a name"))?.to_string()),
         };
+        let cause_event_ids = match v.get("cause_event_ids") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a journal event's cause_event_ids must hold non-empty text"))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "a journal event's cause_event_ids must be a list")),
+        };
         Ok(KernelEvent {
             tick: req_int(v, "tick")?,
             instance_id: req_str(v, "instance_id")?,
@@ -271,7 +290,46 @@ impl KernelEvent {
             provider,
             work,
             detail: v.get("detail").cloned().unwrap_or(Value::Null),
+            cause_event_ids,
         })
+    }
+}
+
+/// Extracts deduplicated causal event identifiers from an observation/belief `evidence` value.
+fn collect_evidence_events(evidence: &Value, out: &mut Vec<String>) {
+    for key in ["event", "event_id"] {
+        if let Some(id) = evidence.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|e| e == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if let Some(list) = evidence.get("cause_events").and_then(Value::as_list) {
+        for id in list.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|e| e == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+}
+
+/// Extracts causal event identifiers from cited belief entries (`UtilityBreakdown::beliefs` or `intent_basis`).
+fn collect_cited_belief_events(cited: &[Value], out: &mut Vec<String>) {
+    for b in cited {
+        if let Some(ev) = b.get("evidence") {
+            collect_evidence_events(ev, out);
+        }
+    }
+}
+
+/// Extracts causal event identifiers from the beliefs matching `keys` (`subject.predicate`) in `bs`.
+fn collect_belief_key_events<'a>(bs: &BeliefStore, keys: impl IntoIterator<Item = &'a str>, out: &mut Vec<String>) {
+    for key in keys {
+        if let Some((subject, predicate)) = crate::content::split_fact(key) {
+            if let Some(b) = bs.beliefs.get(&(subject.to_string(), predicate.to_string())) {
+                collect_evidence_events(&b.evidence, out);
+            }
+        }
     }
 }
 
@@ -1315,7 +1373,7 @@ impl AnimusKernel {
             prop.commitment_id = Some(cid.clone());
             prop.reservation_refs.clear();
         }
-        self.record_event(&p.proposer_id, event::PROPOSAL_COMMITTED, &cid, proposal_id);
+        self.record_caused_event(&p.proposer_id, event::PROPOSAL_COMMITTED, &cid, proposal_id, event_refs.to_vec());
     }
 
     /// Ends an open proposal as rejected or expired: what it reserved is released, and the event says who or what
@@ -2281,6 +2339,12 @@ impl AnimusKernel {
                 }
                 let named = profile.as_ref().map(|_| goal_provider.as_str());
                 self.record_stage_event(&cid, event::GOAL_SELECTED, &goal.id, goal_reason, named, None);
+                let mut causes = Vec::new();
+                if let Some(b) = breakdowns.iter().find(|b| b.goal_id == goal.id) {
+                    collect_cited_belief_events(&b.beliefs, &mut causes);
+                }
+                collect_belief_key_events(&bs, goal.eligibility.keys().map(String::as_str), &mut causes);
+                self.attach_causes_to_last_event(causes);
             }
 
             let needs_plan = self.plans.get(&cid).map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete())
@@ -2366,9 +2430,16 @@ impl AnimusKernel {
                         c.shared_plan = tasks;
                         c.revision += 1;
                     }
+                    let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
                     self.plans.insert(cid.clone(), plan);
                     let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
+                    let mut causes = Vec::new();
+                    if let Some(goal_ev) = self.last_decision_event_id(&cid, event::GOAL_SELECTED, &goal.id) {
+                        causes.push(goal_ev);
+                    }
+                    collect_belief_key_events(&bs, deps.iter().map(String::as_str), &mut causes);
                     self.record_stage_event(&cid, event::PLAN_GENERATED, &goal.id, reason, named.as_deref(), None);
+                    self.attach_causes_to_last_event(causes);
                     self.note_goal_failure(&cid, &goal, Some("PLANNED"));
                 }
             }
@@ -2536,6 +2607,12 @@ impl AnimusKernel {
         self.record_stage_event(entity, event_type, correlation_id, reason_code, None, None);
     }
 
+    /// Records a kernel event carrying causal event identifiers (NEXUS §10; BA-CAR-002 NX-R01.T3).
+    pub fn record_caused_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str, cause_event_ids: Vec<String>) {
+        self.record_stage_event(entity, event_type, correlation_id, reason_code, None, None);
+        self.attach_causes_to_last_event(cause_event_ids);
+    }
+
     /// Records a kernel event (spec 19), naming the decision provider that answered the subject's stage and the work
     /// it spent when the subject resolved to a decision profile (addendum A12: "Expose ... selected provider and
     /// stage ... budget use"); with none, the event is as it always was.
@@ -2556,7 +2633,69 @@ impl AnimusKernel {
             provider: provider.map(str::to_string),
             work,
             detail: Value::Null,
+            cause_event_ids: Vec::new(),
         });
+    }
+
+    /// Attaches deduplicated, acyclic causal event identifiers to the event just recorded (NEXUS §10; NX-R01.T3).
+    /// Drops empty identifiers and any self/forward `animus:ev:<n>` reference (`n >= self.journal_seq`).
+    fn attach_causes_to_last_event(&mut self, causes: Vec<String>) {
+        let current_seq = self.journal_seq;
+        let Some(last) = self.event_log.back_mut() else { return };
+        for c in causes {
+            if c.is_empty() {
+                continue;
+            }
+            if let Some(n) = c.strip_prefix("animus:ev:").and_then(|s| s.parse::<u64>().ok()) {
+                if n >= current_seq {
+                    continue;
+                }
+            }
+            if !last.cause_event_ids.iter().any(|existing| existing == &c) {
+                last.cause_event_ids.push(c);
+            }
+        }
+    }
+
+    /// The `animus:ev:<seq>` identifier of the most recent kept decision-journal event matching
+    /// `(entity, event_type, correlation_id)`, if still retained in `event_log`.
+    fn last_decision_event_id(&self, entity: &str, event_type: &str, correlation_id: &str) -> Option<String> {
+        let first_kept = self.journal_seq.saturating_sub(self.event_log.len() as u64);
+        self.event_log
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.entity == entity && e.event_type == event_type && e.correlation_id == correlation_id)
+            .map(|(i, _)| format!("animus:ev:{}", first_kept + i as u64 + 1))
+    }
+
+    /// Causal event identifiers behind a dispatched intent (decision-journal `plan.generated` / `goal.selected`
+    /// events plus world event IDs recorded in the intent's basis beliefs; NEXUS §10; BA-CAR-002 NX-R01.T3).
+    pub fn intent_cause_event_ids(&self, intent_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let push = |out: &mut Vec<String>, id: String| {
+            if !id.is_empty() && !out.iter().any(|e| e == &id) {
+                out.push(id);
+            }
+        };
+        if let Some(basis) = self.intent_basis.get(intent_id) {
+            let agent = basis.get("agent").and_then(Value::as_str).unwrap_or_default();
+            let goal = basis.get("goal").and_then(Value::as_str).unwrap_or_default();
+            if !agent.is_empty() && !goal.is_empty() {
+                if let Some(ev) = self.last_decision_event_id(agent, event::PLAN_GENERATED, goal) {
+                    push(&mut out, ev);
+                }
+                if let Some(ev) = self.last_decision_event_id(agent, event::GOAL_SELECTED, goal) {
+                    push(&mut out, ev);
+                }
+            }
+            for key in ["goal_beliefs", "action_beliefs"] {
+                if let Some(list) = basis.get(key).and_then(Value::as_list) {
+                    collect_cited_belief_events(list, &mut out);
+                }
+            }
+        }
+        out
     }
 
     /// Attaches what a decision rested on to the event just recorded (`KernelEvent::detail`).
@@ -3100,6 +3239,14 @@ impl AnimusKernel {
         self.perception_rules
             .iter()
             .flat_map(|rule| rule.observe(&ev.event_type, &subject_of(ev), &ev.payload, &visible, now, pid))
+            .map(|mut obs| {
+                if !ev.event_id.is_empty() {
+                    if let Value::Map(m) = &mut obs.evidence {
+                        m.entry("event".into()).or_insert_with(|| ev.event_id.as_str().into());
+                    }
+                }
+                obs
+            })
             .collect()
     }
 
@@ -3214,7 +3361,7 @@ impl AnimusKernel {
             if let Some(a) = self.agents.get_mut(&id) {
                 a.location = Some(place.to_string());
             }
-            self.record_event(&id, event::LOCATION_PROJECTED, place, "COMMITTED");
+            self.record_caused_event(&id, event::LOCATION_PROJECTED, place, "COMMITTED", vec![ev.event_id.clone()]);
         }
     }
 
@@ -3242,7 +3389,7 @@ impl AnimusKernel {
             if let Some(bs) = self.beliefs.get_mut(&id) {
                 bs.relationships.insert(key.clone(), value);
             }
-            self.record_event(&id, event::RELATIONSHIP_SUMMARIZED, &key, "COMMITTED");
+            self.record_caused_event(&id, event::RELATIONSHIP_SUMMARIZED, &key, "COMMITTED", vec![ev.event_id.clone()]);
         }
     }
 
@@ -3273,7 +3420,7 @@ impl AnimusKernel {
                     a.memberships.remove(institution);
                 }
             }
-            self.record_event(&id, event::MEMBERSHIP_PROJECTED, institution, if joined { "STARTED" } else { "ENDED" });
+            self.record_caused_event(&id, event::MEMBERSHIP_PROJECTED, institution, if joined { "STARTED" } else { "ENDED" }, vec![ev.event_id.clone()]);
         }
     }
 
@@ -3309,7 +3456,7 @@ impl AnimusKernel {
                     a.capabilities.remove(&action);
                 }
             }
-            self.record_event(&id, event::CAPABILITY_PROJECTED, &action, reason);
+            self.record_caused_event(&id, event::CAPABILITY_PROJECTED, &action, reason, vec![ev.event_id.clone()]);
         }
         // A grant to a registered collective is the scope it may delegate (A5.2: the world authority validates the
         // issuer's rights). The grant's action is the scope.
@@ -3319,7 +3466,7 @@ impl AnimusKernel {
             } else {
                 c.granted_scopes.remove(&action);
             }
-            self.record_event(&subject, event::CAPABILITY_PROJECTED, &action, reason);
+            self.record_caused_event(&subject, event::CAPABILITY_PROJECTED, &action, reason, vec![ev.event_id.clone()]);
         }
     }
 
@@ -3368,7 +3515,7 @@ impl AnimusKernel {
         for id in written {
             let belief = Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources: sources.clone().unwrap_or_default(), updated_tick: tick, expiry_tick: None, inferred: false, evidence: Value::map([("event", ev.event_id.as_str().into())]) };
             let changed = self.write_belief(&id, belief, sources.clone());
-            self.record_event(&id, event::BELIEF_PROJECTED, &fact_key, if changed { "CHANGED" } else { "CONFIRMED" });
+            self.record_caused_event(&id, event::BELIEF_PROJECTED, &fact_key, if changed { "CHANGED" } else { "CONFIRMED" }, vec![ev.event_id.clone()]);
         }
     }
 
@@ -3439,7 +3586,7 @@ impl AnimusKernel {
             // The kernel cannot plan a goal it has no definition for (spec 9.2), so it does not adopt the name: the
             // world's record stands, and the actor's does not move.
             if !self.goals.iter().any(|g| g.id == name) {
-                self.record_event(&id, event::GOAL_UNKNOWN, &name, status);
+                self.record_caused_event(&id, event::GOAL_UNKNOWN, &name, status, vec![ev.event_id.clone()]);
                 return;
             }
             if let Some(a) = self.agents.get_mut(&id) {
@@ -3459,7 +3606,7 @@ impl AnimusKernel {
                 }
             }
             if !is_current {
-                self.record_event(&id, event::GOAL_PROJECTED, &name, status);
+                self.record_caused_event(&id, event::GOAL_PROJECTED, &name, status, vec![ev.event_id.clone()]);
                 return;
             }
         }
@@ -3471,7 +3618,7 @@ impl AnimusKernel {
         if let Some(a) = self.agents.get_mut(&id) {
             a.next_decision_tick = a.next_decision_tick.min(self.tick);
         }
-        self.record_event(&id, event::GOAL_PROJECTED, &name, status);
+        self.record_caused_event(&id, event::GOAL_PROJECTED, &name, status, vec![ev.event_id.clone()]);
     }
 
     /// Takes up where the world holds each of `agent_ids`: an actor with a world entity and no location of its
@@ -4639,6 +4786,14 @@ impl AnimusKernel {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
                     self.record_stage_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason, profile.as_ref().map(|_| goal_provider), None);
+                    let mut goal_causes = Vec::new();
+                    if let Some(b) = self.goal_choices.get(&aid).and_then(|all| all.iter().find(|b| b.goal_id == goal.id)) {
+                        collect_cited_belief_events(&b.beliefs, &mut goal_causes);
+                    }
+                    if let Some(bs) = self.beliefs.get(&aid) {
+                        collect_belief_key_events(bs, goal.eligibility.keys().map(String::as_str), &mut goal_causes);
+                    }
+                    self.attach_causes_to_last_event(goal_causes);
                     let detail = self.goal_choices.get(&aid).and_then(|all| all.iter().find(|b| b.goal_id == goal.id)).map(|b| {
                         Value::map([
                             ("utility", b.utility.into()),
@@ -4699,16 +4854,31 @@ impl AnimusKernel {
                                 let temporally_feasible = temporal.map_or(true, |tc| tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions)));
                                 match invalid {
                                     None if temporally_feasible => {
+                                        let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
+                                        let mut causes = Vec::new();
+                                        if let Some(goal_ev) = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id) {
+                                            causes.push(goal_ev);
+                                        }
+                                        if let Some(bs) = self.beliefs.get(&aid) {
+                                            collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
+                                        }
                                         self.plans.insert(aid.clone(), plan);
                                         let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
                                         self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                                        self.attach_causes_to_last_event(causes);
                                         self.note_goal_failure(&aid, &goal, Some("PLANNED"));
                                     }
                                     None => {
+                                        let causes: Vec<String> = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id).into_iter().collect();
                                         self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "DEADLINE_EXCEEDED", named, work);
+                                        self.attach_causes_to_last_event(causes);
                                         self.note_goal_failure(&aid, &goal, Some("DEADLINE_EXCEEDED"));
                                     }
-                                    Some(reason) => self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work),
+                                    Some(reason) => {
+                                        let causes: Vec<String> = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id).into_iter().collect();
+                                        self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work);
+                                        self.attach_causes_to_last_event(causes);
+                                    }
                                 }
                             }
                             // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
@@ -5416,7 +5586,7 @@ impl AnimusKernel {
                 let until = self.tick + ticks;
                 self.failure_cooldowns.insert((agent_id.clone(), step.clone()), until);
                 let reason = if outcome.status == IntentStatus::Failed { "FAILED" } else { "REJECTED" };
-                self.record_event(&agent_id, event::ACTION_COOLDOWN, &step, reason);
+                self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, &step, reason, outcome.event_refs.clone());
             }
         }
         if outcome.status == IntentStatus::Committed {
@@ -5466,7 +5636,7 @@ impl AnimusKernel {
                 }
             }
             for (subject, id, cause) in suspended {
-                self.record_event(&subject, event::ACTIVITY_SUSPENDED, &id, &cause);
+                self.record_caused_event(&subject, event::ACTIVITY_SUSPENDED, &id, &cause, outcome.event_refs.clone());
             }
         }
         Ok(true)
@@ -6378,7 +6548,23 @@ impl Restored {
                 if events.len() as u64 > head {
                     return Err(NexusError::new(ErrorCode::InvalidSchema, format!("the decision journal keeps {} events under head {head}", events.len())));
                 }
-                Some((head, events.iter().map(KernelEvent::from_value).collect::<Result<VecDeque<_>>>()?))
+                let parsed: VecDeque<KernelEvent> = events.iter().map(KernelEvent::from_value).collect::<Result<VecDeque<_>>>()?;
+                // Reject cyclic or forward causal references within this decision journal (NEXUS §10; NX-R01.T3).
+                let first_kept = head - parsed.len() as u64;
+                for (i, ev) in parsed.iter().enumerate() {
+                    let seq = first_kept + i as u64 + 1;
+                    for cause in &ev.cause_event_ids {
+                        if let Some(n) = cause.strip_prefix("animus:ev:").and_then(|s| s.parse::<u64>().ok()) {
+                            if n >= seq {
+                                return Err(NexusError::new(
+                                    ErrorCode::InvalidSchema,
+                                    format!("decision journal event animus:ev:{seq} has cyclic or forward cause {cause}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some((head, parsed))
             }
         };
         let decision_records = list_of(body, "decision_records").iter().map(DecisionRecord::from_value).collect::<Result<Vec<_>>>()?;
@@ -6786,7 +6972,7 @@ impl nexus::Provider for AnimusKernel {
                         }
                         Value::Map(payload)
                     },
-                    cause_event_ids: vec![],
+                    cause_event_ids: e.cause_event_ids.clone(),
                     correlation_id: Some(e.correlation_id.clone()),
                     visibility,
                     schema_version: 1,
@@ -6827,7 +7013,8 @@ impl nexus::Provider for AnimusKernel {
                     r.message = e.message;
                 }
                 Ok(()) => {
-                    self.record_event(&id, crate::vocabulary::message::AGENT_CREATED, &intent.operation_id, "created");
+                    let causes = intent.causation_refs().unwrap_or_default();
+                    self.record_caused_event(&id, crate::vocabulary::message::AGENT_CREATED, &intent.operation_id, "created", causes);
                     r.status = Status::Completed;
                     r.message = format!("agent {id} created");
                 }
@@ -7189,12 +7376,13 @@ impl nexus::DecisionCollector for AnimusKernel {
         let actor = req.actor_id.as_deref().unwrap_or_default();
         let agent_id = self.agents.values().find(|a| a.entity_id() == actor || a.agent_id == actor).map(|a| a.agent_id.clone());
         let entity = agent_id.clone().unwrap_or_else(|| actor.to_string());
+        let causes = req.causation_refs();
         let Some(point) = self.decision_point.as_mut() else {
-            self.record_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused");
+            self.record_caused_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused", causes);
             return Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() });
         };
         let Some(agent_id) = agent_id else {
-            self.record_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused");
+            self.record_caused_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused", causes);
             return Ok(InterventionDecision::Refuse { reason: "UNKNOWN_ACTOR".into() });
         };
         let request = DecisionRequest::Narrative { agent_id: agent_id.clone(), tick: self.tick, request: req.to_value() };
@@ -7202,7 +7390,7 @@ impl nexus::DecisionCollector for AnimusKernel {
             DecisionAnswer::Choose(_) => (InterventionDecision::Accept, "accepted"),
             DecisionAnswer::Decline => (InterventionDecision::Refuse { reason: "DECLINED".into() }, "declined"),
         };
-        self.record_event(&agent_id, event::NARRATIVE_REQUEST, &req.request_id, reason);
+        self.record_caused_event(&agent_id, event::NARRATIVE_REQUEST, &req.request_id, reason, causes);
         Ok(decision)
     }
 }
