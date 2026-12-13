@@ -470,6 +470,9 @@ fn an_assignment_does_not_draw_an_actor_off_its_held_goal() {
         let mut crew = CollectiveAgent::new("collective:crew");
         crew.members.insert("agent:g".into());
         crew.delegated_scopes.insert("*".into());
+        if compulsory {
+            crew.compulsory_scopes.insert("*".into());
+        }
         crew.autonomous = true;
         crew.priority_class = 9;
         crew.compulsory = compulsory;

@@ -468,6 +468,12 @@ pub struct CollectiveAgent {
     /// Scopes this collective is authorized to assign, as its registration declares them: the authority when no
     /// world owns capabilities (the host fills the world slot).
     pub delegated_scopes: BTreeSet<String>,
+    /// Scopes for which this collective has explicit declared compulsory assignment authority (A5.2: "A compulsory
+    /// assignment requires explicit domain authority"). Distinct from ordinary `delegated_scopes`: delegation
+    /// alone does not authorize compulsory assignments. When a world owns capabilities, the world grants
+    /// compulsory authority via `compulsory:<scope>` or `compulsory:*` in `granted_scopes` (or within a group
+    /// whose membership the world holds for the recipient).
+    pub compulsory_scopes: BTreeSet<String>,
     /// The scopes the world granted the collective, projected from the world's own authority events (`authority.granted`
     /// to the collective's subject id, `authority.revoked`). When a world owns capabilities, only these may be delegated
     /// (A5.2: "The registered group or world authority must validate the issuer's rights").
@@ -509,6 +515,7 @@ impl CollectiveAgent {
             subject_id: subject_id.into(),
             members: BTreeSet::new(),
             delegated_scopes: BTreeSet::new(),
+            compulsory_scopes: BTreeSet::new(),
             granted_scopes: BTreeSet::new(),
             collective_goals: Vec::new(),
             shared_plan_steps: Vec::new(),
@@ -534,6 +541,9 @@ impl CollectiveAgent {
         m.insert("subject_id".into(), self.subject_id.as_str().into());
         m.insert("members".into(), Value::List(self.members.iter().map(|s| s.as_str().into()).collect()));
         m.insert("delegated_scopes".into(), Value::List(self.delegated_scopes.iter().map(|s| s.as_str().into()).collect()));
+        if !self.compulsory_scopes.is_empty() {
+            m.insert("compulsory_scopes".into(), Value::List(self.compulsory_scopes.iter().map(|s| s.as_str().into()).collect()));
+        }
         // Written only when the world granted something, so a collective without grants keeps its snapshot as it was.
         if !self.granted_scopes.is_empty() {
             m.insert("granted_scopes".into(), Value::List(self.granted_scopes.iter().map(|s| s.as_str().into()).collect()));
@@ -584,6 +594,7 @@ impl CollectiveAgent {
             subject_id: v.get("subject_id")?.as_str()?.to_string(),
             members: names("members"),
             delegated_scopes: names("delegated_scopes"),
+            compulsory_scopes: names("compulsory_scopes"),
             granted_scopes: names("granted_scopes"),
             collective_goals: v.get("collective_goals").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             shared_plan_steps: v.get("shared_plan_steps").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),

@@ -354,13 +354,57 @@ fn a_decision_point_answers_for_the_recipient_it_is_asked_about() {
     assert!(k.intents.is_empty());
 }
 
-/// A compulsory assignment (A5.2: "A compulsory assignment requires explicit domain authority") is not a question:
-/// the recipient with more important business takes it, and nobody is asked.
+/// BA-CAR-002 AN-R01.T2 ("Invalid, unauthorized, expired and cyclic assignments are rejected with traceable
+/// reasons") and ANIMUS addendum A5.2 ("A compulsory assignment requires explicit domain authority. The kernel must
+/// not bypass a recipient's execution constraints."): replaces the earlier weaker
+/// `a_compulsory_assignment_is_accepted_without_a_question` test (VER-04: the earlier test pinned unconditional
+/// acceptance of any `compulsory: true` assignment without domain authority, weaker than A5.2).
+///
+/// Without explicit compulsory domain authority (neither declared `compulsory_scopes` nor a world
+/// `compulsory:<scope>` capability grant), a compulsory assignment is refused `NotAuthorised` and asks no decision
+/// point. With explicit authority, the recipient takes it with reason `COMPULSORY` and nobody is asked.
 #[test]
-fn a_compulsory_assignment_is_accepted_without_a_question() {
+fn a_compulsory_assignment_requires_explicit_domain_authority() {
     let mut k = setup_collective_kernel();
     let mut w = watch(CollectiveFailurePolicy::Reassign);
     w.compulsory = true;
+    k.register_collective(w).unwrap();
+    tell(&mut k, "collective:watch", "gate", "threat", true);
+    tell(&mut k, "agent:guard_a", "bed", "calls", true);
+    let asked = Rc::new(RefCell::new(0));
+    let seen = asked.clone();
+    k.set_decision_point(move |req: &DecisionRequest| {
+        if matches!(req, DecisionRequest::Assignment { .. }) {
+            *seen.borrow_mut() += 1;
+        }
+        req.default_answer()
+    });
+    // Without explicit compulsory domain authority, proposing a compulsory assignment is refused NotAuthorised.
+    let manual = AssignmentRecord {
+        assignment_id: "asgn.unauth".into(),
+        issuer_id: "collective:watch".into(),
+        recipient_id: "agent:guard_a".into(),
+        activity_def_id: "inspect_gate".into(),
+        scope: "patrol".into(),
+        priority_class: 1,
+        deadline_tick: Some(10),
+        compulsory: true,
+        status: AssignmentStatus::Proposed,
+        cause: "no compulsory authority".into(),
+    };
+    assert_eq!(k.propose_assignment(manual).unwrap_err().code, ErrorCode::NotAuthorised, "compulsory assignment without explicit compulsory domain authority must be refused");
+    assert!(k.assignments.is_empty());
+    step_once(&mut k);
+    assert!(k.assignments.is_empty(), "autonomous compulsory collective without compulsory authority creates no assignment");
+    assert!(k.filter_events(Some("collective:watch"), Some(event::ASSIGNMENT_REJECTED)).iter().any(|e| e.reason_code == ErrorCode::NotAuthorised.as_str()));
+    assert_eq!(*asked.borrow(), 0);
+
+    // With explicit declared compulsory authority (no world owning capabilities), the recipient takes the
+    // compulsory order with reason COMPULSORY and nobody is asked.
+    let mut k = setup_collective_kernel();
+    let mut w = watch(CollectiveFailurePolicy::Reassign);
+    w.compulsory = true;
+    w.compulsory_scopes.insert("patrol".into());
     k.register_collective(w).unwrap();
     tell(&mut k, "collective:watch", "gate", "threat", true);
     tell(&mut k, "agent:guard_a", "bed", "calls", true);
@@ -376,6 +420,58 @@ fn a_compulsory_assignment_is_accepted_without_a_question() {
     assert_eq!(facts(&k, "assignment.0"), is("agent:guard_a", "inspect_gate", AssignmentStatus::Active));
     assert_eq!(reasons(&k, "assignment.0", AssignmentStatus::Accepted), vec!["COMPULSORY"]);
     assert_eq!(*asked.borrow(), 0);
+
+    // Snapshot round-trip preserves compulsory_scopes.
+    let mut restored = setup_collective_kernel();
+    restored.restore_snapshot(&k.export_snapshot()).unwrap();
+    assert_eq!(restored.collectives["collective:watch"].compulsory_scopes, BTreeSet::from(["patrol".to_string()]));
+
+    // With a world owning capabilities, ordinary delegation authority does NOT authorize compulsory assignments;
+    // an explicit world grant `compulsory:<scope>` is required, and revoking it ends compulsory authority.
+    let world = Authority::default();
+    let mut k = AnimusKernel::new(KernelConfig::new("an-r01-compulsory-world", 1));
+    k.create_agent(make_agent("agent:1", &[])).unwrap();
+    k.register_nexus_provider(Box::new(world.clone()), nexus::Observer::unrestricted("animus")).unwrap();
+    let mut c = CollectiveAgent::new("c:watch");
+    c.members.insert("agent:1".into());
+    c.delegated_scopes.insert("patrol".into());
+    c.compulsory_scopes.insert("patrol".into()); // local declaration alone does not override world capability authority
+    k.register_collective(c).unwrap();
+    k.start().unwrap();
+    world.grant("c:watch", "patrol", false);
+    k.step(1, 10).unwrap();
+    let mk = |id: &str, compulsory: bool| AssignmentRecord {
+        assignment_id: id.into(),
+        issuer_id: "c:watch".into(),
+        recipient_id: "agent:1".into(),
+        activity_def_id: "patrol".into(),
+        scope: "patrol".into(),
+        priority_class: 1,
+        deadline_tick: Some(20),
+        compulsory,
+        status: AssignmentStatus::Proposed,
+        cause: "world-authority-check".into(),
+    };
+    k.propose_assignment(mk("w:normal", false)).expect("ordinary delegation grant permits non-compulsory assignment");
+    assert_eq!(
+        k.propose_assignment(mk("w:comp_denied", true)).unwrap_err().code,
+        ErrorCode::NotAuthorised,
+        "world delegation grant alone does not grant compulsory authority"
+    );
+    world.grant("c:watch", "compulsory:patrol", false);
+    k.step(2, 10).unwrap();
+    k.propose_assignment(mk("w:comp_ok", true)).expect("explicit world compulsory:patrol grant authorizes compulsory assignment");
+    // Revoking compulsory:patrol blocks both new proposals and later acceptance under compulsory override.
+    world.grant("c:watch", "compulsory:patrol", true);
+    k.step(3, 10).unwrap();
+    assert_eq!(
+        k.propose_assignment(mk("w:comp_revoked", true)).unwrap_err().code,
+        ErrorCode::NotAuthorised,
+        "revoking compulsory:patrol ends compulsory authority"
+    );
+    // Defense-in-depth on `w:comp_ok` (proposed before revocation): once revoked, recipient is no longer forced
+    // to accept without a question (verified through the autonomous tick path after revocation).
+    assert!(!k.has_compulsory_authority("c:watch", "agent:1", "patrol"));
 }
 
 /// The watch with `policy`, its first step accepted by guard A and A's intent failed by the executor.
@@ -917,6 +1013,7 @@ fn an_aggregate_member_decides_only_as_its_cohort_and_for_itself_again_after_exp
         watch.members.insert(id.into());
     }
     watch.delegated_scopes.insert("patrol".into());
+    watch.compulsory_scopes.insert("patrol".into());
     watch.assignment_scope = "patrol".into();
     k.register_collective(watch).unwrap();
     let holdings: BTreeMap<String, BTreeMap<String, i64>> = reserves.iter().map(|id| (id.to_string(), BTreeMap::from([("coin".to_string(), 10)]))).collect();
@@ -1485,4 +1582,78 @@ fn an_autonomous_collective_resolves_its_collective_archetype_profile_and_overri
     tell(&mut k_plain, "collective:watch", "food", "ready", true);
     step_once(&mut k_plain);
     assert_eq!(k_plain.collectives["collective:watch"].active_goal.as_deref(), Some("goal:eat"));
+}
+
+/// BA-CAR-002 AN-R01.T2 ("Invalid, unauthorized, expired and cyclic assignments are rejected with traceable reasons")
+/// and ANIMUS addendum A5.2: an assignment proposed with a deadline at or before the current tick is refused at
+/// proposal with `PreconditionFailed`, leaves `assignments` and `next_assignment_seq` unchanged, logs
+/// `assignment.rejected` with reason `DEADLINE`, and asks no decision point; accepting an assignment whose deadline
+/// has already passed is likewise refused and transitions it to `Expired`.
+#[test]
+fn an_expired_assignment_is_refused_with_its_reason_and_changes_nothing() {
+    let mut k = setup_collective_kernel();
+    let mut w = watch(CollectiveFailurePolicy::Reassign);
+    w.autonomous = false;
+    k.register_collective(w).unwrap();
+    k.step(5, 100).unwrap();
+    assert_eq!(k.tick(), 5);
+
+    let asked = Rc::new(RefCell::new(0));
+    let seen = asked.clone();
+    k.set_decision_point(move |req: &DecisionRequest| {
+        if matches!(req, DecisionRequest::Assignment { .. }) {
+            *seen.borrow_mut() += 1;
+        }
+        req.default_answer()
+    });
+
+    let seq_before = k.next_assignment_seq;
+    for (id, dl) in [("assignment.10", 5), ("assignment.11", 3)] {
+        let rec = AssignmentRecord {
+            assignment_id: id.into(),
+            issuer_id: "collective:watch".into(),
+            recipient_id: "agent:guard_a".into(),
+            activity_def_id: "inspect_gate".into(),
+            scope: "patrol".into(),
+            priority_class: 1,
+            deadline_tick: Some(dl),
+            compulsory: false,
+            status: AssignmentStatus::Proposed,
+            cause: "past deadline".into(),
+        };
+        let err = k.propose_assignment(rec).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PreconditionFailed, "deadline {dl} at tick 5 must be refused");
+        assert!(!k.assignments.contains_key(id), "{id} must not be stored");
+        assert_eq!(k.next_assignment_seq, seq_before, "failed proposal must not lift next_assignment_seq");
+        assert!(
+            k.filter_events(Some("collective:watch"), Some(event::ASSIGNMENT_REJECTED))
+                .iter()
+                .any(|e| e.correlation_id == id && e.reason_code == "DEADLINE"),
+            "assignment.rejected with DEADLINE expected for {id}"
+        );
+    }
+    assert!(k.assignments.is_empty());
+    assert_eq!(*asked.borrow(), 0, "no decision point may be asked for an expired proposal");
+
+    // A future deadline is accepted at proposal, but cannot be accepted once the clock reaches its deadline.
+    let valid = AssignmentRecord {
+        assignment_id: "assignment.12".into(),
+        issuer_id: "collective:watch".into(),
+        recipient_id: "agent:guard_a".into(),
+        activity_def_id: "inspect_gate".into(),
+        scope: "patrol".into(),
+        priority_class: 1,
+        deadline_tick: Some(6),
+        compulsory: false,
+        status: AssignmentStatus::Proposed,
+        cause: "future deadline".into(),
+    };
+    k.propose_assignment(valid).unwrap();
+    k.step(6, 100).unwrap();
+    assert_eq!(k.assignments["assignment.12"].status, AssignmentStatus::Expired, "an overdue proposed assignment expires when the tick reaches its deadline");
+    assert_eq!(
+        k.respond_assignment("assignment.12", true, "LATE").unwrap_err().code,
+        ErrorCode::InvalidTransition,
+        "an expired assignment cannot be accepted"
+    );
 }

@@ -266,6 +266,7 @@ fn fixture() -> AnimusKernel {
     guild.members.insert("agent:5".into());
     guild.members.insert("agent:6".into());
     guild.delegated_scopes.insert("harvest".into());
+    guild.compulsory_scopes.insert("harvest".into());
     guild.collective_goals.push("goal:harvest".into());
     guild.shared_plan_steps.push("go?to=field".into());
     guild.revision = 4;

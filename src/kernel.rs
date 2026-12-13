@@ -1876,13 +1876,40 @@ impl AnimusKernel {
         Ok(())
     }
 
+    /// Returns true when `issuer_id` holds explicit domain authority to issue a compulsory assignment to
+    /// `recipient_id` under `scope` (addendum A5.2: "A compulsory assignment requires explicit domain authority").
+    /// Ordinary delegation scopes do not satisfy this check. When a world owns `capabilities`, it requires an
+    /// explicit `compulsory:<scope>` or `compulsory:*` grant from the world (or declared `compulsory_scopes` for a
+    /// registered group whose membership the world holds for the recipient); otherwise declared `compulsory_scopes`.
+    pub fn has_compulsory_authority(&self, issuer_id: &str, recipient_id: &str, scope: &str) -> bool {
+        let Some(issuer) = self.collectives.get(issuer_id) else {
+            return false;
+        };
+        let world_authority = self
+            .providers
+            .values()
+            .any(|p| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::CAPABILITIES))
+            || self.contract_world_owns(nexus::ownership::family::CAPABILITIES);
+        let declared = issuer.compulsory_scopes.contains(scope) || issuer.compulsory_scopes.contains("*");
+        if world_authority {
+            let compulsory_cap = format!("compulsory:{scope}");
+            issuer.granted_scopes.contains(&compulsory_cap)
+                || issuer.granted_scopes.contains("compulsory:*")
+                || (declared && self.agents.get(recipient_id).map_or(false, |a| a.memberships.contains(scope)))
+        } else {
+            declared
+        }
+    }
+
     /// Proposes an assignment from `issuer_id` to `recipient_id`.
-    /// Rejects duplicate `assignment_id` (`DuplicateConflict`), unauthorized issuers and cyclic delegation chains
-    /// (spec 7.2, A5.1-A5.2, AN-V031): the issuer must be a registered collective whose authority covers the scope
-    /// (when a world owns capabilities, the world's grants or the group the world holds the recipient a member of;
-    /// else its registration's), the recipient one of its members, the chain it extends no longer than
-    /// `max_delegation_depth`, and the issuer's open assignments fewer than `max_delegation_fanout`. A numeric
-    /// `assignment.<n>` id advances `next_assignment_seq` past `n` so live and restored counters agree (spec 7.2).
+    /// Rejects duplicate `assignment_id` (`DuplicateConflict`), unauthorized issuers, compulsory assignments lacking
+    /// explicit compulsory domain authority (`NotAuthorised`), expired deadlines at or before the current tick
+    /// (`PreconditionFailed`), and cyclic delegation chains (spec 7.2, A5.1-A5.2, AN-V031, BA-CAR-002 AN-R01.T2):
+    /// the issuer must be a registered collective whose authority covers the scope (when a world owns capabilities,
+    /// the world's grants or the group the world holds the recipient a member of; else its registration's), the
+    /// recipient one of its members, the chain it extends no longer than `max_delegation_depth`, and the issuer's
+    /// open assignments fewer than `max_delegation_fanout`. A numeric `assignment.<n>` id advances
+    /// `next_assignment_seq` past `n` so live and restored counters agree (spec 7.2).
     pub fn propose_assignment(&mut self, assignment: AssignmentRecord) -> Result<String> {
         if self.assignments.contains_key(&assignment.assignment_id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("assignment {} already exists", assignment.assignment_id)));
@@ -1909,11 +1936,26 @@ impl AnimusKernel {
                 format!("collective {} lacks delegation authority for scope {}", assignment.issuer_id, assignment.scope),
             ));
         }
+        if assignment.compulsory && !self.has_compulsory_authority(&assignment.issuer_id, &assignment.recipient_id, &assignment.scope) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("collective {} lacks explicit compulsory domain authority for scope {}", assignment.issuer_id, assignment.scope),
+            ));
+        }
         if assignment.issuer_id == assignment.recipient_id {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "self-delegation cycle rejected"));
         }
-        if !issuer.members.contains(&assignment.recipient_id) {
+        if !self.collectives[&assignment.issuer_id].members.contains(&assignment.recipient_id) {
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is not a member of {}", assignment.recipient_id, assignment.issuer_id)));
+        }
+        if let Some(deadline) = assignment.deadline_tick {
+            if deadline <= self.tick {
+                self.record_event(&assignment.issuer_id, event::ASSIGNMENT_REJECTED, &assignment.assignment_id, "DEADLINE");
+                return Err(NexusError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("assignment {} deadline {} is at or before current tick {}", assignment.assignment_id, deadline, self.tick),
+                ));
+            }
         }
         // A recipient answers an assignment for itself (A5.2): one at the aggregate profile decides only as its cohort
         // (spec 12.1), so it is not offered work until it is individual again.
@@ -1986,12 +2028,13 @@ impl AnimusKernel {
     }
 
     /// The recipient's own answer to an assignment proposed to it (A5.2: "The recipient must accept or decline
-    /// according to the applicable policy"), and why. A compulsory assignment is accepted and nobody is asked.
+    /// according to the applicable policy"), and why. A compulsory assignment backed by explicit domain authority
+    /// is accepted and nobody is asked (A5.2: "A compulsory assignment requires explicit domain authority").
     /// Otherwise the reference rule is the recipient's own priorities: it declines when the goal it would choose
     /// now, on its own beliefs, is of a higher priority class than the assignment. A decision point stands in
     /// front of the rule (D1) and is put the assignment with the two answers, the rule's first.
     pub(crate) fn decide_assignment(&mut self, assignment: &AssignmentRecord) -> (bool, &'static str) {
-        if assignment.compulsory {
+        if assignment.compulsory && self.has_compulsory_authority(&assignment.issuer_id, &assignment.recipient_id, &assignment.scope) {
             return (true, "COMPULSORY");
         }
         let now = self.tick;
@@ -2031,16 +2074,21 @@ impl AnimusKernel {
     }
 
     /// Recipient accepts or declines a proposed assignment (A5.2). On decline, triggers the issuing collective's
-    /// configured failure policy (`Replan`, `Reassign`, `Escalate`, `Abort`).
+    /// configured failure policy (`Replan`, `Reassign`, `Escalate`, `Abort`). Refuses acceptance when the assignment's
+    /// deadline has already passed (`PreconditionFailed`), expiring it with reason `DEADLINE`.
     pub fn respond_assignment(&mut self, assignment_id: &str, accept: bool, reason: &str) -> Result<()> {
-        let (issuer_id, recipient_id) = {
+        let (issuer_id, recipient_id, deadline, status) = {
             let a = self
                 .assignments
                 .get(assignment_id)
                 .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
-            (a.issuer_id.clone(), a.recipient_id.clone())
+            (a.issuer_id.clone(), a.recipient_id.clone(), a.deadline_tick, a.status)
         };
         if accept {
+            if !status.is_terminal() && deadline.map_or(false, |d| self.tick >= d) {
+                let _ = self.set_assignment_status(assignment_id, AssignmentStatus::Expired, "DEADLINE");
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("assignment {assignment_id} expired at tick {}", deadline.unwrap())));
+            }
             self.set_assignment_status(assignment_id, AssignmentStatus::Accepted, reason)?;
             self.set_assignment_status(assignment_id, AssignmentStatus::Active, reason)?;
             if let Some(col) = self.collectives.get_mut(&issuer_id) {
@@ -4626,6 +4674,16 @@ impl AnimusKernel {
         self.run_negotiations();
         self.run_collectives();
         self.run_autonomous_collectives();
+        // Expire any remaining overdue assignments (e.g., manually proposed from a passive collective, A5.2).
+        let overdue_assignments: Vec<String> = self
+            .assignments
+            .values()
+            .filter(|a| !a.status.is_terminal() && a.deadline_tick.map_or(false, |d| now >= d))
+            .map(|a| a.assignment_id.clone())
+            .collect();
+        for aid in overdue_assignments {
+            let _ = self.set_assignment_status(&aid, AssignmentStatus::Expired, "DEADLINE");
+        }
         self.apply_fidelity();
 
         // 7-9. Evaluate due agents, select goals, plan from beliefs, and dispatch (or propose in Observation mode).

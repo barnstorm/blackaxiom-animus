@@ -634,6 +634,9 @@ impl AnimusKernel {
                     let mut c = CollectiveAgent::new(&def.id);
                     c.members = member_set;
                     c.delegated_scopes.insert(def.group.clone());
+                    if def.compulsory {
+                        c.compulsory_scopes.insert(def.group.clone());
+                    }
                     let _ = self.register_collective(c);
                 }
             }

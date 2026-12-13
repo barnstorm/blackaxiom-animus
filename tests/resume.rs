@@ -766,6 +766,7 @@ fn live_registration_with_numeric_ids_matches_restored_counters_and_forbids_reus
         col.members.insert("agent:a".into());
         col.members.insert("agent:b".into());
         col.delegated_scopes.insert("patrol".into());
+        col.compulsory_scopes.insert("patrol".into());
         col.assignment_scope = "patrol".into();
         col.autonomous = true;
         col.priority_class = 5;
@@ -832,6 +833,7 @@ fn live_registration_with_numeric_ids_matches_restored_counters_and_forbids_reus
             col.members.insert("agent:a".into());
             col.members.insert("agent:b".into());
             col.delegated_scopes.insert("patrol".into());
+            col.compulsory_scopes.insert("patrol".into());
             col.delegated_scopes.insert("watch".into());
             k.register_collective(col).unwrap();
             k.collective_defs.push(watch());

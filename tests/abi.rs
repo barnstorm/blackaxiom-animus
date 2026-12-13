@@ -348,6 +348,7 @@ fn abi_duplicate_registration_and_snapshot_restore_preserve_numeric_id_continuat
             col.members.insert("agent:a".into());
             col.members.insert("agent:b".into());
             col.delegated_scopes.insert("patrol".into());
+            col.compulsory_scopes.insert("patrol".into());
             col.assignment_scope = "patrol".into();
             col.autonomous = true;
             k.register_collective(col).unwrap();
