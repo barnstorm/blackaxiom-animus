@@ -15,11 +15,19 @@ cargo run --release --bin animus -- bench 1000
 
 ## C ABI smoke test
 
-On Windows with GCC on PATH and the default Cargo target directory, build the shared library with `cargo build --lib`, then run:
+`cargo test --test abi` compiles and runs `tests/c_smoke.c`, a C11 client that uses only `include/animus_sdk.h` and
+the shared library, through
+`a_client_compiled_against_the_public_header_owns_releases_refuses_and_lives_the_lifecycle` (ownership of the
+handle and of every buffer, each status the header names, refusals that leave the instance unchanged, and the
+lifecycle); `the_public_header_defines_the_status_codes_the_library_returns` checks every `AL_*` constant of the
+header against the library's. To run the client by hand on Windows with GCC on PATH and the default Cargo target
+directory, build the shared library with `cargo build --lib`, then compile it as shown below and pass it one argument: the
+path of a snapshot whose `body.schema_version` is past what this library reads, with `checksum` set to the SHA-256 of
+that body (the test writes such a file; without the argument the client stops with its usage).
 
 ```sh
 gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/c_smoke.c target/debug/animus.dll -o target/debug/c_smoke.exe
-./target/debug/c_smoke.exe
+./target/debug/c_smoke.exe <snapshot-with-an-unsupported-schema-version.json>
 ```
 
 ## Actor retirement
@@ -320,6 +328,11 @@ Tests: `tests/provisional.rs`, `tests/addendum_01.rs`.
 ## Messages through the C ABI (`src/abi.rs`)
 
 `al_receive` takes four kinds of message, told apart by `type`; anything else is `AL_UNSUPPORTED`.
+
+`al_restore` refuses a snapshot that is not JSON or whose checksum does not match (`AL_INVALID_ARGUMENT`) and one
+of a schema version this library does not read (`AL_UNSUPPORTED`), each leaving the instance exactly as it was
+(spec 17: "Reject incompatible state without changing the source snapshot"; the compiled client in `tests/c_smoke.c`
+checks both).
 
 - `agent.create`: creates an actor; `al_poll` then returns `agent.created`.
 - `observation`: one observation for one recipient (`recipient`, `subject`, `predicate`, `value`, and optionally

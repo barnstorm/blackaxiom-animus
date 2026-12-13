@@ -68,7 +68,10 @@ fn err_status(e: &NexusError) -> AlStatus {
     match e.code {
         ErrorCode::InvalidSchema => AL_INVALID_ARGUMENT,
         ErrorCode::InvalidTransition => AL_INVALID_STATE,
-        ErrorCode::Unsupported | ErrorCode::MissingCapability => AL_UNSUPPORTED,
+        // A snapshot of a schema version this library does not read is refused as unsupported, not as an internal
+        // failure (spec 16: "Reject incompatible major versions"; spec 17: "Reject incompatible state without changing
+        // the source snapshot"). ORACLE's ABI answers the same code with DEC_UNSUPPORTED.
+        ErrorCode::Unsupported | ErrorCode::MissingCapability | ErrorCode::IncompatibleVersion => AL_UNSUPPORTED,
         // A report from an executor that does not hold the actor's lease conflicts with the one that does (spec
         // 12.2: "Reject stale executor commands with an old epoch").
         ErrorCode::DuplicateConflict | ErrorCode::RevisionConflict | ErrorCode::NotAuthorised => AL_CONFLICT,

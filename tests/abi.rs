@@ -503,3 +503,165 @@ fn pause_drain_null_arguments_and_unknown_query_are_answered_with_their_status()
         al_destroy(inst);
     }
 }
+
+/// SYS-R04.T6: the public header is the contract a foreign client compiles against (spec 16: "Define the following
+/// status codes in the public header"). Every `AL_*` constant it defines is exactly the number the library returns,
+/// and neither side names one the other does not.
+#[test]
+fn the_public_header_defines_the_status_codes_the_library_returns() {
+    let header = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include").join("animus_sdk.h"))
+        .expect("include/animus_sdk.h is readable");
+    let mut defined: Vec<(String, i64)> = Vec::new();
+    for line in header.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("#define") {
+            continue;
+        }
+        let name = words.next().unwrap_or_default().to_string();
+        let value = words.next().unwrap_or_default();
+        if !name.starts_with("AL_") {
+            continue;
+        }
+        let digits = value.trim_end_matches(|c: char| c == 'u' || c == 'U');
+        let number = digits.parse().unwrap_or_else(|_| panic!("{}: {} is not a whole number", name, value));
+        defined.push((name, number));
+    }
+    let library: BTreeMap<&str, i64> = [
+        ("AL_ABI_VERSION", AL_ABI_VERSION as i64),
+        ("AL_OK", AL_OK as i64),
+        ("AL_EMPTY", AL_EMPTY as i64),
+        ("AL_PENDING", AL_PENDING as i64),
+        ("AL_INVALID_ARGUMENT", AL_INVALID_ARGUMENT as i64),
+        ("AL_INVALID_STATE", AL_INVALID_STATE as i64),
+        ("AL_UNSUPPORTED", AL_UNSUPPORTED as i64),
+        ("AL_CONFLICT", AL_CONFLICT as i64),
+        ("AL_NOT_FOUND", AL_NOT_FOUND as i64),
+        ("AL_BUDGET_EXHAUSTED", AL_BUDGET_EXHAUSTED as i64),
+        ("AL_BACKPRESSURE", AL_BACKPRESSURE as i64),
+        ("AL_INTERNAL_ERROR", AL_INTERNAL_ERROR as i64),
+    ]
+    .into_iter()
+    .collect();
+    let mut header_names: Vec<&str> = defined.iter().map(|(name, _)| name.as_str()).collect();
+    header_names.sort_unstable();
+    assert_eq!(header_names, library.keys().copied().collect::<Vec<_>>(), "the header and the library name the same constants");
+    for (name, number) in &defined {
+        assert_eq!(library[name.as_str()], *number, "{name}: the header's number is the one the library returns");
+    }
+}
+
+/// SYS-R04.T6 / V-020: compiles and executes a real C11 client (`tests/c_smoke.c`) against `include/animus_sdk.h`
+/// and the built `animus` shared library (`cdylib`), as a foreign-language host does (spec 16: "A foreign-language
+/// client creates, steps, queries, and destroys an instance without invalid memory access"; V-020). The client is
+/// handed one fixture the harness writes: a snapshot of a schema version this library does not read, with a valid
+/// checksum, so that refusal (spec 16: "Reject incompatible major versions"; spec 17: "Reject incompatible state
+/// without changing the source snapshot") is exercised from outside the library.
+#[test]
+fn a_client_compiled_against_the_public_header_owns_releases_refuses_and_lives_the_lifecycle() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("include");
+    let c_src = manifest_dir.join("tests").join("c_smoke.c");
+
+    // Locate the freshly built cdylib by walking up from current_exe() (works for both classic target/<profile>/deps
+    // and Cargo's build-dir layout target/<profile>/build/<pkg>/<hash>/out/).
+    #[cfg(target_os = "windows")]
+    let lib_name = "animus.dll";
+    #[cfg(target_os = "macos")]
+    let lib_name = "libanimus.dylib";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let lib_name = "libanimus.so";
+
+    let exe_path = std::env::current_exe().expect("current_exe");
+    let target_profile_dir = exe_path
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(lib_name).exists())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("expected built cdylib {lib_name} in an ancestor of {}", exe_path.display()));
+    let lib_file = target_profile_dir.join(lib_name);
+
+    // The fixture: this kernel's own snapshot with its schema version raised past what the library reads, and the
+    // checksum of that body, so that only the version can be the reason of the refusal.
+    let unique = format!("animus_c_smoke_{}", std::process::id());
+    #[cfg(target_os = "windows")]
+    let out_bin = std::env::temp_dir().join(format!("{unique}.exe"));
+    #[cfg(not(target_os = "windows"))]
+    let out_bin = std::env::temp_dir().join(&unique);
+    let fixture = std::env::temp_dir().join(format!("{unique}_unsupported_schema.json"));
+    unsafe {
+        let mut inst: *mut AlInstance = std::ptr::null_mut();
+        assert_eq!(al_create(AlView { data: b"{}".as_ptr(), len: 2 }, &mut inst), AL_OK);
+        let mut buffer = AlBuffer { data: std::ptr::null_mut(), len: 0 };
+        assert_eq!(al_snapshot(inst, &mut buffer), AL_OK);
+        let snapshot = std::str::from_utf8(std::slice::from_raw_parts(buffer.data, buffer.len)).unwrap().to_string();
+        al_buffer_free(buffer);
+        al_destroy(inst);
+        let mut snap: Value = json::parse_bytes(snapshot.as_bytes()).unwrap();
+        let Value::Map(fields) = &mut snap else { panic!("a snapshot is an object") };
+        let body = fields.get_mut("body").expect("a snapshot carries its body");
+        let later = body.get("schema_version").and_then(Value::as_int).expect("the body names its schema version") + 1;
+        let Value::Map(body_fields) = &mut *body else { panic!("a snapshot body is an object") };
+        body_fields.insert("schema_version".into(), later.into());
+        let checksum = json::hash(body);
+        fields.insert("checksum".into(), checksum.into());
+        std::fs::write(&fixture, json::encode(&snap)).expect("the fixture is written");
+    }
+
+    let compiler = ["gcc", "clang", "cc"]
+        .into_iter()
+        .find(|cc| Command::new(cc).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+        .expect("a C compiler (gcc, clang, or cc) must be available to run the C11 ABI smoke test");
+
+    let mut compile_cmd = Command::new(compiler);
+    compile_cmd
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-I")
+        .arg(&include_dir)
+        .arg(&c_src)
+        .arg(&lib_file)
+        .arg("-o")
+        .arg(&out_bin);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    compile_cmd.arg(format!("-Wl,-rpath,{}", target_profile_dir.display()));
+    #[cfg(target_os = "macos")]
+    compile_cmd.arg(format!("-Wl,-rpath,{}", target_profile_dir.display()));
+
+    let compile_out = compile_cmd.output().expect("failed to invoke C compiler");
+    assert!(
+        compile_out.status.success(),
+        "C11 compilation with {compiler} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&compile_out.stdout),
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let mut run_cmd = Command::new(&out_bin);
+    run_cmd.arg(&fixture);
+    #[cfg(target_os = "windows")]
+    {
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut new_path = target_profile_dir.as_os_str().to_os_string();
+        new_path.push(";");
+        new_path.push(existing_path);
+        run_cmd.env("PATH", new_path);
+    }
+    let run_out = run_cmd.output().expect("failed to run compiled C11 smoke binary");
+    let _ = std::fs::remove_file(&out_bin);
+    let _ = std::fs::remove_file(&fixture);
+    assert!(
+        run_out.status.success(),
+        "compiled C11 smoke test failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "V-020 C ABI: ownership, buffer release, error handling and lifecycle passed"
+    );
+}
