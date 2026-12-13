@@ -6558,6 +6558,114 @@ impl Restored {
     }
 }
 
+impl AnimusKernel {
+    /// Whether `observer` is authorised to inspect private agency state belonging to `subject_id` (NEXUS §8, I-06;
+    /// ANIMUS A12: separate privileged diagnostics from agent-visible information; BA-CAR-002 NX-R01.T1). An
+    /// unrestricted observer may read every subject; a scoped observer may read only itself, subjects it explicitly
+    /// reads for (`observer.subjects`), or subjects whose `belief:<id>` policy it holds.
+    fn observer_may_see_subject(&self, observer: &nexus::Observer, subject_id: &str) -> bool {
+        if observer.unrestricted {
+            return true;
+        }
+        let entity_id = self.agents.get(subject_id).map(AgentRecord::entity_id);
+        let matches = |name: &str| {
+            observer.id == name
+                || observer.subjects.contains(name)
+                || observer.may_read(&format!("belief:{name}"))
+        };
+        matches(subject_id) || entity_id.as_deref().is_some_and(matches)
+    }
+
+    /// Visibility policy for a decision-journal event (NEXUS §8, §10, I-06, I-16; BA-CAR-002 NX-R01.T1). System and
+    /// lifecycle creation events are `"public"`; an agent's or collective's internal decision events are scoped to
+    /// `belief:<entity>` so unauthorised observers do not read another actor's private decision traces.
+    fn journal_event_visibility(&self, e: &KernelEvent) -> String {
+        if matches!(
+            e.event_type.as_str(),
+            crate::vocabulary::message::AGENT_CREATED
+                | event::PROVIDER_RESYNCHRONIZED
+                | event::OBSERVATION_BACKLOG
+                | event::TRANSACTION_DISCARDED
+                | event::DECISION_RECORD_DROPPED
+        ) {
+            return nexus::provider::PUBLIC_POLICY.into();
+        }
+        if let Some(a) = self.agents.get(&e.entity) {
+            return format!("belief:{}", a.entity_id());
+        }
+        if self.collectives.contains_key(&e.entity) {
+            return format!("belief:{}", e.entity);
+        }
+        nexus::provider::PUBLIC_POLICY.into()
+    }
+
+    /// Strictly observer-scoped projection of kernel state for a non-unrestricted observer (NEXUS §8, I-06;
+    /// BA-CAR-002 NX-R01.T1): returns only the subjects `observer` is authorised to view, omitting all other subjects'
+    /// records, beliefs, plans, activities, routines, intents, and global diagnostic state. Returns `NotAuthorised`
+    /// when the observer is authorised for no subject in this kernel.
+    fn scoped_state(&self, observer: &nexus::Observer) -> Result<Value> {
+        let agents: BTreeMap<String, Value> = self
+            .agents
+            .iter()
+            .filter(|(id, _)| self.observer_may_see_subject(observer, id))
+            .map(|(id, a)| (id.clone(), a.to_value()))
+            .collect();
+        let collectives: BTreeSet<&str> = self
+            .collectives
+            .keys()
+            .map(String::as_str)
+            .filter(|id| self.observer_may_see_subject(observer, id))
+            .collect();
+        if agents.is_empty() && collectives.is_empty() {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("observer {} is not authorised for kernel state", observer.id),
+            ));
+        }
+        let sees = |id: &str| agents.contains_key(id) || collectives.contains(id);
+        let beliefs: BTreeMap<String, Value> = self
+            .beliefs
+            .iter()
+            .filter(|(id, _)| sees(id))
+            .map(|(id, b)| (id.clone(), b.to_value()))
+            .collect();
+        let plans: BTreeMap<String, Value> = self
+            .plans
+            .iter()
+            .filter(|(id, _)| sees(id))
+            .map(|(id, p)| (id.clone(), p.to_value()))
+            .collect();
+        let activities: BTreeMap<String, Value> = self
+            .activities
+            .iter()
+            .filter(|(_, a)| sees(&a.subject_id))
+            .map(|(id, a)| (id.clone(), a.to_value()))
+            .collect();
+        let routines: BTreeMap<String, Value> = self
+            .routines
+            .iter()
+            .filter(|(_, r)| sees(&r.subject_id))
+            .map(|(id, r)| (id.clone(), r.to_value()))
+            .collect();
+        let intents: BTreeMap<String, Value> = self
+            .intents
+            .iter()
+            .filter(|(_, i)| sees(&i.agent_id))
+            .map(|(id, i)| (id.clone(), i.to_value()))
+            .collect();
+        Ok(Value::map([
+            ("instance_id", self.cfg.instance_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("agents", Value::Map(agents)),
+            ("beliefs", Value::Map(beliefs)),
+            ("plans", Value::Map(plans)),
+            ("activities", Value::Map(activities)),
+            ("routines", Value::Map(routines)),
+            ("intents", Value::Map(intents)),
+        ]))
+    }
+}
+
 impl nexus::Provider for AnimusKernel {
     fn describe(&self) -> nexus::ServiceDescriptor {
         let id = format!("animus:{}", self.cfg.instance_id);
@@ -6592,7 +6700,7 @@ impl nexus::Provider for AnimusKernel {
         })
     }
 
-    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, _observer: &nexus::Observer) -> Result<nexus::provider::ProjectionPage> {
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &nexus::Observer) -> Result<nexus::provider::ProjectionPage> {
         let f = self.get_frontier("animus")?;
         if let Some(req_f) = frontier {
             if *req_f != f {
@@ -6600,10 +6708,28 @@ impl nexus::Provider for AnimusKernel {
             }
         }
         let kind = query.get("kind").and_then(Value::as_str).unwrap_or("agents");
-        let items = match kind {
-            "agents" => self.agents.values().map(AgentRecord::to_value).collect(),
-            "activities" => self.activities.values().map(ActivityInstance::to_value).collect(),
-            _ => vec![self.canonical_state()],
+        let items = if observer.unrestricted {
+            match kind {
+                "agents" => self.agents.values().map(AgentRecord::to_value).collect(),
+                "activities" => self.activities.values().map(ActivityInstance::to_value).collect(),
+                _ => vec![self.canonical_state()],
+            }
+        } else {
+            match kind {
+                "agents" => self
+                    .agents
+                    .values()
+                    .filter(|a| self.observer_may_see_subject(observer, &a.agent_id))
+                    .map(AgentRecord::to_value)
+                    .collect(),
+                "activities" => self
+                    .activities
+                    .values()
+                    .filter(|a| self.observer_may_see_subject(observer, &a.subject_id))
+                    .map(ActivityInstance::to_value)
+                    .collect(),
+                _ => vec![self.scoped_state(observer)?],
+            }
         };
         Ok(nexus::provider::ProjectionPage { frontier: f, items })
     }
@@ -6618,11 +6744,11 @@ impl nexus::Provider for AnimusKernel {
         if after > head || through > head {
             return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
         }
-        // The oldest entry the bound still holds, and the one a cursor before it asks for: refused, never answered
-        // with a later entry under that number (NEXUS §8).
+        // The oldest entry the bound still holds: a cursor behind it is a retention gap (`HISTORY_GAP`, NEXUS §10,
+        // §20; BA-CAR-002 NX-R01.T1), never answered with later entries under those numbers.
         let first_kept = head - self.event_log.len() as u64;
         if after < first_kept {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} is before the oldest entry the journal keeps ({first_kept})")));
+            return Err(NexusError::new(ErrorCode::HistoryGap, format!("cursor {after} is before the oldest entry the journal keeps ({first_kept})")));
         }
         let end = through.min(after.saturating_add(limit as u64));
         let slice: Vec<_> = self.event_log.iter().skip((after - first_kept) as usize).take((end - after) as usize).collect();
@@ -6631,35 +6757,42 @@ impl nexus::Provider for AnimusKernel {
         let events = slice
             .into_iter()
             .enumerate()
-            .filter(|_| observer.may_read("public"))
-            .map(|(i, e)| nexus::Event {
-                event_id: format!("animus:ev:{}", after + i as u64 + 1),
-                source: source.clone(),
-                sequence: after + i as u64 + 1,
-                tick: e.tick,
-                event_type: e.event_type.clone(),
-                actor_id: Some(e.entity.clone()),
-                subject_ids: vec![e.entity.clone()],
-                payload: {
-                    // The reason, and for a decision's event the provider that answered and the work it spent (addendum A12).
-                    let mut payload: BTreeMap<String, Value> = Some(("reason".to_string(), e.reason_code.as_str().into())).into_iter().collect();
-                    if let Some(provider) = &e.provider {
-                        payload.insert("provider".to_string(), provider.as_str().into());
-                    }
-                    if let Some(work) = e.work {
-                        payload.insert("work".to_string(), (work as i64).into());
-                    }
-                    if e.detail != Value::Null {
-                        payload.insert("detail".to_string(), e.detail.clone());
-                    }
-                    Value::Map(payload)
-                },
-                cause_event_ids: vec![],
-                correlation_id: Some(e.correlation_id.clone()),
-                visibility: "public".into(),
-                schema_version: 1,
+            .filter_map(|(i, e)| {
+                let visibility = self.journal_event_visibility(e);
+                let visible = observer.may_read(&visibility)
+                    || (visibility != nexus::provider::PUBLIC_POLICY && self.observer_may_see_subject(observer, &e.entity));
+                if !visible {
+                    return None;
+                }
+                let ev = nexus::Event {
+                    event_id: format!("animus:ev:{}", after + i as u64 + 1),
+                    source: source.clone(),
+                    sequence: after + i as u64 + 1,
+                    tick: e.tick,
+                    event_type: e.event_type.clone(),
+                    actor_id: Some(e.entity.clone()),
+                    subject_ids: vec![e.entity.clone()],
+                    payload: {
+                        // The reason, and for a decision's event the provider that answered and the work it spent (addendum A12).
+                        let mut payload: BTreeMap<String, Value> = Some(("reason".to_string(), e.reason_code.as_str().into())).into_iter().collect();
+                        if let Some(provider) = &e.provider {
+                            payload.insert("provider".to_string(), provider.as_str().into());
+                        }
+                        if let Some(work) = e.work {
+                            payload.insert("work".to_string(), (work as i64).into());
+                        }
+                        if e.detail != Value::Null {
+                            payload.insert("detail".to_string(), e.detail.clone());
+                        }
+                        Value::Map(payload)
+                    },
+                    cause_event_ids: vec![],
+                    correlation_id: Some(e.correlation_id.clone()),
+                    visibility,
+                    schema_version: 1,
+                };
+                filter.matches(&ev).then_some(ev)
             })
-            .filter(|e| filter.matches(e))
             .collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("animus")? })
     }
@@ -6747,6 +6880,13 @@ impl nexus::Provider for AnimusKernel {
 
     fn status(&self, operation_id: &str) -> Result<nexus::Receipt> {
         if let Some(i) = self.intents.get(operation_id) {
+            if i.status == IntentStatus::Cancelled {
+                if let Some((_, r)) = self.nexus_receipts.get(operation_id) {
+                    if r.status == Status::Cancelled {
+                        return Ok(r.clone());
+                    }
+                }
+            }
             let mut r = nexus::Receipt::new(operation_id, intent_status(i.status));
             r.authority_revision = Some(format!("r{}", self.tick));
             r.message = format!("{} on {}", i.action_type, i.executor_id);
@@ -6759,21 +6899,66 @@ impl nexus::Provider for AnimusKernel {
     }
 
     fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<nexus::Receipt> {
+        // Validate existence and non-terminal state before mutating anything (NEXUS §8, §9, §11, I-08; BA-CAR-002
+        // NX-R01.T1): a terminal receipt is never overwritten.
+        let in_intents = self.intents.get(operation_id).map(|i| intent_status(i.status));
+        let in_receipts = self.nexus_receipts.get(operation_id).map(|(_, r)| r.status);
+        match (in_intents, in_receipts) {
+            (None, None) => {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")));
+            }
+            (Some(st), _) if st.is_terminal() => {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("{operation_id} is {}", st.as_str())));
+            }
+            (_, Some(st)) if st.is_terminal() => {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("{operation_id} is {}", st.as_str())));
+            }
+            _ => {}
+        }
+
+        if reason == nexus::contract::WITHDRAW_REASON {
+            self.release_reservations_for(operation_id);
+            self.intents.remove(operation_id);
+            self.intent_steps.remove(operation_id);
+            self.intent_basis.remove(operation_id);
+            self.handed_over.remove(operation_id);
+            self.journal_closed.remove(operation_id);
+            self.cancel_requests.remove(operation_id);
+            for act in self.activities.values_mut() {
+                act.active_intent_ids.retain(|id| id != operation_id);
+            }
+            let mut r = self
+                .nexus_receipts
+                .remove(operation_id)
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| nexus::Receipt::new(operation_id, Status::Cancelled));
+            r.status = Status::Cancelled;
+            r.authority_revision = Some(format!("r{}", self.tick));
+            r.message = reason.into();
+            return Ok(r);
+        }
+
         if let Some(i) = self.intents.get_mut(operation_id) {
-            if !i.status.is_terminal() {
-                i.status = IntentStatus::Cancelled;
-                if self.cfg.journal_retention_ticks.is_some() {
-                    self.journal_closed.insert(operation_id.to_string(), (self.tick, String::new()));
-                }
+            i.status = IntentStatus::Cancelled;
+            if self.cfg.journal_retention_ticks.is_some() {
+                self.journal_closed.insert(operation_id.to_string(), (self.tick, String::new()));
             }
         }
-        let (_, r) = self
-            .nexus_receipts
-            .get_mut(operation_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))?;
-        r.status = Status::Cancelled;
+        self.release_reservations_for(operation_id);
+        self.intent_steps.remove(operation_id);
+        for act in self.activities.values_mut() {
+            act.active_intent_ids.retain(|id| id != operation_id);
+        }
+        if let Some((_, r)) = self.nexus_receipts.get_mut(operation_id) {
+            r.status = Status::Cancelled;
+            r.authority_revision = Some(format!("r{}", self.tick));
+            r.message = reason.into();
+            return Ok(r.clone());
+        }
+        let mut r = nexus::Receipt::new(operation_id, Status::Cancelled);
+        r.authority_revision = Some(format!("r{}", self.tick));
         r.message = reason.into();
-        Ok(r.clone())
+        Ok(r)
     }
 }
 

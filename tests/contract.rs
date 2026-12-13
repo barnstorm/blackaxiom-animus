@@ -335,10 +335,11 @@ fn a_filtered_streams_cursor_follows_its_page_and_invisible_events_are_not_gaps(
 
 
 /// The kernel's decision journal is kept with bounded retention (spec 19) and read through the contract (NEXUS
-/// §8), which answers `STALE_CURSOR` when the required frontier is unavailable. Once the bound is reached the
-/// journal's cursor still counts every event recorded: the frontier goes on, the same entry keeps its id and its
-/// sequence, a reader at the frontier receives what was recorded since, and a cursor into what was dropped, or
-/// past the head, is refused rather than answered with other entries under those numbers.
+/// §8, §10, §20), which answers `HISTORY_GAP` when a cursor is behind what retention keeps and `STALE_CURSOR` when
+/// it is beyond the head. Once the bound is reached the journal's cursor still counts every event recorded: the
+/// frontier goes on, the same entry keeps its id and its sequence, a reader at the frontier receives what was
+/// recorded since, and a cursor into what was dropped, or past the head, is refused rather than answered with other
+/// entries under those numbers.
 #[test]
 fn the_decision_journal_keeps_a_monotone_cursor_when_it_is_full() {
     let mut k = running_kernel("journal");
@@ -369,7 +370,9 @@ fn the_decision_journal_keeps_a_monotone_cursor_when_it_is_full() {
     let (page, next) = read(&k, f1, 2).unwrap();
     assert_eq!((page.len(), next), (2, 10), "the limit is honoured and the cursor moves past it");
     assert_eq!(read(&k, 3, 100).unwrap().0[0].0, 4, "the oldest kept entry is read from its own cursor");
-    assert_eq!(read(&k, 2, 100).unwrap_err().code, ErrorCode::StaleCursor, "a cursor into what the bound dropped is refused, not answered with other entries");
+    // NEXUS §10, §20 / BA-CAR-002 NX-R01.T1: a cursor behind what retention keeps is a history gap (HISTORY_GAP),
+    // distinct from a cursor beyond the head (STALE_CURSOR).
+    assert_eq!(read(&k, 2, 100).unwrap_err().code, ErrorCode::HistoryGap, "a cursor into what the bound dropped is a retention HistoryGap, not answered with other entries");
     assert_eq!(read(&k, f2 + 1, 100).unwrap_err().code, ErrorCode::StaleCursor, "and one past the head, as before");
 }
 
@@ -859,5 +862,197 @@ fn a_narrative_request_naming_an_actor_reaches_the_world_only_when_the_actors_po
     assert_eq!(told.2.get("result").and_then(|r| r.get("code")).and_then(Value::as_str), Some("NO_DECISION_HANDLER"));
     assert_eq!(kernel.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST))[0].reason_code, "refused");
 }
+
+/// BA-CAR-002 NX-R01.T1 ("All advertised providers pass applicable journal, request, submission, status, cancellation,
+/// checkpoint and observer conformance"); NEXUS §6, §8, §9, §10, §11, §18, §20, I-06, I-08, I-16, I-17, I-22.
+/// Exercises every reusable check in `nexus::conformance` against `AnimusKernel`: submission, stale cursor, non-vacuous
+/// filtered cursor, scope/through, observer-scoped `query_at` across all query kinds (`agents`, `activities`, `state`)
+/// for outsider, peer-agent, and policy-granted observers, withdrawal (`WITHDRAW_REASON`), terminal receipt immutability
+/// under `cancel`, `HistoryGap` on journal retention gaps, and checkpoint export/restore/tamper rejection.
+#[test]
+fn nx_r01_t1_provider_passes_full_nexus_conformance_including_observer_cancel_checkpoint_and_history_gap() {
+    use animus::agency::ActivityInstance;
+    use animus::beliefs::Observation;
+    use animus::motivation::AgentActionDef;
+    use animus::types::{ActionOutcome, AgentRecord, IntentStatus};
+    use nexus::conformance::{
+        check_checkpoint_contract, check_checkpoint_restore_after, check_filtered_cursor, check_observer_query,
+        check_scope_and_through, check_stale_cursor, check_submission_contract, check_withdrawal,
+    };
+
+    let mut k = running_kernel("conf");
+    k.create_agent(AgentRecord::new("agent:alice", "scout")).unwrap();
+    k.create_agent(AgentRecord::new("agent:bob", "merchant")).unwrap();
+    k.actions.push(AgentActionDef {
+        id: "action:work".into(),
+        preconditions: Default::default(),
+        predicted_effects: Default::default(),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    });
+    k.beliefs.get_mut("agent:alice").unwrap().observe(Observation {
+        recipient: "agent:alice".into(),
+        subject: "secret".into(),
+        predicate: "code".into(),
+        value: "alice_secret_code".into(),
+        tick: 0,
+        source: "private".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    });
+    k.beliefs.get_mut("agent:bob").unwrap().observe(Observation {
+        recipient: "agent:bob".into(),
+        subject: "vault".into(),
+        predicate: "pin".into(),
+        value: "bob_secret_vault".into(),
+        tick: 0,
+        source: "private".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    });
+    k.start_activity(ActivityInstance::new("activity.alice_secret", "def:watch", "agent:alice", 3, 0)).unwrap();
+    k.start_activity(ActivityInstance::new("activity.bob_secret", "def:trade", "agent:bob", 4, 0)).unwrap();
+    k.record_event("agent:alice", animus::vocabulary::event::GOAL_SELECTED, "goal:alice", "UTILITY");
+    k.record_event("agent:bob", animus::vocabulary::event::GOAL_SELECTED, "goal:bob", "UTILITY");
+
+    let privileged = Observer::unrestricted("inspector");
+    let outsider = Observer::scoped("outsider", &[]);
+    let alice_obs = Observer::scoped("agent:alice", &[]);
+    let alice_policy = Observer::scoped("watcher", &["belief:agent:alice"]);
+
+    // 1. Observer-scoped query_at conformance across every query kind (outsider and peer isolation).
+    for (query, marker) in [
+        (Value::map([("kind", "agents".into())]), "agent:bob"),
+        (Value::map([("kind", "activities".into())]), "activity.bob_secret"),
+        (Value::map([("kind", "state".into())]), "bob_secret_vault"),
+    ] {
+        check_observer_query(&k, nexus::journal::DECISION, &query, &outsider, &privileged, marker).unwrap();
+        check_observer_query(&k, nexus::journal::DECISION, &query, &alice_obs, &privileged, marker).unwrap();
+        check_observer_query(&k, nexus::journal::DECISION, &query, &alice_policy, &privileged, marker).unwrap();
+    }
+    // Verify Alice and a policy-granted watcher still see Alice's own data while Bob's stays hidden.
+    for obs in [&alice_obs, &alice_policy] {
+        let agents_json = nexus::json::encode(&Value::List(Provider::query_at(&k, None, &Value::map([("kind", "agents".into())]), obs).unwrap().items));
+        assert!(agents_json.contains("agent:alice") && !agents_json.contains("agent:bob"), "{agents_json}");
+        let acts_json = nexus::json::encode(&Value::List(Provider::query_at(&k, None, &Value::map([("kind", "activities".into())]), obs).unwrap().items));
+        assert!(acts_json.contains("activity.alice_secret") && !acts_json.contains("activity.bob_secret"), "{acts_json}");
+        let state_json = nexus::json::encode(&Value::List(Provider::query_at(&k, None, &Value::map([("kind", "state".into())]), obs).unwrap().items));
+        assert!(state_json.contains("alice_secret_code") && !state_json.contains("bob_secret_vault"), "{state_json}");
+    }
+    // Outsider gets NotAuthorised for full state query and empty projections for agents/activities.
+    assert_eq!(Provider::query_at(&k, None, &Value::map([("kind", "state".into())]), &outsider).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(Provider::query_at(&k, None, &Value::map([("kind", "agents".into())]), &outsider).unwrap().items.is_empty());
+    assert!(Provider::query_at(&k, None, &Value::map([("kind", "activities".into())]), &outsider).unwrap().items.is_empty());
+
+    // 2. Submission, status, stale cursor, non-vacuous filtered cursor, and scope/through conformance.
+    let create_intent = Intent {
+        operation_id: "op:create:carol".into(),
+        issuer_id: "host:test".into(),
+        actor_ref: None,
+        action_type: animus::vocabulary::message::AGENT_CREATE.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([("agent_id", "agent:carol".into()), ("archetype", "scout".into())]),
+    };
+    check_submission_contract(&mut k, nexus::journal::DECISION, &create_intent).unwrap();
+    check_stale_cursor(&k, nexus::journal::DECISION).unwrap();
+    // Non-vacuous filtered cursor: privileged sees alice's scoped decision event; outsider does not, cursor advances.
+    let priv_events = Provider::read_events(&k, nexus::journal::DECISION, 0, None, &nexus::EventFilter::any(), &privileged, 100).unwrap();
+    assert!(priv_events.events.iter().any(|e| e.visibility == "belief:agent:alice"), "fixture must have restricted agent events");
+    check_filtered_cursor(&k, nexus::journal::DECISION, "belief:agent:alice").unwrap();
+    check_scope_and_through(&k, nexus::journal::DECISION).unwrap();
+
+    // 3. Cancellation and withdrawal conformance (`WITHDRAW_REASON` + terminal receipt immutability).
+    let queued_work = Intent {
+        operation_id: "op:work:withdraw".into(),
+        issuer_id: "host:test".into(),
+        actor_ref: Some("agent:alice".into()),
+        action_type: "action:work".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: Some(1),
+        parameters: Value::map([("site", "mill".into())]),
+    };
+    check_withdrawal(&mut k, &queued_work).unwrap();
+
+    // Ordinary cancel transitions a queued operation to Cancelled and refuses a second cancel without overwriting.
+    let queued_cancel = Intent { operation_id: "op:work:cancel".into(), ..queued_work.clone() };
+    assert_eq!(Provider::submit(&mut k, &queued_cancel).unwrap().status, Status::Accepted);
+    let cancelled = Provider::cancel(&mut k, "op:work:cancel", "operator stopped").unwrap();
+    assert_eq!((cancelled.status, cancelled.message.as_str()), (Status::Cancelled, "operator stopped"));
+    assert_eq!(Provider::status(&k, "op:work:cancel").unwrap().status, Status::Cancelled);
+    let h_after_cancel = Checkpoint::state_hash(&k);
+    assert_eq!(Provider::cancel(&mut k, "op:work:cancel", "overwrite").unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(Provider::cancel(&mut k, "op:work:cancel", nexus::contract::WITHDRAW_REASON).unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(Provider::status(&k, "op:work:cancel").unwrap().message, "operator stopped");
+    assert_eq!(Checkpoint::state_hash(&k), h_after_cancel);
+
+    // Terminal receipts (Completed agent.create, Rejected unsupported, Committed intent) are never overwritten.
+    assert_eq!(Provider::cancel(&mut k, "op:create:carol", "too late").unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(Provider::cancel(&mut k, "op:create:carol", nexus::contract::WITHDRAW_REASON).unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(Provider::status(&k, "op:create:carol").unwrap().status, Status::Completed);
+
+    let unsupported = Intent { operation_id: "op:bad".into(), action_type: "animus:unknown".into(), ..create_intent.clone() };
+    assert_eq!(Provider::submit(&mut k, &unsupported).unwrap().status, Status::Rejected);
+    assert_eq!(Provider::cancel(&mut k, "op:bad", "too late").unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(Provider::status(&k, "op:bad").unwrap().status, Status::Rejected);
+
+    let committed_op = Intent { operation_id: "op:work:done".into(), ..queued_work.clone() };
+    assert_eq!(Provider::submit(&mut k, &committed_op).unwrap().status, Status::Accepted);
+    k.apply_outcome(ActionOutcome {
+        intent_id: "op:work:done".into(),
+        outcome_id: "out:work:done".into(),
+        status: IntentStatus::Committed,
+        completion_tick: 0,
+        effects: Value::Null,
+        event_refs: vec![],
+        reason_code: "OK".into(),
+    })
+    .unwrap();
+    assert_eq!(Provider::cancel(&mut k, "op:work:done", "too late").unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(Provider::status(&k, "op:work:done").unwrap().status, Status::Completed);
+    assert_eq!(Provider::cancel(&mut k, "op:never_existed", "none").unwrap_err().code, ErrorCode::UnknownReference);
+
+    // 4. Checkpoint contract and post-mutation recovery conformance.
+    check_checkpoint_contract(&mut k, nexus::journal::DECISION).unwrap();
+    check_checkpoint_restore_after(&mut k, nexus::journal::DECISION, |k| {
+        Advance::advance_to(k, k.tick() + 1, 100).map(|_| ()).map_err(|e| e.to_string())
+    })
+    .unwrap();
+
+    // 5. HistoryGap on journal retention gap (after < first_kept), distinct from StaleCursor (after > head).
+    k.max_event_log = 4;
+    for i in 0..8 {
+        k.record_event("agent:alice", animus::vocabulary::event::GOAL_SELECTED, &format!("g:{i}"), "UTILITY");
+    }
+    let head = Provider::get_frontier(&k, nexus::journal::DECISION).unwrap().cursor;
+    let first_kept = head - 4;
+    assert!(first_kept >= 4);
+    assert_eq!(
+        Provider::read_events(&k, nexus::journal::DECISION, 0, None, &nexus::EventFilter::any(), &privileged, 10).unwrap_err().code,
+        ErrorCode::HistoryGap
+    );
+    assert_eq!(
+        Provider::read_events(&k, nexus::journal::DECISION, first_kept - 1, None, &nexus::EventFilter::any(), &privileged, 10).unwrap_err().code,
+        ErrorCode::HistoryGap
+    );
+    let kept_page = Provider::read_events(&k, nexus::journal::DECISION, first_kept, None, &nexus::EventFilter::any(), &privileged, 10).unwrap();
+    assert_eq!(kept_page.events.len(), 4);
+    assert_eq!(kept_page.events[0].sequence, first_kept + 1);
+    assert_eq!(
+        Provider::read_events(&k, nexus::journal::DECISION, head + 1, None, &nexus::EventFilter::any(), &privileged, 10).unwrap_err().code,
+        ErrorCode::StaleCursor
+    );
+}
+
 
 
