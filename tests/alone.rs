@@ -1,5 +1,6 @@
-//! AN-V044: the crate builds and passes its tests with no other engine in its cargo tree (AGENTS.md boundaries;
-//! NEXUS ARC-001, ARC-007).
+//! AN-V044 / ARC-01: ANIMUS builds and passes its tests with no other engine in its cargo tree
+//! (AGENTS.md boundaries; NEXUS ARCHITECTURE.md). Rejects every `blackaxiom-*` crate except
+//! `blackaxiom-animus` and `blackaxiom-nexus` (oracle, host, godot, scribe, settlement, link, edict, omen).
 
 #[test]
 fn an_v044_no_other_engine_in_cargo_tree() {
@@ -12,10 +13,14 @@ fn an_v044_no_other_engine_in_cargo_tree() {
     let text = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<String> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
     assert!(lines.iter().any(|l| l.starts_with("blackaxiom-animus ")), "the tree must list the crate itself: {lines:?}");
-    let others: Vec<String> = lines
+    let forbidden: Vec<String> = lines
         .iter()
-        .filter(|l| l.starts_with("blackaxiom-") && !l.starts_with("blackaxiom-animus ") && (l.starts_with("blackaxiom-edict") || l.starts_with("blackaxiom-omen") || l.starts_with("blackaxiom-link")))
+        .filter(|l| {
+            l.starts_with("blackaxiom-")
+                && !l.starts_with("blackaxiom-animus ")
+                && !l.starts_with("blackaxiom-nexus ")
+        })
         .cloned()
         .collect();
-    assert!(others.is_empty(), "another engine is in the tree (nothing may hard-require another part): {others:?}");
+    assert!(forbidden.is_empty(), "forbidden crate in ANIMUS cargo tree (AN-V044): {forbidden:?}");
 }
