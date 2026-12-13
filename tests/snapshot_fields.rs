@@ -776,6 +776,15 @@ fn a_damaged_record_anywhere_is_refused_with_the_kernel_unchanged() {
         })),
         ("a collective's member is a number", Box::new(|b| *at(b, "state/collectives/guild:1/members/0") = 1.into())),
         ("an applied outcome is a number", Box::new(|b| *at(b, "applied_outcomes/0") = 3.into())),
+        ("an applied outcome hash is a number", Box::new(|b| {
+            let Value::Map(m) = at(b, "applied_outcome_hashes") else { panic!() };
+            let key = m.keys().next().unwrap().clone();
+            m.insert(key, 7.into());
+        })),
+        ("an applied outcome hash names no applied outcome", Box::new(|b| {
+            let Value::Map(m) = at(b, "applied_outcome_hashes") else { panic!() };
+            m.insert("outcome:orphan".into(), "deadbeef".into());
+        })),
         ("a cancelled token is text", Box::new(|b| *at(b, "cancelled_tokens/0") = "x".into())),
         ("a request names a profile the kernel does not know", Box::new(|b| *at(b, "life/requests/agent:3/profile") = "ghostly".into())),
         ("a provider cursor is text", Box::new(|b| *at(b, "state/provider_cursors/prov:a") = "far".into())),

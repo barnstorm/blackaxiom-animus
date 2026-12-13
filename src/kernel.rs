@@ -476,7 +476,7 @@ struct CycleState {
     intents: BTreeMap<String, ActionIntent>,
     observation_proposals: Vec<ActionIntent>,
     cancel_requests: BTreeMap<String, String>,
-    applied_outcomes: BTreeSet<String>,
+    applied_outcomes: BTreeMap<String, Option<String>>,
     handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     observation_queue: VecDeque<Observation>,
@@ -765,8 +765,9 @@ pub struct AnimusKernel {
     /// execution coordinator"), by intent id with the reason, until the host takes them (`take_cancellations`). The
     /// executor answers with the intent's outcome, `cancelled` or whatever it reached.
     pub cancel_requests: BTreeMap<String, String>,
-    /// Deduplication set of applied terminal outcome IDs (V-009).
-    applied_outcomes: BTreeSet<String>,
+    /// Deduplication map of applied terminal outcome IDs to their canonical payload hashes (`None` only for legacy
+    /// snapshots written before hashes were persisted; V-009, NEXUS §9, I-12; BA-CAR-002 INT-02.T2).
+    applied_outcomes: BTreeMap<String, Option<String>>,
     /// The open intents a hand-over moved to a new lease (`hand_off`), until the journal lets them go: an outcome for
     /// one must name the executor that reports it and its epoch (`apply_outcome_from`), since one that names nobody
     /// may be the fenced executor's (spec 12.2: "Reject stale executor commands with an old epoch"; I-14). Saved in
@@ -929,7 +930,7 @@ impl AnimusKernel {
             intents: BTreeMap::new(),
             observation_proposals: Vec::new(),
             cancel_requests: BTreeMap::new(),
-            applied_outcomes: BTreeSet::new(),
+            applied_outcomes: BTreeMap::new(),
             handed_over: BTreeSet::new(),
             journal_closed: BTreeMap::new(),
             observation_queue: VecDeque::new(),
@@ -5208,9 +5209,28 @@ impl AnimusKernel {
     /// epoch (`apply_outcome_from`) (spec 12.2: "Reject stale executor commands with an old epoch"; I-14: "Revoked
     /// epoch cannot commit effects"; BA-CAR-001 AN-10.T3). A world's receipt through the contract is the authority's
     /// word, not an executor's, and is applied by `DecisionCollector::apply_outcome`.
+    /// Checks whether `outcome.outcome_id` was already applied (spec 11.2, NEXUS §9, I-12; BA-CAR-002 INT-02.T2).
+    /// Returns `Ok(Some(false))` for an identical duplicate (or a legacy snapshot entry with no recorded hash),
+    /// `Err(DuplicateConflict)` for a conflicting payload under the same `outcome_id` with zero mutation, and
+    /// `Ok(None)` when this `outcome_id` has not yet been applied.
+    fn check_applied_outcome(&self, outcome: &ActionOutcome) -> Result<Option<bool>> {
+        if let Some(prev_hash) = self.applied_outcomes.get(&outcome.outcome_id) {
+            if let Some(prev) = prev_hash {
+                if prev != &outcome.payload_hash() {
+                    return Err(NexusError::new(
+                        ErrorCode::DuplicateConflict,
+                        format!("outcome {} already applied with a different payload", outcome.outcome_id),
+                    ));
+                }
+            }
+            return Ok(Some(false));
+        }
+        Ok(None)
+    }
+
     pub fn apply_outcome(&mut self, outcome: ActionOutcome) -> Result<bool> {
-        if self.applied_outcomes.contains(&outcome.outcome_id) {
-            return Ok(false);
+        if let Some(dup) = self.check_applied_outcome(&outcome)? {
+            return Ok(dup);
         }
         if self.handed_over.contains(&outcome.intent_id) {
             let agent_id = self.intents.get(&outcome.intent_id).map(|i| i.agent_id.clone()).unwrap_or_default();
@@ -5313,8 +5333,8 @@ impl AnimusKernel {
     /// hand-over fenced is refused with `NotAuthorised`, one `outcome.rejected` event (`STALE_EPOCH`) and no other
     /// change (spec 12.2, "Reject stale executor commands with an old epoch"; I-14; BA-CAR-001 AN-10.T3).
     pub fn apply_outcome_from(&mut self, outcome: ActionOutcome, executor_id: &str, execution_epoch: u64) -> Result<bool> {
-        if self.applied_outcomes.contains(&outcome.outcome_id) {
-            return Ok(false);
+        if let Some(dup) = self.check_applied_outcome(&outcome)? {
+            return Ok(dup);
         }
         if let Some(intent) = self.intents.get(&outcome.intent_id) {
             if self.fidelity.leases.current(&intent.agent_id).is_some() && self.fidelity.validate_epoch(&intent.agent_id, executor_id, execution_epoch).is_err() {
@@ -5330,15 +5350,15 @@ impl AnimusKernel {
     }
 
     fn apply_outcome_unchecked(&mut self, outcome: ActionOutcome) -> Result<bool> {
-        if self.applied_outcomes.contains(&outcome.outcome_id) {
-            return Ok(false);
+        if let Some(dup) = self.check_applied_outcome(&outcome)? {
+            return Ok(dup);
         }
         // An outcome for an intent the journal does not hold (one never issued, or one closed and removed under
         // the retention rule) is refused, and leaves no record of itself behind.
         if !self.intents.contains_key(&outcome.intent_id) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)));
         }
-        self.applied_outcomes.insert(outcome.outcome_id.clone());
+        self.applied_outcomes.insert(outcome.outcome_id.clone(), Some(outcome.payload_hash()));
         let intent = self
             .intents
             .get_mut(&outcome.intent_id)
@@ -5479,7 +5499,7 @@ impl AnimusKernel {
                 intent_id: intent_id.into(),
                 outcome_id: format!("reconciled:{idemp}"),
                 status: final_status,
-                completion_tick: self.tick,
+                completion_tick: 0,
                 effects: Value::Null,
                 event_refs: receipt.event_refs,
                 reason_code: "RECONCILED".into(),
@@ -5594,7 +5614,7 @@ impl AnimusKernel {
         let mut body = Value::map([
             ("schema_version", SCHEMA_VERSION.into()),
             ("state", self.canonical_state()),
-            ("applied_outcomes", Value::List(self.applied_outcomes.iter().map(|s| s.as_str().into()).collect())),
+            ("applied_outcomes", Value::List(self.applied_outcomes.keys().map(|s| s.as_str().into()).collect())),
             ("next_intent_seq", (self.next_intent_seq as i64).into()),
             // Behaviour that must survive a save: refusals cooling down, and the plan step behind each open intent.
             // The intent basis travels too, so an explanation reads the same after a load.
@@ -5699,6 +5719,16 @@ impl AnimusKernel {
             m.insert("life".into(), life);
         }
         if let Value::Map(m) = &mut body {
+            // Canonical payload hashes of applied outcomes (NEXUS §9, I-12; BA-CAR-002 INT-02.T2): written when any
+            // applied outcome holds a hash, so snapshots from before keep their hash and still restore cleanly.
+            let outcome_hashes: BTreeMap<String, Value> = self
+                .applied_outcomes
+                .iter()
+                .filter_map(|(id, h)| h.as_ref().map(|h| (id.clone(), h.as_str().into())))
+                .collect();
+            if !outcome_hashes.is_empty() {
+                m.insert("applied_outcome_hashes".into(), Value::Map(outcome_hashes));
+            }
             // Proposals an Observation deployment emitted and the host has not taken (V-003): written when there are any.
             if !self.observation_proposals.is_empty() {
                 m.insert("observation_proposals".into(), Value::List(self.observation_proposals.iter().map(ActionIntent::to_value).collect()));
@@ -6032,7 +6062,7 @@ struct Restored {
     intents: BTreeMap<String, ActionIntent>,
     /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
     provider_cursors: Option<BTreeMap<String, u64>>,
-    applied_outcomes: BTreeSet<String>,
+    applied_outcomes: BTreeMap<String, Option<String>>,
     handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
@@ -6129,7 +6159,25 @@ impl Restored {
         let deferred_observations: VecDeque<Observation> = list_of(body, "deferred_observations").iter().filter_map(Observation::from_value).collect();
         let host_inbox: VecDeque<Observation> = list_of(body, "host_inbox").iter().filter_map(Observation::from_value).collect();
         let host_offered_in_tx: Vec<Observation> = body.get("provisional_before").map(|p| list_of(p, "offered").iter().filter_map(Observation::from_value).collect()).unwrap_or_default();
-        let applied_outcomes: BTreeSet<String> = list_of(body, "applied_outcomes").iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        let mut applied_outcomes: BTreeMap<String, Option<String>> = list_of(body, "applied_outcomes")
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| (s.to_string(), None)))
+            .collect();
+        if let Some(hashes) = body.get("applied_outcome_hashes") {
+            let map = hashes
+                .as_map()
+                .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "applied_outcome_hashes must be a map"))?;
+            for (id, hv) in map {
+                let hash = hv
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("applied_outcome_hashes[{id}] must be non-empty text")))?;
+                let slot = applied_outcomes.get_mut(id).ok_or_else(|| {
+                    NexusError::new(ErrorCode::InvalidSchema, format!("applied_outcome_hashes names unknown applied outcome {id}"))
+                })?;
+                *slot = Some(hash.to_string());
+            }
+        }
         let provider_cursors = st
             .get("provider_cursors")
             .and_then(Value::as_map)
@@ -6933,7 +6981,7 @@ impl nexus::DecisionCollector for AnimusKernel {
                 intent_id: receipt.operation_id.clone(),
                 outcome_id: format!("{}:outcome", receipt.operation_id),
                 status,
-                completion_tick: self.tick,
+                completion_tick: 0,
                 effects: Value::Map(BTreeMap::new()),
                 event_refs: receipt.event_refs.clone(),
                 reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),

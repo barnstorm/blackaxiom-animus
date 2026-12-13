@@ -199,17 +199,23 @@ fn v008_v009_v010_v022_contention_idempotency_reconcile_and_trade() {
     assert_eq!(k.reconcile_intent("intent:1", "world").unwrap(), IntentStatus::Committed);
     assert_eq!(k.intents["intent:1"].status, IntentStatus::Committed);
 
-    // V-009: Duplicate outcome delivery applies only once
+    // V-009 + BA-CAR-002 INT-02.T2: Identical duplicate outcome delivery applies only once, while a conflicting
+    // payload with the same outcome_id is refused with DuplicateConflict and zero mutation (NEXUS §9).
+    let committed_refs = k.provider_mut("world").unwrap().status("c1").unwrap().event_refs;
     let dup = ActionOutcome {
         intent_id: "intent:1".into(),
         outcome_id: "reconciled:c1".into(),
         status: IntentStatus::Committed,
-        completion_tick: 1,
+        completion_tick: 0,
         effects: Value::Null,
-        event_refs: vec![],
-        reason_code: "DUP".into(),
+        event_refs: committed_refs,
+        reason_code: "RECONCILED".into(),
     };
-    assert_eq!(k.apply_outcome(dup).unwrap(), false);
+    assert_eq!(k.apply_outcome(dup.clone()).unwrap(), false);
+    let conflict = ActionOutcome { reason_code: "DUP".into(), ..dup.clone() };
+    assert_eq!(k.apply_outcome(conflict).unwrap_err().code, ErrorCode::DuplicateConflict);
+    let conflict_refs = ActionOutcome { event_refs: vec!["world:event:other".into()], ..dup };
+    assert_eq!(k.apply_outcome(conflict_refs).unwrap_err().code, ErrorCode::DuplicateConflict);
 
     // V-022: Cross-authority trade compensates Authority A when Authority B commit fails
     let mut pa = ReferenceGraphWorld::new("auth_a");

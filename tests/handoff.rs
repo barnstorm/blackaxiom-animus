@@ -494,3 +494,115 @@ fn int_02_t1_handoff_preserves_intent_and_activity_confirmed_progress_under_new_
     assert_eq!(restored.activities["activity.shift"].confirmed_units, 6);
     assert_eq!(restored.activities["activity.shift"].status, ActivityStatus::Completed);
 }
+
+/// BA-CAR-002 INT-02.T2 ("Duplicate delivery of the same outcome produces no duplicate effect; conflicting payloads
+/// with the same identity are refused"); NEXUS §9 ("Store a canonical semantic payload hash for each operation ID.
+/// Return the original receipt on identical duplicate submission. Reject the same ID with a different payload");
+/// ANIMUS §11.2, V-009, I-12. Applied outcomes persist their canonical payload hashes in the snapshot across
+/// `apply_outcome`, `apply_outcome_from`, C ABI `al_receive`, and `DecisionCollector::apply_outcome`.
+#[test]
+fn int_02_t2_applied_outcomes_remember_canonical_payload_hash_and_refuse_conflicting_duplicates() {
+    use animus::abi::{al_receive, AlInstance, AlView, AL_CONFLICT, AL_OK};
+    use animus::types::ActionOutcome;
+    let (mut k, id) = working();
+    k.agents.get_mut("agent:a").unwrap().needs.insert("hunger".into(), 500);
+
+    let first = ActionOutcome {
+        intent_id: id.clone(),
+        outcome_id: "out:1".into(),
+        status: IntentStatus::Committed,
+        completion_tick: 1,
+        effects: Value::map([("satisfy_need", "hunger".into()), ("amount", 100.into())]),
+        event_refs: vec!["world:ev:1".into()],
+        reason_code: "OK".into(),
+    };
+    assert!(k.apply_outcome(first.clone()).unwrap());
+    assert_eq!(k.agents["agent:a"].needs["hunger"], 400);
+    assert_eq!(k.plans["agent:a"].next_step, 1);
+
+    // Identical duplicate: idempotent no-op with zero state or event-log mutation.
+    let hash_after_first = k.state_hash();
+    let log_len = k.event_log.len();
+    assert!(!k.apply_outcome(first.clone()).unwrap());
+    assert_eq!(k.state_hash(), hash_after_first);
+    assert_eq!(k.agents["agent:a"].needs["hunger"], 400);
+    assert_eq!(k.plans["agent:a"].next_step, 1);
+    assert_eq!(k.event_log.len(), log_len);
+
+    // Conflicting payloads with the same outcome_id: DuplicateConflict with zero mutation.
+    let conflicts = [
+        ("status", ActionOutcome { status: IntentStatus::Failed, ..first.clone() }),
+        ("reason_code", ActionOutcome { reason_code: "ALT_REASON".into(), ..first.clone() }),
+        ("effects", ActionOutcome { effects: Value::map([("satisfy_need", "hunger".into()), ("amount", 200.into())]), ..first.clone() }),
+        ("event_refs", ActionOutcome { event_refs: vec!["world:ev:2".into()], ..first.clone() }),
+        ("completion_tick", ActionOutcome { completion_tick: 9, ..first.clone() }),
+        ("intent_id", ActionOutcome { intent_id: "intent:other".into(), ..first.clone() }),
+    ];
+    for (field, conflicting) in &conflicts {
+        let err = k.apply_outcome(conflicting.clone()).expect_err(&format!("conflicting {field} must fail"));
+        assert_eq!(err.code, ErrorCode::DuplicateConflict, "conflicting {field}: {err:?}");
+        assert_eq!(k.state_hash(), hash_after_first, "conflicting {field} mutated state");
+        assert_eq!(k.event_log.len(), log_len, "conflicting {field} mutated event log");
+    }
+
+    // Snapshot persists applied_outcome_hashes; restored kernel enforces identical vs conflicting duplicates.
+    let snap = k.export_snapshot();
+    let hashes = snap.get("body").and_then(|b| b.get("applied_outcome_hashes")).and_then(Value::as_map).expect("snapshot persists applied_outcome_hashes");
+    assert_eq!(hashes.get("out:1").and_then(Value::as_str), Some(first.payload_hash().as_str()));
+    let (mut restored, _) = working();
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.state_hash(), hash_after_first);
+    assert!(!restored.apply_outcome(first.clone()).unwrap(), "restored kernel treats identical duplicate as no-op");
+    for (field, conflicting) in &conflicts {
+        let err = restored.apply_outcome(conflicting.clone()).expect_err(&format!("restored conflicting {field} must fail"));
+        assert_eq!(err.code, ErrorCode::DuplicateConflict, "restored conflicting {field}: {err:?}");
+        assert_eq!(restored.state_hash(), hash_after_first);
+    }
+
+    // Through apply_outcome_from and C ABI al_receive after handoff.
+    let (k2, id2) = working();
+    let mut inst = AlInstance { kernel: k2, outbox: Default::default() };
+    let mut comp = Composition::new("sess:h", &Slots { clock: "host:clock".into(), agency: Some("animus:handoff".into()), ..Slots::default() }, &[&inst.kernel]).unwrap();
+    let req = request(&inst.kernel, "host:claim:1", "host:view", 1);
+    comp.hand_off(&mut inst.kernel, req).unwrap();
+    let send = |inst: &mut AlInstance, message: &Value| -> i32 {
+        let mut m = message.as_map().cloned().unwrap();
+        m.insert("type".into(), "outcome".into());
+        let text = nexus::json::encode(&Value::Map(m));
+        unsafe { al_receive(inst as *mut AlInstance, AlView { data: text.as_ptr(), len: text.len() }) }
+    };
+    let good = report(&id2, "done:from");
+    assert_eq!(send(&mut inst, &good.to_value_from("host:view", 2)), AL_OK);
+    let h2 = inst.kernel.state_hash();
+    assert_eq!(send(&mut inst, &good.to_value_from("host:view", 2)), AL_OK, "identical duplicate via ABI is idempotent");
+    let bad = ActionOutcome { status: IntentStatus::Failed, reason_code: "FAIL".into(), ..good.clone() };
+    assert_eq!(inst.kernel.apply_outcome_from(bad.clone(), "host:view", 2).unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(send(&mut inst, &bad.to_value_from("host:view", 2)), AL_CONFLICT, "conflicting duplicate via ABI is AL_CONFLICT");
+    assert_eq!(inst.kernel.state_hash(), h2);
+
+    // Through DecisionCollector::apply_outcome (public NEXUS contract): identical receipt is idempotent even at a
+    // later tick; conflicting receipt for the same operation_id returns DuplicateConflict with zero mutation.
+    let (mut k3, id3) = working();
+    let mut r_ok = Receipt::new(&id3, Status::Completed);
+    r_ok.event_refs = vec!["world:ev:10".into()];
+    nexus::DecisionCollector::apply_outcome(&mut k3, &r_ok).unwrap();
+    let h3 = k3.state_hash();
+    nexus::DecisionCollector::apply_outcome(&mut k3, &r_ok).unwrap();
+    assert_eq!(k3.state_hash(), h3);
+    let mut r_conflict_status = Receipt::new(&id3, Status::Failed);
+    r_conflict_status.event_refs = vec!["world:ev:10".into()];
+    assert_eq!(nexus::DecisionCollector::apply_outcome(&mut k3, &r_conflict_status).unwrap_err().code, ErrorCode::DuplicateConflict);
+    let mut r_conflict_refs = Receipt::new(&id3, Status::Completed);
+    r_conflict_refs.event_refs = vec!["world:ev:99".into()];
+    assert_eq!(nexus::DecisionCollector::apply_outcome(&mut k3, &r_conflict_refs).unwrap_err().code, ErrorCode::DuplicateConflict);
+    let mut r_conflict_code = Receipt::new(&id3, Status::Completed);
+    r_conflict_code.event_refs = vec!["world:ev:10".into()];
+    r_conflict_code.code = Some(ErrorCode::PreconditionFailed);
+    assert_eq!(nexus::DecisionCollector::apply_outcome(&mut k3, &r_conflict_code).unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(k3.state_hash(), h3);
+    // And identical receipt re-delivered after advancing a tick stays idempotent (Receipt carries no tick).
+    k3.step(2, 10).unwrap();
+    let h3_t2 = k3.state_hash();
+    nexus::DecisionCollector::apply_outcome(&mut k3, &r_ok).unwrap();
+    assert_eq!(k3.state_hash(), h3_t2);
+}

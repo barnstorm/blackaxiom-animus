@@ -327,6 +327,13 @@ pub struct ActionOutcome {
 }
 
 impl ActionOutcome {
+    /// Canonical SHA-256 hash of the outcome's semantic payload (NEXUS §9, I-12; BA-CAR-002 INT-02.T2):
+    /// covers intent_id, outcome_id, status, completion_tick, effects, event_refs, and reason_code so an identical
+    /// redelivery is idempotent and a conflicting payload under the same `outcome_id` is refused `DuplicateConflict`.
+    pub fn payload_hash(&self) -> String {
+        nexus::json::hash(&self.to_value())
+    }
+
     /// The outcome as a message carries it (spec 11.2: "A terminal outcome must include the intent identifier,
     /// status, completion tick, actual effects or committed event references, consumed resources, and reason
     /// code"). What an executor consumed is among the effects it reports.
