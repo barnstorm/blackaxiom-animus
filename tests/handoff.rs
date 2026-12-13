@@ -355,3 +355,142 @@ fn after_a_hand_over_an_outcome_that_names_no_executor_is_refused() {
     nexus::DecisionCollector::apply_outcome(&mut restored, &receipt).unwrap();
     assert_eq!(restored.intents[&id].status, IntentStatus::Committed);
 }
+
+/// BA-CAR-002 INT-02.T1 ("The new executor continues from confirmed progress under a new epoch. A late outcome from
+/// the old executor is refused"); NEXUS §13 ("Preserve entity identity, progress, resource claims, and operation ID");
+/// ANIMUS §12.2 steps 3-8, Addendum A4.2 & A10. Confirmed progress on both open intents and active `ActivityInstance`s
+/// is exported in `execution_checkpoint`, preserved and resumed under the new epoch by `hand_off`, survives save and
+/// restore, and rejects late old-executor progress reports or outcomes with zero state mutation.
+#[test]
+fn int_02_t1_handoff_preserves_intent_and_activity_confirmed_progress_under_new_epoch_and_fences_old_executor() {
+    use animus::agency::{ActivityInstance, ActivityStatus};
+    let (mut k, id) = working();
+    // Reset intent progress to 0 and advance it through the fenced executor progress API under epoch 1.
+    k.intents.get_mut(&id).unwrap().progress = 0;
+    k.intents.get_mut(&id).unwrap().reservations = vec!["res:1".into()];
+
+    // One active persistent activity linked to the open intent, plus one already-completed activity (must not appear
+    // in the resumable execution checkpoint).
+    let mut shift = ActivityInstance::new("activity.shift", "def:shift", "agent:a", 6, 1);
+    shift.goal_refs = vec!["goal:done".into()];
+    shift.active_intent_ids = vec![id.clone()];
+    shift.reservation_refs = vec!["res:1".into()];
+    k.start_activity(shift).unwrap();
+    let mut done_act = ActivityInstance::new("activity.past", "def:shift", "agent:a", 1, 0);
+    done_act.record_confirmed_progress(1).unwrap();
+    done_act.status = ActivityStatus::Completed;
+    k.activities.insert(done_act.activity_id.clone(), done_act);
+
+    // Record confirmed progress under the initial executor (epoch 1).
+    assert_eq!(k.report_intent_progress_from(&id, 400, DEFAULT_EXECUTOR, 1).unwrap(), 400);
+    assert_eq!(k.report_activity_progress_from("activity.shift", 2, DEFAULT_EXECUTOR, 1).unwrap(), 2);
+    assert_eq!(k.intents[&id].progress, 400);
+    assert_eq!(k.activities["activity.shift"].confirmed_units, 2);
+    assert_eq!(k.activities["activity.shift"].executor_id.as_deref(), Some(DEFAULT_EXECUTOR));
+    assert_eq!(k.activities["activity.shift"].execution_epoch, Some(1));
+
+    // Invalid progress updates fail closed with zero mutation.
+    let before_invalid = k.state_hash();
+    assert_eq!(k.report_intent_progress_from(&id, 300, DEFAULT_EXECUTOR, 1).unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(k.report_intent_progress_from(&id, 1001, DEFAULT_EXECUTOR, 1).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(k.report_activity_progress_from("activity.shift", -1, DEFAULT_EXECUTOR, 1).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(k.state_hash(), before_invalid);
+
+    // Checkpoint includes intent progress AND active (non-terminal) activity confirmed progress.
+    let cp1 = ActivityHandoff::execution_checkpoint(&k, "agent:a").unwrap();
+    let cp_intents = cp1.get("intents").and_then(Value::as_list).unwrap();
+    assert_eq!(cp_intents.len(), 1);
+    assert_eq!(cp_intents[0].get("id").and_then(Value::as_str), Some(id.as_str()));
+    assert_eq!(cp_intents[0].get("progress"), Some(&Value::Int(400)), "intent confirmed progress in checkpoint: {cp1:?}");
+    assert_eq!(cp_intents[0].get("reservations"), Some(&Value::List(vec!["res:1".into()])));
+    let cp_acts = cp1.get("activities").and_then(Value::as_list).expect("activities in execution_checkpoint");
+    assert_eq!(cp_acts.len(), 1, "only non-terminal activities are in checkpoint: {cp_acts:?}");
+    assert_eq!(cp_acts[0].get("activity_id").and_then(Value::as_str), Some("activity.shift"));
+    assert_eq!(cp_acts[0].get("confirmed_units"), Some(&Value::Int(2)));
+    assert_eq!(cp_acts[0].get("required_units"), Some(&Value::Int(6)));
+    assert_eq!(cp_acts[0].get("executor").and_then(Value::as_str), Some(DEFAULT_EXECUTOR));
+    assert_eq!(cp_acts[0].get("execution_epoch"), Some(&Value::Int(1)));
+
+    // Handoff at a barrier moves lease, open intent, and active activity to host:embodied at epoch 2.
+    let mut comp = Composition::new("sess:h", &Slots { clock: "host:clock".into(), agency: Some("animus:handoff".into()), ..Slots::default() }, &[&k]).unwrap();
+    // Stale checkpoint regressing confirmed progress is refused atomically with zero mutation.
+    let mut regressed_cp = cp1.clone();
+    if let Value::Map(m) = &mut regressed_cp {
+        if let Some(Value::List(acts)) = m.get_mut("activities") {
+            if let Some(Value::Map(a)) = acts.get_mut(0) {
+                a.insert("confirmed_units".into(), Value::Int(1));
+            }
+        }
+    }
+    let bad_req = HandoffRequest { checkpoint: regressed_cp, resource_claims: vec!["res:1".into()], ..request(&k, "host:claim:stale", "host:embodied", 1) };
+    let before_bad = k.state_hash();
+    assert_eq!(comp.hand_off(&mut k, bad_req).unwrap_err().code, ErrorCode::RevisionConflict);
+    assert_eq!(k.state_hash(), before_bad, "regressed checkpoint mutates nothing");
+
+    // Valid handoff transfers confirmed progress under epoch 2, resuming from newer safe-point confirmed progress
+    // carried by the checkpoint (intent 450, activity 3).
+    let mut safe_cp = cp1.clone();
+    if let Value::Map(m) = &mut safe_cp {
+        if let Some(Value::List(intents)) = m.get_mut("intents") {
+            if let Some(Value::Map(im)) = intents.get_mut(0) {
+                im.insert("progress".into(), Value::Int(450));
+            }
+        }
+        if let Some(Value::List(acts)) = m.get_mut("activities") {
+            if let Some(Value::Map(am)) = acts.get_mut(0) {
+                am.insert("confirmed_units".into(), Value::Int(3));
+            }
+        }
+    }
+    let req = HandoffRequest { checkpoint: safe_cp, resource_claims: vec!["res:1".into()], ..request(&k, "host:claim:1", "host:embodied", 1) };
+    let receipt = comp.hand_off(&mut k, req).unwrap();
+    assert_eq!(receipt.authority_revision.as_deref(), Some("epoch:2"));
+    assert_eq!(receipt.details.get("intents"), Some(&Value::List(vec![id.as_str().into()])));
+    assert_eq!(receipt.details.get("activities"), Some(&Value::List(vec!["activity.shift".into()])));
+    assert_eq!(k.intents[&id].executor_id, "host:embodied");
+    assert_eq!(k.intents[&id].execution_epoch, 2);
+    assert_eq!(k.intents[&id].progress, 450);
+    let act = &k.activities["activity.shift"];
+    assert_eq!((act.executor_id.as_deref(), act.execution_epoch, act.confirmed_units, act.status), (Some("host:embodied"), Some(2), 3, ActivityStatus::Active));
+
+    // Next checkpoint reflects transferred executor, epoch 2, and preserved confirmed progress.
+    let cp2 = ActivityHandoff::execution_checkpoint(&k, "agent:a").unwrap();
+    assert_eq!(cp2.get("intents").and_then(Value::as_list).unwrap()[0].get("progress"), Some(&Value::Int(450)));
+    let cp2_act = &cp2.get("activities").and_then(Value::as_list).unwrap()[0];
+    assert_eq!((cp2_act.get("confirmed_units"), cp2_act.get("executor").and_then(Value::as_str), cp2_act.get("execution_epoch")), (Some(&Value::Int(3)), Some("host:embodied"), Some(&Value::Int(2))));
+
+    // Late progress reports and late outcomes from the old executor (or wrong epoch/holder) are refused with zero state mutation.
+    let before_fenced = k.state_hash();
+    assert_eq!(k.report_intent_progress_from(&id, 600, DEFAULT_EXECUTOR, 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.report_intent_progress_from(&id, 600, DEFAULT_EXECUTOR, 2).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.report_intent_progress_from(&id, 600, "host:embodied", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.report_activity_progress_from("activity.shift", 1, DEFAULT_EXECUTOR, 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.report_activity_progress_from("activity.shift", 1, DEFAULT_EXECUTOR, 2).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.report_activity_progress_from("activity.shift", 1, "host:embodied", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.apply_outcome_from(report(&id, "late:1"), DEFAULT_EXECUTOR, 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(k.state_hash(), before_fenced, "fenced progress/outcomes leave canonical state hash unchanged");
+    assert_eq!(k.intents[&id].progress, 450);
+    assert_eq!(k.activities["activity.shift"].confirmed_units, 3);
+
+    // New executor continues from confirmed progress under epoch 2.
+    assert_eq!(k.report_intent_progress_from(&id, 750, "host:embodied", 2).unwrap(), 750);
+    assert_eq!(k.report_activity_progress_from("activity.shift", 2, "host:embodied", 2).unwrap(), 5);
+    assert_eq!(k.activities["activity.shift"].status, ActivityStatus::Active);
+
+    // Save/restore mid-execution preserves transferred executor, epoch, and confirmed progress, and keeps fencing epoch 1.
+    let snap = k.export_snapshot();
+    let (mut restored, _) = working();
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.state_hash(), k.state_hash());
+    assert_eq!(restored.intents[&id].progress, 750);
+    assert_eq!(restored.activities["activity.shift"].confirmed_units, 5);
+    assert_eq!(restored.activities["activity.shift"].executor_id.as_deref(), Some("host:embodied"));
+    assert_eq!(restored.activities["activity.shift"].execution_epoch, Some(2));
+    assert_eq!(restored.report_activity_progress_from("activity.shift", 1, DEFAULT_EXECUTOR, 1).unwrap_err().code, ErrorCode::NotAuthorised);
+
+    // New executor commits final outcome: completes both the intent and the activity (5 + 1 = 6 required_units).
+    assert!(restored.apply_outcome_from(report(&id, "done:2"), "host:embodied", 2).unwrap());
+    assert_eq!(restored.intents[&id].status, IntentStatus::Committed);
+    assert_eq!(restored.activities["activity.shift"].confirmed_units, 6);
+    assert_eq!(restored.activities["activity.shift"].status, ActivityStatus::Completed);
+}

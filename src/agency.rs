@@ -84,6 +84,10 @@ pub struct ActivityInstance {
     pub next_wake_tick: Tick,
     pub revision: u64,
     pub interruption_cause: Option<String>,
+    /// The executor currently carrying out this activity and the lease epoch under which it acts (NEXUS §13;
+    /// ANIMUS §12.2, Addendum A4.2, A10; BA-CAR-002 INT-02.T1). Written to snapshots only when set.
+    pub executor_id: Option<String>,
+    pub execution_epoch: Option<u64>,
 }
 
 impl ActivityInstance {
@@ -107,6 +111,8 @@ impl ActivityInstance {
             next_wake_tick: tick,
             revision: 1,
             interruption_cause: None,
+            executor_id: None,
+            execution_epoch: None,
         }
     }
 
@@ -172,6 +178,12 @@ impl ActivityInstance {
             if let Some(cause) = &self.interruption_cause {
                 m.insert("interruption_cause".into(), cause.as_str().into());
             }
+            if let Some(executor) = &self.executor_id {
+                m.insert("executor_id".into(), executor.as_str().into());
+            }
+            if let Some(epoch) = self.execution_epoch {
+                m.insert("execution_epoch".into(), (epoch as i64).into());
+            }
         }
         v
     }
@@ -199,6 +211,16 @@ impl ActivityInstance {
         a.active_intent_ids = list("active_intent_ids");
         a.reservation_refs = list("reservation_refs");
         a.interruption_cause = v.get("interruption_cause").and_then(Value::as_str).map(str::to_string);
+        a.executor_id = match v.get("executor_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) => Some(s.clone()),
+            Some(_) => return None,
+        };
+        a.execution_epoch = match v.get("execution_epoch") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(e)) if *e >= 0 => Some(*e as u64),
+            Some(_) => return None,
+        };
         Some(a)
     }
 }

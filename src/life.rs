@@ -426,6 +426,10 @@ impl AnimusKernel {
         let cp = self.fidelity.transition(agent, target, executor, now, 0, active, Vec::new(), force)?;
         // A new profile may decide more or less often; let the agent decide at once under it.
         agent.next_decision_tick = now;
+        for act in self.activities.values_mut().filter(|a| a.subject_id == agent_id && !a.status.is_terminal()) {
+            act.executor_id = Some(executor.to_string());
+            act.execution_epoch = Some(cp.execution_epoch);
+        }
         self.fidelity_released.remove(agent_id);
         self.record_event(agent_id, event::FIDELITY_CHANGED, target.as_str(), reason);
         Ok(cp)

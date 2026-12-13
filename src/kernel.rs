@@ -1656,6 +1656,12 @@ impl AnimusKernel {
         if activity.status == ActivityStatus::Proposed {
             activity.transition(ActivityStatus::Active)?;
         }
+        if activity.executor_id.is_none() {
+            if let Some(lease) = self.fidelity.leases.current(&activity.subject_id) {
+                activity.executor_id = Some(lease.holder.clone());
+                activity.execution_epoch = Some(lease.epoch);
+            }
+        }
         let id = activity.activity_id.clone();
         if let Some(n) = id.strip_prefix("activity.").and_then(|s| s.parse::<u64>().ok()) {
             self.next_activity_seq = self.next_activity_seq.max(n.saturating_add(1));
@@ -1783,6 +1789,10 @@ impl AnimusKernel {
                     act.interruptible = def.interruptible;
                 }
                 act.transition(ActivityStatus::Active)?;
+                if let Some(lease) = self.fidelity.leases.current(&subj) {
+                    act.executor_id = Some(lease.holder.clone());
+                    act.execution_epoch = Some(lease.epoch);
+                }
                 self.activities.insert(aid.clone(), act);
                 self.record_event(&subj, event::ROUTINE_OCCURRENCE_CREATED, &occ_key, "DUE");
             }
@@ -5222,6 +5232,81 @@ impl AnimusKernel {
         self.apply_outcome_from(outcome, &executor_id, execution_epoch)
     }
 
+    /// Records confirmed progress (`0..=1000`) on an open intent from the executor holding the actor's current lease
+    /// at `execution_epoch` (spec 12.2, NEXUS §13, I-14; BA-CAR-002 INT-02.T1). A late or wrong-epoch report is
+    /// refused with `NotAuthorised`, one `outcome.rejected` (`STALE_EPOCH`) event, and zero state mutation; a
+    /// non-monotonic regression or out-of-range value is refused without mutation.
+    pub fn report_intent_progress_from(&mut self, intent_id: &str, progress: i64, executor_id: &str, execution_epoch: u64) -> Result<i64> {
+        let (agent_id, current_executor, current_epoch, status, current_progress) = {
+            let intent = self
+                .intents
+                .get(intent_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {intent_id}")))?;
+            (intent.agent_id.clone(), intent.executor_id.clone(), intent.execution_epoch, intent.status, intent.progress)
+        };
+        let lease_fenced = self.fidelity.leases.current(&agent_id).is_some()
+            && self.fidelity.validate_epoch(&agent_id, executor_id, execution_epoch).is_err();
+        if lease_fenced || current_executor != executor_id || current_epoch != execution_epoch {
+            self.record_event(&agent_id, event::OUTCOME_REJECTED, intent_id, "STALE_EPOCH");
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("stale executor progress report for intent {intent_id} (executor {executor_id} epoch {execution_epoch})"),
+            ));
+        }
+        if status.is_terminal() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("intent {intent_id} is already {}", status.as_str())));
+        }
+        if !(0..=1000).contains(&progress) {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("intent progress {progress} must be in 0..=1000")));
+        }
+        if progress < current_progress {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("intent {intent_id} progress {progress} cannot regress below confirmed progress {current_progress}"),
+            ));
+        }
+        let intent = self.intents.get_mut(intent_id).expect("checked above");
+        intent.progress = progress;
+        Ok(intent.progress)
+    }
+
+    /// Records confirmed progress units on an active (or suspending) `ActivityInstance` from the executor holding
+    /// the subject's current lease at `execution_epoch` (addendum A4.1, A4.2, A10; NEXUS §13, I-14; BA-CAR-002
+    /// INT-02.T1). A late or wrong-epoch report is refused with `NotAuthorised`, one `outcome.rejected`
+    /// (`STALE_EPOCH`) event, and zero state mutation.
+    pub fn report_activity_progress_from(&mut self, activity_id: &str, units: i64, executor_id: &str, execution_epoch: u64) -> Result<i64> {
+        let (subject_id, act_executor, act_epoch, status) = {
+            let act = self
+                .activities
+                .get(activity_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown activity {activity_id}")))?;
+            (act.subject_id.clone(), act.executor_id.clone(), act.execution_epoch, act.status)
+        };
+        let lease_fenced = self.fidelity.leases.current(&subject_id).is_some()
+            && self.fidelity.validate_epoch(&subject_id, executor_id, execution_epoch).is_err();
+        let act_fenced = act_executor.as_deref().is_some_and(|e| e != executor_id)
+            || act_epoch.is_some_and(|ep| ep != execution_epoch);
+        if lease_fenced || act_fenced {
+            self.record_event(&subject_id, event::OUTCOME_REJECTED, activity_id, "STALE_EPOCH");
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("stale executor progress report for activity {activity_id} (executor {executor_id} epoch {execution_epoch})"),
+            ));
+        }
+        if !matches!(status, ActivityStatus::Active | ActivityStatus::Suspending) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("activity {activity_id} is {} and cannot record progress", status.as_str()),
+            ));
+        }
+        let act = self.activities.get_mut(activity_id).expect("checked above");
+        act.record_confirmed_progress(units)?;
+        if act.status == ActivityStatus::Suspending && act.confirmed_units >= act.required_units {
+            act.transition(ActivityStatus::Completed)?;
+        }
+        Ok(act.confirmed_units)
+    }
+
     /// Applies an outcome an executor reports under its own name and the epoch of the lease it acted under (an
     /// outcome message that names `executor_id` and `execution_epoch`, read by `ActionOutcome::reporter_of`). It is
     /// taken only from the executor that holds the actor's lease at that epoch: a report from one a transition or a
@@ -6896,8 +6981,9 @@ impl nexus::DecisionCollector for AnimusKernel {
 pub const CHECKPOINT_VERSION: u32 = 1;
 
 impl nexus::ActivityHandoff for AnimusKernel {
-    /// The actor's resumable activity at a safe point (spec 12.2 step 3): its profile, executor and epoch, where
-    /// it is, the tick, and the intents of it that are not terminal with their reservations and epochs, as data
+    /// The actor's resumable activity at a safe point (spec 12.2 step 3; addendum A4.2, A10; NEXUS §13): its profile,
+    /// executor and epoch, where it is, the tick, its open intents with their confirmed progress, reservations and
+    /// epochs, and its non-terminal `ActivityInstance`s with their confirmed progress, executors and epochs, as data
     /// the destination executor needs to carry the activity on. Between ticks is a safe point; the composition
     /// hands over only at a barrier.
     fn execution_checkpoint(&self, actor_id: &str) -> Result<Value> {
@@ -6914,7 +7000,28 @@ impl nexus::ActivityHandoff for AnimusKernel {
                     ("status", i.status.as_str().into()),
                     ("executor", i.executor_id.as_str().into()),
                     ("execution_epoch", (i.execution_epoch as i64).into()),
+                    ("progress", i.progress.into()),
                     ("reservations", Value::List(i.reservations.iter().map(|r| r.as_str().into()).collect())),
+                ])
+            })
+            .collect();
+        let activities: Vec<Value> = self
+            .activities
+            .values()
+            .filter(|act| act.subject_id == actor_id && !act.status.is_terminal())
+            .map(|act| {
+                Value::map([
+                    ("activity_id", act.activity_id.as_str().into()),
+                    ("definition_id", act.definition_id.as_str().into()),
+                    ("status", act.status.as_str().into()),
+                    ("confirmed_units", act.confirmed_units.into()),
+                    ("estimated_units", act.estimated_units.into()),
+                    ("required_units", act.required_units.into()),
+                    ("executor", act.executor_id.as_deref().unwrap_or(lease.holder.as_str()).into()),
+                    ("execution_epoch", (act.execution_epoch.unwrap_or(lease.epoch) as i64).into()),
+                    ("active_intent_ids", Value::List(act.active_intent_ids.iter().map(|id| id.as_str().into()).collect())),
+                    ("reservation_refs", Value::List(act.reservation_refs.iter().map(|r| r.as_str().into()).collect())),
+                    ("revision", (act.revision as i64).into()),
                 ])
             })
             .collect();
@@ -6926,21 +7033,23 @@ impl nexus::ActivityHandoff for AnimusKernel {
             ("location", a.location.as_deref().map_or(Value::Null, Value::from)),
             ("tick", self.tick.into()),
             ("intents", Value::List(intents)),
+            ("activities", Value::List(activities)),
         ]))
     }
 
-    /// Transfers the actor (spec 12.2 steps 5 to 7; AUTH-006, AUTH-007; I-14): the executor named holds the actor's
-    /// lease at the revoked epoch, the checkpoint version is one the kernel supports and is the actor's own, the
-    /// granted epoch is the next one; then the old lease is revoked and the new one granted at that epoch. Any
-    /// refusal leaves the prior executor's lease as it was. The actor's intents from here carry the new epoch,
-    /// so a late result from the old executor is fenced when it comes (I-14).
+    /// Transfers the actor (spec 12.2 steps 5 to 7; AUTH-006, AUTH-007; I-14; BA-CAR-002 INT-02.T1): the executor
+    /// named holds the actor's lease at the revoked epoch, the checkpoint version is one the kernel supports and is
+    /// the actor's own, the granted epoch is the next one, and any confirmed progress carried by the checkpoint is
+    /// valid and not behind what is already confirmed; then the old lease is revoked and the new one granted at that
+    /// epoch. Any refusal leaves the prior executor's lease, intents and activities as they were.
     ///
-    /// An intent of the actor that is open at the hand-over goes with it (NEXUS §13: "Preserve entity identity,
-    /// progress, resource claims, and operation ID"; spec 12.2 step 8: "Resume execution from the checkpoint"; I-14:
-    /// "Revoked epoch cannot commit effects"): it keeps its id, its state,
-    /// its progress and its reservations, and its executor and epoch of record become the new lease's. The new
-    /// executor reports its outcome; a report under an earlier executor or epoch is refused
-    /// (`apply_outcome_from`). The receipt lists the intents that moved under `intents`.
+    /// Every open intent and non-terminal `ActivityInstance` of the actor goes with it (NEXUS §13: "Preserve entity
+    /// identity, progress, resource claims, and operation ID"; spec 12.2 step 8: "Resume execution from the
+    /// checkpoint"; I-14: "Revoked epoch cannot commit effects"): each keeps its id, state, confirmed progress and
+    /// reservations (resuming from any newer confirmed progress carried by the checkpoint), and its executor and
+    /// epoch of record become the new lease's. The new executor reports progress and outcomes; a report under an
+    /// earlier executor or epoch is refused (`report_intent_progress_from`, `report_activity_progress_from`,
+    /// `apply_outcome_from`). The receipt lists moved intents under `intents` and moved activities under `activities`.
     fn hand_off(&mut self, req: &HandoffRequest) -> Result<nexus::Receipt> {
         self.agent(&req.actor_id)?;
         self.fidelity.validate_epoch(&req.actor_id, &req.from_executor, req.revoked_epoch)?;
@@ -6953,12 +7062,86 @@ impl nexus::ActivityHandoff for AnimusKernel {
         if req.granted_epoch != req.revoked_epoch + 1 {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the epoch after {} is {}, not {}", req.revoked_epoch, req.revoked_epoch + 1, req.granted_epoch)));
         }
+        // Validate any intent and activity confirmed progress carried by the checkpoint before mutating anything.
+        let mut intent_progress_updates: BTreeMap<String, i64> = BTreeMap::new();
+        if let Some(cp_intents) = req.checkpoint.get("intents") {
+            let list = cp_intents.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "checkpoint intents must be a list"))?;
+            for entry in list {
+                let id = req_str(entry, "id")?;
+                if let Some(pv) = entry.get("progress") {
+                    let progress = pv
+                        .as_int()
+                        .filter(|p| (0..=1000).contains(p))
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("checkpoint intent {id} progress must be an integer in 0..=1000")))?;
+                    if let Some(existing) = self.intents.get(&id).filter(|i| i.agent_id == req.actor_id && !i.status.is_terminal()) {
+                        if progress < existing.progress {
+                            return Err(NexusError::new(
+                                ErrorCode::RevisionConflict,
+                                format!("checkpoint progress {progress} for intent {id} is behind confirmed progress {}", existing.progress),
+                            ));
+                        }
+                        if progress > existing.progress {
+                            intent_progress_updates.insert(id, progress);
+                        }
+                    }
+                }
+            }
+        }
+        let mut activity_progress_updates: BTreeMap<String, i64> = BTreeMap::new();
+        if let Some(cp_activities) = req.checkpoint.get("activities") {
+            let list = cp_activities.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "checkpoint activities must be a list"))?;
+            for entry in list {
+                let aid = req_str(entry, "activity_id")?;
+                if let Some(cv) = entry.get("confirmed_units") {
+                    let units = cv
+                        .as_int()
+                        .filter(|u| *u >= 0)
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("checkpoint activity {aid} confirmed_units must be a non-negative integer")))?;
+                    if let Some(existing) = self.activities.get(&aid).filter(|a| a.subject_id == req.actor_id && !a.status.is_terminal()) {
+                        if units > existing.required_units {
+                            return Err(NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                format!("checkpoint confirmed_units {units} for activity {aid} exceeds required_units {}", existing.required_units),
+                            ));
+                        }
+                        if units < existing.confirmed_units {
+                            return Err(NexusError::new(
+                                ErrorCode::RevisionConflict,
+                                format!("checkpoint confirmed_units {units} for activity {aid} is behind confirmed progress {}", existing.confirmed_units),
+                            ));
+                        }
+                        if units > existing.confirmed_units {
+                            activity_progress_updates.insert(aid, units);
+                        }
+                    }
+                }
+            }
+        }
+
         let lease = self.fidelity.grant_lease(&req.actor_id, &req.to_executor);
         let mut moved: Vec<Value> = Vec::new();
         for i in self.intents.values_mut().filter(|i| i.agent_id == req.actor_id && !i.status.is_terminal()) {
             i.executor_id = lease.holder.clone();
             i.execution_epoch = lease.epoch;
+            if let Some(&progress) = intent_progress_updates.get(&i.intent_id) {
+                i.progress = progress;
+            }
             moved.push(i.intent_id.as_str().into());
+        }
+        let mut moved_activities: Vec<Value> = Vec::new();
+        for act in self.activities.values_mut().filter(|a| a.subject_id == req.actor_id && !a.status.is_terminal()) {
+            act.executor_id = Some(lease.holder.clone());
+            act.execution_epoch = Some(lease.epoch);
+            if let Some(&target_units) = activity_progress_updates.get(&act.activity_id) {
+                let delta = target_units - act.confirmed_units;
+                act.record_confirmed_progress(delta)?;
+                if act.status == ActivityStatus::Suspending && act.confirmed_units >= act.required_units {
+                    act.transition(ActivityStatus::Completed)?;
+                }
+            } else {
+                act.revision += 1;
+            }
+            moved_activities.push(act.activity_id.as_str().into());
         }
         // From here an outcome for a moved intent must say who reports it (`apply_outcome`).
         self.handed_over.extend(moved.iter().filter_map(Value::as_str).map(str::to_string));
@@ -6973,6 +7156,7 @@ impl nexus::ActivityHandoff for AnimusKernel {
             ("granted_epoch", (lease.epoch as i64).into()),
             ("resource_claims", Value::List(req.resource_claims.iter().map(|c| c.as_str().into()).collect())),
             ("intents", Value::List(moved)),
+            ("activities", Value::List(moved_activities)),
         ]);
         Ok(r)
     }
