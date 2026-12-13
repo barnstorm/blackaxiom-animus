@@ -2543,6 +2543,9 @@ impl AnimusKernel {
         self.provisional_tx.insert(tx_id.into(), self.tick);
         self.host_offered_in_tx.clear();
         self.provisional_backup = Some((tx_id.into(), Backup::Cycle(Box::new(CycleState::capture(self)))));
+        for provider in self.decision_providers.values_mut() {
+            provider.prepare_provisional(tx_id);
+        }
         Ok(())
     }
 
@@ -2554,12 +2557,18 @@ impl AnimusKernel {
             self.provisional_backup = None;
             self.host_offered_in_tx.clear();
         }
+        for provider in self.decision_providers.values_mut() {
+            provider.commit_provisional(tx_id);
+        }
         Ok(())
     }
 
     pub fn abort_provisional(&mut self, tx_id: &str) -> Result<()> {
         if self.provisional_tx.remove(tx_id).is_none() {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
+        }
+        for provider in self.decision_providers.values_mut() {
+            provider.abort_provisional(tx_id);
         }
         if let Some((id, backup)) = self.provisional_backup.take() {
             if id == tx_id {

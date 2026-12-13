@@ -1226,4 +1226,23 @@ fn sys_r03_t3_recorded_provider_consumes_each_answer_exactly_once_and_reports_un
     assert_eq!(reuse.agents["agent:a"].current_goal, goal_before);
     assert_eq!(reuse.plans["agent:a"], plan_before);
     assert!(reuse.take_dispatched().iter().all(|i| i.agent_id != "agent:a"));
+
+    // 5. Provisional abort (I-08) releases provisional consumptions so the retried tick consumes each answer once
+    // and commits identically; committing finalizes the consumption permanently.
+    let mut aborted = pkg.instantiate().unwrap();
+    aborted.restore_snapshot(&snap_t1).unwrap();
+    aborted.register_decision_provider("host:det", Box::new(RecordedProvider::new("host:det", post_t1_records.clone()))).unwrap();
+    aborted.prepare_provisional("tx:fail").unwrap();
+    aborted.step(2, 100).unwrap();
+    aborted.abort_provisional("tx:fail").unwrap();
+    // Retry tick 2 and continue through tick 3 inside committed transactions.
+    for tick in 2..=3 {
+        let tx = format!("tx:ok:{tick}");
+        aborted.prepare_provisional(&tx).unwrap();
+        aborted.step(tick, 100).unwrap();
+        aborted.commit_provisional(&tx).unwrap();
+        commit_all(&mut aborted, tick);
+    }
+    assert_eq!(aborted.state_hash(), live_hash_t3, "aborted-then-retried replay matches live run");
+    assert!(aborted.unconsumed_decision_records().is_empty(), "every recorded answer consumed once after retry");
 }

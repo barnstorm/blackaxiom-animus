@@ -413,6 +413,12 @@ pub trait DecisionProvider {
     fn unconsumed_records(&self) -> Vec<DecisionRecord> {
         Vec::new()
     }
+    /// Begins tracking provisional lookups for `tx_id` so an aborted tick releases them for retry (NEXUS §11, I-08).
+    fn prepare_provisional(&mut self, _tx_id: &str) {}
+    /// Finalizes provisional lookups once `tx_id` commits.
+    fn commit_provisional(&mut self, _tx_id: &str) {}
+    /// Releases provisional lookups from an aborted `tx_id` so the retried tick can consume each answer once.
+    fn abort_provisional(&mut self, _tx_id: &str) {}
 }
 
 /// The kernel's own provider under [`REFERENCE_PROVIDER`] (decision D1 (a); spec 9.2, 10.2): the reference goal
@@ -600,6 +606,9 @@ pub struct RecordedProvider {
     records: Vec<DecisionRecord>,
     /// Per-record single-use consumption flags aligned with `records` (SYS-R03.T3).
     consumed: Vec<std::sync::atomic::AtomicBool>,
+    /// Indices consumed inside the currently open provisional transaction `(tx_id, indices)`, released if the
+    /// transaction aborts before commit (NEXUS §11, I-08; SYS-R03.T3).
+    provisional: std::sync::Mutex<Option<(String, Vec<usize>)>>,
     /// The provider version the replay stands for: named by the host (`with_version`), or the one version the ledger's
     /// records of this provider were made under (`new`). `Err` holds the versions of a ledger that mixes them and was
     /// given no version: such a ledger is the record of no one provider, and replays nothing.
@@ -616,6 +625,7 @@ impl Clone for RecordedProvider {
                 .iter()
                 .map(|c| std::sync::atomic::AtomicBool::new(c.load(std::sync::atomic::Ordering::Acquire)))
                 .collect(),
+            provisional: std::sync::Mutex::new(self.provisional.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             version: self.version.clone(),
         }
     }
@@ -634,7 +644,7 @@ impl RecordedProvider {
             _ => Err(versions.into_iter().collect()),
         };
         let consumed = (0..records.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        RecordedProvider { name, records, consumed, version }
+        RecordedProvider { name, records, consumed, provisional: std::sync::Mutex::new(None), version }
     }
 
     /// Replays `records` as the provider `name` at `version`: only the records made under that version answer, and
@@ -642,7 +652,7 @@ impl RecordedProvider {
     /// input context, and provider version").
     pub fn with_version(name: impl Into<String>, version: impl Into<String>, records: Vec<DecisionRecord>) -> Self {
         let consumed = (0..records.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        RecordedProvider { name: name.into(), records, consumed, version: Ok(version.into()) }
+        RecordedProvider { name: name.into(), records, consumed, provisional: std::sync::Mutex::new(None), version: Ok(version.into()) }
     }
 
     /// Number of records belonging to this provider that have been consumed.
@@ -751,6 +761,9 @@ impl RecordedProvider {
         {
             return Err(mismatch("recorded decision has already been consumed".into()));
         }
+        if let Some((_, indices)) = self.provisional.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            indices.push(idx);
+        }
         Ok(rec)
     }
 
@@ -812,5 +825,33 @@ impl DecisionProvider for RecordedProvider {
 
     fn unconsumed_records(&self) -> Vec<DecisionRecord> {
         RecordedProvider::unconsumed_records(self).into_iter().cloned().collect()
+    }
+
+    fn prepare_provisional(&mut self, tx_id: &str) {
+        let mut guard = self.provisional.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, indices)) = guard.take() {
+            for idx in indices {
+                self.consumed[idx].store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        *guard = Some((tx_id.to_string(), Vec::new()));
+    }
+
+    fn commit_provisional(&mut self, tx_id: &str) {
+        let mut guard = self.provisional.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(id, _)| id == tx_id) {
+            *guard = None;
+        }
+    }
+
+    fn abort_provisional(&mut self, tx_id: &str) {
+        let mut guard = self.provisional.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(id, _)| id == tx_id) {
+            if let Some((_, indices)) = guard.take() {
+                for idx in indices {
+                    self.consumed[idx].store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
     }
 }

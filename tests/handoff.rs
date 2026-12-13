@@ -520,22 +520,23 @@ fn int_02_t2_applied_outcomes_remember_canonical_payload_hash_and_refuse_conflic
     assert_eq!(k.agents["agent:a"].needs["hunger"], 400);
     assert_eq!(k.plans["agent:a"].next_step, 1);
 
-    // Identical duplicate: idempotent no-op with zero state or event-log mutation.
+    // Identical duplicate (including redelivered at a later completion_tick, matching nexus::Intent::payload_hash
+    // tick-independence): idempotent no-op with zero state or event-log mutation.
     let hash_after_first = k.state_hash();
     let log_len = k.event_log.len();
     assert!(!k.apply_outcome(first.clone()).unwrap());
+    assert!(!k.apply_outcome(ActionOutcome { completion_tick: 9, ..first.clone() }).unwrap());
     assert_eq!(k.state_hash(), hash_after_first);
     assert_eq!(k.agents["agent:a"].needs["hunger"], 400);
     assert_eq!(k.plans["agent:a"].next_step, 1);
     assert_eq!(k.event_log.len(), log_len);
 
-    // Conflicting payloads with the same outcome_id: DuplicateConflict with zero mutation.
+    // Conflicting semantic payloads with the same outcome_id: DuplicateConflict with zero mutation.
     let conflicts = [
         ("status", ActionOutcome { status: IntentStatus::Failed, ..first.clone() }),
         ("reason_code", ActionOutcome { reason_code: "ALT_REASON".into(), ..first.clone() }),
         ("effects", ActionOutcome { effects: Value::map([("satisfy_need", "hunger".into()), ("amount", 200.into())]), ..first.clone() }),
         ("event_refs", ActionOutcome { event_refs: vec!["world:ev:2".into()], ..first.clone() }),
-        ("completion_tick", ActionOutcome { completion_tick: 9, ..first.clone() }),
         ("intent_id", ActionOutcome { intent_id: "intent:other".into(), ..first.clone() }),
     ];
     for (field, conflicting) in &conflicts {

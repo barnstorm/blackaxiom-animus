@@ -328,10 +328,17 @@ pub struct ActionOutcome {
 
 impl ActionOutcome {
     /// Canonical SHA-256 hash of the outcome's semantic payload (NEXUS §9, I-12; BA-CAR-002 INT-02.T2):
-    /// covers intent_id, outcome_id, status, completion_tick, effects, event_refs, and reason_code so an identical
-    /// redelivery is idempotent and a conflicting payload under the same `outcome_id` is refused `DuplicateConflict`.
+    /// covers `intent_id`, `status`, `effects`, `event_refs`, and `reason_code`. `outcome_id` and `completion_tick`
+    /// are excluded (mirroring `nexus::Intent::payload_hash` excluding `operation_id` and `effective_tick`) so a
+    /// redelivery at a later tick stays idempotent while any conflicting semantic payload under the same `outcome_id`
+    /// is refused with `DuplicateConflict`.
     pub fn payload_hash(&self) -> String {
-        nexus::json::hash(&self.to_value())
+        let mut v = self.to_value();
+        if let Value::Map(m) = &mut v {
+            m.remove("outcome_id");
+            m.remove("completion_tick");
+        }
+        nexus::json::hash(&v)
     }
 
     /// The outcome as a message carries it (spec 11.2: "A terminal outcome must include the intent identifier,
