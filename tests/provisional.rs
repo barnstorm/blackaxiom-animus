@@ -138,3 +138,59 @@ fn a_transaction_restored_undecided_is_closed_by_the_next_collection() {
     assert_eq!(r.prepare_provisional("tx:3").unwrap_err().code, ErrorCode::DuplicateConflict);
     assert_eq!(prepared(&r), ["tx:3"]);
 }
+
+/// tw 583 (NEXUS §11, addendum A11): a failed `collect_decisions` must not leave its transaction
+/// prepared in `provisional_tx` or leak mutated state; and a transaction left prepared when
+/// `commit_decisions` failed after the world committed must retry cleanly (directly or after
+/// save/restore) to the exact same state hash as an uninterrupted commit, leaving no prepared residue.
+#[test]
+fn failed_collect_rolls_back_provisional_tx_and_retried_commit_after_restore_matches_uninterrupted() {
+    // 1. Failing collect_decisions (paused kernel, and past tick) leaves provisional_tx empty and state unchanged.
+    let mut paused = scout();
+    paused.pause().unwrap();
+    let paused_before = paused.state_hash();
+    let err = DecisionCollector::collect_decisions(&mut paused, "tx:paused", 1, &Quiet, &Observer::unrestricted("animus"), 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidTransition);
+    assert!(prepared(&paused).is_empty(), "failed collect_decisions must not leave provisional_tx prepared: {:?}", prepared(&paused));
+    assert_eq!(paused.state_hash(), paused_before, "failed collect_decisions must leave state unchanged");
+
+    let mut past = scout();
+    collect(&mut past, "tx:1", 2);
+    DecisionCollector::commit_decisions(&mut past, "tx:1").unwrap();
+    let past_before = past.state_hash();
+    let err = DecisionCollector::collect_decisions(&mut past, "tx:past", 1, &Quiet, &Observer::unrestricted("animus"), 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    assert!(prepared(&past).is_empty(), "past-tick failed collect_decisions must not leave tx:past prepared: {:?}", prepared(&past));
+    assert_eq!(past.state_hash(), past_before, "past-tick failed collect_decisions must leave state unchanged");
+
+    // 2. After world commits tick 1, an errant/failed commit_decisions does not corrupt the prepared tx;
+    // saving and restoring before retrying commit_decisions commits cleanly with zero prepared residue and
+    // matches the uninterrupted commit's state hash.
+    let mut uninterrupted = scout();
+    let intents_u = collect(&mut uninterrupted, "tx:1", 1);
+    DecisionCollector::commit_decisions(&mut uninterrupted, "tx:1").unwrap();
+
+    let mut retried = scout();
+    let intents_r = collect(&mut retried, "tx:1", 1);
+    assert_eq!(intents_r, intents_u);
+    assert_eq!(DecisionCollector::commit_decisions(&mut retried, "tx:wrong").unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(prepared(&retried), ["tx:1"], "wrong tx_id refusal must keep tx:1 prepared for retry");
+
+    let snap = retried.export_snapshot();
+    let mut restored = AnimusKernel::new(KernelConfig::new("provisional", 5));
+    restored.start().unwrap();
+    content(&mut restored);
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(prepared(&restored), ["tx:1"]);
+    DecisionCollector::commit_decisions(&mut restored, "tx:1").unwrap();
+    assert!(prepared(&restored).is_empty(), "retried commit after restore must clear provisional_tx");
+    assert_eq!(restored.state_hash(), uninterrupted.state_hash(), "retried commit after restore must match uninterrupted state");
+    // A subsequent collection commits cleanly without spurious transaction.discarded events.
+    assert!(restored.filter_events(None, Some(event::TRANSACTION_DISCARDED)).is_empty());
+    let next_u = collect(&mut uninterrupted, "tx:2", 2);
+    let next_r = collect(&mut restored, "tx:2", 2);
+    assert_eq!(next_r, next_u);
+    DecisionCollector::commit_decisions(&mut uninterrupted, "tx:2").unwrap();
+    DecisionCollector::commit_decisions(&mut restored, "tx:2").unwrap();
+    assert_eq!(restored.state_hash(), uninterrupted.state_hash());
+}

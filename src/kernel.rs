@@ -7416,8 +7416,12 @@ impl nexus::DecisionCollector for AnimusKernel {
         // What this collection read of the world's revision served its decisions; the next collection reads it again.
         self.provider_revisions.clear();
         self.pending_revisions.clear();
-        stepped?;
         self.contract_families.clear();
+        if let Err(e) = stepped {
+            // A failed collection must not leave its provisional transaction prepared or leak perceived state (NEXUS §11; tw 583).
+            let _ = self.abort_provisional(tx_id);
+            return Err(e);
+        }
         if !self.providers.is_empty() {
             return Ok(Vec::new());
         }
