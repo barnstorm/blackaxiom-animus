@@ -2731,6 +2731,19 @@ impl AnimusKernel {
         self.decision_providers.keys().map(String::as_str).collect()
     }
 
+    /// Unconsumed recorded external answers across all registered decision providers (BA-CAR-002 SYS-R03.T3). Empty
+    /// when every registered replay provider has consumed all of its recorded answers (or when only live providers are
+    /// registered).
+    pub fn unconsumed_decision_records(&self) -> BTreeMap<String, Vec<DecisionRecord>> {
+        self.decision_providers
+            .iter()
+            .filter_map(|(name, provider)| {
+                let remaining = provider.unconsumed_records();
+                (!remaining.is_empty()).then(|| (name.clone(), remaining))
+            })
+            .collect()
+    }
+
     /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): the accepted result ledger.
     ///
     /// It is saved with the kernel snapshot (`decision_records`) and given back by a restore (A12: "Extend the base

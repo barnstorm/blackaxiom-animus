@@ -224,7 +224,10 @@ Tests: `tests/journal.rs`.
 
 - The decision journal is what the kernel serves as `nexus::journal::DECISION` (`read_events`, `get_frontier`):
   its events, numbered `animus:ev:<sequence>` from 1, and the head, the sequence the last event took. It keeps the
-  newest `max_event_log` events (4096 by default); a cursor before what it keeps is refused with `STALE_CURSOR`.
+  newest `max_event_log` events (4096 by default); a cursor before what it keeps is a retention gap, refused with
+  `HISTORY_GAP` (a cursor past the head is `STALE_CURSOR`). Each event carries `cause_event_ids`: the world events a
+  projection or a decision rested on, the decision events before it, and the event references an outcome or a
+  narrative request named (NEXUS §10).
 - Since snapshot schema 3 the journal is in the snapshot (`journal`: `head` and `events`). A kernel restored into a
   new instance, as a host's load does, answers a reader's cursor from before the save as the saved kernel would, and
   numbers its next event on from the saved head: an id or a sequence is never issued twice (NEXUS §10, §18).
@@ -242,9 +245,16 @@ Tests: `tests/journal.rs`.
   the host names (`RecordedProvider::with_version`) or the one all the ledger's records share (`new`). A record of
   another version is refused (`REPLAY_MISMATCH`, naming both), and a ledger that mixes versions and names none
   answers nothing.
+- Each recorded answer is consumed exactly once (BA-CAR-002 SYS-R03.T3; NEXUS §19: "Do not reuse a result for a
+  different request or binding"): a second lookup of an already-consumed record is a `ReplayMismatch`, and a failed
+  lookup consumes nothing. `RecordedProvider::unconsumed_records` (and `_for_tick`), `consumed_count`,
+  `all_consumed` and `verify_all_consumed` say what a replay has not used; `AnimusKernel::unconsumed_decision_records`
+  reports the same across every registered provider, so a host can tell an injected extra answer from an exact
+  replay.
 
 Tests: `tests/resume.rs` (`a_restored_kernel_continues_its_decision_journal_under_the_same_ids_and_sequences`),
-`tests/decision_profiles.rs` (`the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_before`),
+`tests/decision_profiles.rs` (`the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_before`,
+`sys_r03_t3_recorded_provider_consumes_each_answer_exactly_once_and_reports_unconsumed_records`),
 `tests/snapshot_fields.rs`.
 
 ## The order observations are delivered in (`src/kernel.rs`)

@@ -407,6 +407,12 @@ pub trait DecisionProvider {
     fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult>;
     /// The plan stage: a plan for the request's goal from the subject's beliefs, or the search's outcome.
     fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome>;
+    /// Recorded external answers that have not yet been consumed during replay (BA-CAR-002 SYS-R03.T3). Live
+    /// providers return an empty list; [`RecordedProvider`] returns every unconsumed [`DecisionRecord`] belonging to
+    /// this provider.
+    fn unconsumed_records(&self) -> Vec<DecisionRecord> {
+        Vec::new()
+    }
 }
 
 /// The kernel's own provider under [`REFERENCE_PROVIDER`] (decision D1 (a); spec 9.2, 10.2): the reference goal
@@ -584,17 +590,35 @@ pub fn is_replay_mismatch(err: &NexusError) -> bool {
 }
 
 /// A decision provider that answers from recorded [`DecisionRecord`] entries by request hash, with no live
-/// dispatch (addendum A12, AN-V043). It stands for one provider at one version: a record made under another version
-/// is not its answer. Any missing, mismatched or tampered record, or one of another provider version, is refused with
-/// [`ReplayMismatch`], applying nothing.
-#[derive(Clone, Debug)]
+/// dispatch (addendum A12, AN-V043; BA-CAR-002 SYS-R03.T3). It stands for one provider at one version: a record made
+/// under another version is not its answer. Each recorded answer is consumed at most once: a second lookup of an
+/// already-consumed entry is refused with [`ReplayMismatch`], failed lookups consume nothing, and unconsumed entries
+/// are reported via [`Self::unconsumed_records`] / [`Self::verify_all_consumed`].
+#[derive(Debug)]
 pub struct RecordedProvider {
     name: String,
     records: Vec<DecisionRecord>,
+    /// Per-record single-use consumption flags aligned with `records` (SYS-R03.T3).
+    consumed: Vec<std::sync::atomic::AtomicBool>,
     /// The provider version the replay stands for: named by the host (`with_version`), or the one version the ledger's
     /// records of this provider were made under (`new`). `Err` holds the versions of a ledger that mixes them and was
     /// given no version: such a ledger is the record of no one provider, and replays nothing.
     version: std::result::Result<String, Vec<String>>,
+}
+
+impl Clone for RecordedProvider {
+    fn clone(&self) -> Self {
+        RecordedProvider {
+            name: self.name.clone(),
+            records: self.records.clone(),
+            consumed: self
+                .consumed
+                .iter()
+                .map(|c| std::sync::atomic::AtomicBool::new(c.load(std::sync::atomic::Ordering::Acquire)))
+                .collect(),
+            version: self.version.clone(),
+        }
+    }
 }
 
 impl RecordedProvider {
@@ -609,18 +633,61 @@ impl RecordedProvider {
             1 => Ok(versions.into_iter().next().expect("one version")),
             _ => Err(versions.into_iter().collect()),
         };
-        RecordedProvider { name, records, version }
+        let consumed = (0..records.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        RecordedProvider { name, records, consumed, version }
     }
 
     /// Replays `records` as the provider `name` at `version`: only the records made under that version answer, and
     /// one of another version is a [`ReplayMismatch`] naming both (A12: "Recorded results must match job identity,
     /// input context, and provider version").
     pub fn with_version(name: impl Into<String>, version: impl Into<String>, records: Vec<DecisionRecord>) -> Self {
-        RecordedProvider { name: name.into(), records, version: Ok(version.into()) }
+        let consumed = (0..records.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        RecordedProvider { name: name.into(), records, consumed, version: Ok(version.into()) }
     }
 
-    /// Finds and verifies the recorded decision for `(stage, agent_id, tick, request_hash)`, refusing any missing,
-    /// mismatched or tampered entry with [`ReplayMismatch`].
+    /// Number of records belonging to this provider that have been consumed.
+    pub fn consumed_count(&self) -> usize {
+        self.records
+            .iter()
+            .zip(self.consumed.iter())
+            .filter(|(r, c)| r.provider == self.name && c.load(std::sync::atomic::Ordering::Acquire))
+            .count()
+    }
+
+    /// Recorded answers belonging to this provider that have not yet been consumed, in ledger order (SYS-R03.T3).
+    pub fn unconsumed_records(&self) -> Vec<&DecisionRecord> {
+        self.records
+            .iter()
+            .zip(self.consumed.iter())
+            .filter(|(r, c)| r.provider == self.name && !c.load(std::sync::atomic::Ordering::Acquire))
+            .map(|(r, _)| r)
+            .collect()
+    }
+
+    /// Recorded answers belonging to this provider at `tick` that have not yet been consumed (SYS-R03.T3).
+    pub fn unconsumed_records_for_tick(&self, tick: Tick) -> Vec<&DecisionRecord> {
+        self.unconsumed_records().into_iter().filter(|r| r.tick == tick).collect()
+    }
+
+    /// True when every recorded answer belonging to this provider has been consumed exactly once.
+    pub fn all_consumed(&self) -> bool {
+        self.unconsumed_records().is_empty()
+    }
+
+    /// Verifies that every recorded answer belonging to this provider was consumed; returns the unconsumed entries
+    /// on failure (SYS-R03.T3).
+    pub fn verify_all_consumed(&self) -> std::result::Result<(), Vec<DecisionRecord>> {
+        let remaining: Vec<DecisionRecord> = self.unconsumed_records().into_iter().cloned().collect();
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            Err(remaining)
+        }
+    }
+
+    /// Finds, validates, and consumes (at most once) the recorded decision for `(stage, agent_id, tick,
+    /// request_hash)`, refusing any missing, already-consumed, mismatched or tampered entry with [`ReplayMismatch`].
+    /// Failed lookups never consume a record.
     pub fn lookup(&self, stage: DecisionStage, agent_id: &str, tick: Tick, request_hash: &str) -> std::result::Result<&DecisionRecord, ReplayMismatch> {
         let mismatch = |reason: String| ReplayMismatch {
             provider: self.name.clone(),
@@ -630,25 +697,59 @@ impl RecordedProvider {
             request_hash: request_hash.to_string(),
             reason,
         };
-        let rec = self
+        if let Err(versions) = &self.version {
+            return Err(mismatch(format!("the ledger mixes provider versions {versions:?}: name the version replayed")));
+        }
+        let expected_job = job_id(agent_id, tick, stage);
+        let matches_key = |r: &DecisionRecord| r.provider == self.name && r.stage == stage && r.request_hash == request_hash;
+        let exact_idx = self
             .records
             .iter()
-            .find(|r| r.provider == self.name && r.stage == stage && r.request_hash == request_hash)
-            .ok_or_else(|| mismatch("no recorded decision matches request hash".into()))?;
-        if rec.agent_id != agent_id || rec.tick != tick || rec.job_id != job_id(agent_id, tick, stage) {
+            .enumerate()
+            .find(|(i, r)| {
+                matches_key(r)
+                    && r.agent_id == agent_id
+                    && r.tick == tick
+                    && r.job_id == expected_job
+                    && !self.consumed[*i].load(std::sync::atomic::Ordering::Acquire)
+            })
+            .map(|(i, _)| i);
+        let candidate_idx = exact_idx.or_else(|| {
+            self.records
+                .iter()
+                .enumerate()
+                .find(|(i, r)| matches_key(r) && !self.consumed[*i].load(std::sync::atomic::Ordering::Acquire))
+                .map(|(i, _)| i)
+        });
+        let Some(idx) = candidate_idx else {
+            let already_used = self
+                .records
+                .iter()
+                .enumerate()
+                .any(|(i, r)| matches_key(r) && self.consumed[i].load(std::sync::atomic::Ordering::Acquire));
+            return Err(mismatch(if already_used {
+                "recorded decision has already been consumed".into()
+            } else {
+                "no recorded decision matches request hash".into()
+            }));
+        };
+        let rec = &self.records[idx];
+        if rec.agent_id != agent_id || rec.tick != tick || rec.job_id != expected_job {
             return Err(mismatch("recorded decision metadata does not match request".into()));
         }
-        match &self.version {
-            Ok(v) if &rec.provider_version != v => {
+        if let Ok(v) = &self.version {
+            if &rec.provider_version != v {
                 return Err(mismatch(format!("recorded under provider version {:?}; the replay stands for version {v:?}", rec.provider_version)));
-            }
-            Ok(_) => {}
-            Err(versions) => {
-                return Err(mismatch(format!("the ledger mixes provider versions {versions:?}: name the version replayed")));
             }
         }
         if json::hash(&rec.result) != rec.result_hash {
             return Err(mismatch("recorded decision result hash mismatch".into()));
+        }
+        if self.consumed[idx]
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .is_err()
+        {
+            return Err(mismatch("recorded decision has already been consumed".into()));
         }
         Ok(rec)
     }
@@ -707,5 +808,9 @@ impl DecisionProvider for RecordedProvider {
 
     fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome> {
         self.replay_plan(request).map_err(|m| m.to_nexus_error())?
+    }
+
+    fn unconsumed_records(&self) -> Vec<DecisionRecord> {
+        RecordedProvider::unconsumed_records(self).into_iter().cloned().collect()
     }
 }

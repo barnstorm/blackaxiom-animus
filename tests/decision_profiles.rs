@@ -1113,3 +1113,117 @@ fn the_accepted_result_ledger_survives_a_restore_and_the_bound_drops_from_it_as_
     assert_eq!(r.state_hash(), k.state_hash());
     assert_eq!(r.take_decision_records(), k.take_decision_records(), "a host takes the same records from either");
 }
+
+/// BA-CAR-002 SYS-R03.T3 ("A recorded external answer is consumed exactly once by replay"); NEXUS §19 ("Do not
+/// reuse a result for a different request or binding"); ANIMUS Addendum A12. Each `DecisionRecord` in a
+/// `RecordedProvider` is consumed at most once: a second lookup of an already-consumed answer fails with
+/// `ReplayMismatch`, failed lookups consume nothing, and unconsumed recorded answers are reported on both
+/// `RecordedProvider` and `AnimusKernel::unconsumed_decision_records()`.
+#[test]
+fn sys_r03_t3_recorded_provider_consumes_each_answer_exactly_once_and_reports_unconsumed_records() {
+    use animus::decision::{DecisionStage, RecordedProvider};
+    let mut pkg = package();
+    let mut ext = profile("profile:ext");
+    ext.agent = Some("agent:a".into());
+    ext.goal = Some(stage("host:det", 10));
+    ext.plan = Some(stage("host:det", 50));
+    pkg.decision_profiles = vec![ext];
+
+    let live_calls = Rc::new(RefCell::new(0usize));
+    let mut live = pkg.instantiate().unwrap();
+    live.register_decision_provider("host:det", Box::new(DeterministicExternal { name: "host:det".into(), calls: Rc::clone(&live_calls) })).unwrap();
+    live.step(1, 100).unwrap();
+    commit_all(&mut live, 1);
+    let snap_t1 = live.export_snapshot();
+    let t1_count = live.decision_records().len();
+    for tick in 2..=3 {
+        live.step(tick, 100).unwrap();
+        commit_all(&mut live, tick);
+    }
+    let live_hash_t3 = live.state_hash();
+    let post_t1_records = live.decision_records()[t1_count..].to_vec();
+    assert!(post_t1_records.len() >= 2, "expected multiple recorded answers for ticks 2..=3: {post_t1_records:?}");
+
+    // 1. Direct RecordedProvider single-use consumption and unconsumed reporting.
+    let provider = RecordedProvider::new("host:det", post_t1_records.clone());
+    assert_eq!(provider.consumed_count(), 0);
+    assert!(!provider.all_consumed());
+    assert_eq!(provider.unconsumed_records().len(), post_t1_records.len());
+    assert_eq!(provider.verify_all_consumed().unwrap_err().len(), post_t1_records.len());
+    let first = &post_t1_records[0];
+    // Failed lookup (wrong agent metadata) must NOT consume the record.
+    assert!(provider.lookup(first.stage, "agent:wrong", first.tick, &first.request_hash).is_err());
+    assert_eq!(provider.consumed_count(), 0, "a failed lookup must not consume a record");
+    // First valid lookup succeeds and consumes the record once.
+    let got = provider.lookup(first.stage, &first.agent_id, first.tick, &first.request_hash).unwrap();
+    assert_eq!(got.job_id, first.job_id);
+    assert_eq!(provider.consumed_count(), 1);
+    assert_eq!(provider.unconsumed_records().len(), post_t1_records.len() - 1);
+    // Second lookup of the exact same record fails with ReplayMismatch.
+    let dup_err = provider.lookup(first.stage, &first.agent_id, first.tick, &first.request_hash).unwrap_err();
+    assert!(dup_err.reason.contains("already been consumed"), "expected already-consumed ReplayMismatch, got: {dup_err}");
+    assert_eq!(provider.consumed_count(), 1);
+    // Consuming the rest empties unconsumed_records and satisfies verify_all_consumed.
+    for rec in &post_t1_records[1..] {
+        provider.lookup(rec.stage, &rec.agent_id, rec.tick, &rec.request_hash).unwrap();
+    }
+    assert!(provider.all_consumed());
+    assert!(provider.unconsumed_records().is_empty());
+    assert!(provider.verify_all_consumed().is_ok());
+
+    // Two genuinely identical recorded entries are consumed one by one, and a third lookup is ReplayMismatch.
+    let doubled = RecordedProvider::new("host:det", vec![first.clone(), first.clone()]);
+    assert!(doubled.lookup(first.stage, &first.agent_id, first.tick, &first.request_hash).is_ok());
+    assert_eq!(doubled.unconsumed_records_for_tick(first.tick).len(), 1);
+    assert!(doubled.lookup(first.stage, &first.agent_id, first.tick, &first.request_hash).is_ok());
+    assert!(doubled.all_consumed());
+    let third = doubled.lookup(first.stage, &first.agent_id, first.tick, &first.request_hash).unwrap_err();
+    assert!(third.reason.contains("already been consumed"), "{third}");
+
+    // 2. Exact integrated replay through AnimusKernel consumes every recorded answer once (zero unconsumed).
+    let mut replay = pkg.instantiate().unwrap();
+    replay.restore_snapshot(&snap_t1).unwrap();
+    replay.register_decision_provider("host:det", Box::new(RecordedProvider::new("host:det", post_t1_records.clone()))).unwrap();
+    for tick in 2..=3 {
+        replay.step(tick, 100).unwrap();
+        commit_all(&mut replay, tick);
+    }
+    assert_eq!(replay.state_hash(), live_hash_t3);
+    assert!(replay.unconsumed_decision_records().is_empty(), "exact replay leaves zero unconsumed answers");
+
+    // 3. Injected extra unused record is detected and reported by AnimusKernel::unconsumed_decision_records().
+    let mut with_extra = post_t1_records.clone();
+    let mut extra = first.clone();
+    extra.tick = 99;
+    extra.job_id = animus::decision::job_id(&extra.agent_id, 99, extra.stage);
+    with_extra.push(extra.clone());
+    let mut replay_extra = pkg.instantiate().unwrap();
+    replay_extra.restore_snapshot(&snap_t1).unwrap();
+    replay_extra.register_decision_provider("host:det", Box::new(RecordedProvider::new("host:det", with_extra))).unwrap();
+    for tick in 2..=3 {
+        replay_extra.step(tick, 100).unwrap();
+        commit_all(&mut replay_extra, tick);
+    }
+    let leftover = replay_extra.unconsumed_decision_records();
+    assert_eq!(leftover.get("host:det").map(|v| v.as_slice()), Some(std::slice::from_ref(&extra)), "extra unconsumed answer must be reported: {leftover:?}");
+
+    // 4. Inside the kernel, attempting to reuse an already-consumed record produces goal.rejected REPLAY_MISMATCH
+    // with zero mutation to agent:a's goal, plan, or dispatched intents.
+    let pre_consumed = RecordedProvider::new("host:det", post_t1_records.clone());
+    let t2_goal = post_t1_records.iter().find(|r| r.tick == 2 && r.stage == DecisionStage::Goal).unwrap();
+    pre_consumed.lookup(DecisionStage::Goal, &t2_goal.agent_id, 2, &t2_goal.request_hash).unwrap();
+    let mut reuse = pkg.instantiate().unwrap();
+    reuse.restore_snapshot(&snap_t1).unwrap();
+    let goal_before = reuse.agents["agent:a"].current_goal.clone();
+    let plan_before = reuse.plans["agent:a"].clone();
+    reuse.register_decision_provider("host:det", Box::new(pre_consumed)).unwrap();
+    reuse.step(2, 100).unwrap();
+    let t2_events: Vec<_> = reuse.filter_events(Some("agent:a"), None).into_iter().filter(|e| e.tick == 2).collect();
+    assert_eq!(
+        t2_events.iter().map(|e| (e.event_type.as_str(), e.reason_code.as_str(), e.provider.as_deref())).collect::<Vec<_>>(),
+        vec![("goal.rejected", "REPLAY_MISMATCH", Some("host:det"))]
+    );
+    assert_eq!(reuse.agents["agent:a"].current_goal, goal_before);
+    assert_eq!(reuse.plans["agent:a"], plan_before);
+    assert!(reuse.take_dispatched().iter().all(|i| i.agent_id != "agent:a"));
+}
