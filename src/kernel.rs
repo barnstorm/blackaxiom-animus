@@ -6,18 +6,27 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{BeliefStore, InferenceRule, Observation};
-use crate::fidelity::{ExecutionLease, FidelityManager};
+use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
+use crate::content::{AmbiguousProfile, DecisionProfile};
+use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
+use crate::fidelity::{AggregateCohort, AggregationPolicy, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
-use crate::motivation::{plan_for_agent, select_goal, ActivePlan, AgentActionDef, GoalDef, NeedRule};
+use crate::motivation::{held_goal, held_goal_with_completion, predicate_met, select_goal, select_goal_by_score, suffix_entry_preconditions, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityBreakdown};
 use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
 };
-use crate::world_provider::WorldProvider;
+use crate::vocabulary::{assignment_event, event, negotiation, place, world};
+use crate::world_provider::{command, WorldProvider, WorldSnapshot};
 use nexus::message::{req, req_int, req_str};
-use nexus::{json, ErrorCode, NexusError, Result, Status, Tick, Value};
+use nexus::provider::{event_readable, PUBLIC_POLICY, WITNESSED};
+use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// The default limit on an active delegation chain's length (`KernelConfig::max_delegation_depth`).
+pub const DEFAULT_DELEGATION_DEPTH: usize = 8;
+/// The default limit on one issuer's open assignments (`KernelConfig::max_delegation_fanout`).
+pub const DEFAULT_DELEGATION_FANOUT: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct KernelConfig {
@@ -29,9 +38,44 @@ pub struct KernelConfig {
     pub max_agents: usize,
     pub max_planning_expansions: u64,
     pub max_outstanding_requests: usize,
+    /// The bound on observations offered to the kernel and not yet delivered (spec 18), and the room the delivery
+    /// queue makes per pass. A host's observations wait in a lane of their own, this many at most (0 counts as 1): at
+    /// the bound an offered observation is refused with backpressure, and otherwise it is delivered at the next step,
+    /// beside the world's carried work and not behind all of it (spec 13: "Apply aging or a fair queue to prevent
+    /// starvation"). What the kernel has already taken (a committed event it reads, an observation it makes itself)
+    /// is carried instead and delivered in order.
     pub max_queue_depth: usize,
+    /// The hard limit on committed world events read and not yet perceived (spec 18: "Set finite limits for ... queue
+    /// entries"; spec 13: "Record backlog"). At the limit the kernel reads no further events from a world: they stay in
+    /// the world's journal, nothing is dropped, and each refused read is reported (`observation.backlog`).
+    pub max_carried_events: usize,
+    /// Whether the kernel itself asks, at each tick, what an actor's present place offers when the actor believes
+    /// nothing of it (spec 14.3: "An agent discovers available affordances through its observations or authorized
+    /// queries"): each world that serves locations is asked as the actor (`ask_location`). Off by default: a host
+    /// that tells its actors what is around them, or asks on their behalf itself, leaves it off.
+    pub discover_locations: bool,
+    /// The longest active delegation chain an assignment may extend (A5.1: "Apply finite depth and fan-out limits to
+    /// recursive delegation"): a collective at depth `d` below the chain's root may not assign once `d + 1` reaches it.
+    pub max_delegation_depth: usize,
+    /// The most assignments one issuer may have open at once (A5.1: fan-out).
+    pub max_delegation_fanout: usize,
     pub min_fidelity_residence_ticks: Tick,
     pub goal_hysteresis: i64,
+    /// Spec 9 (failure cooldowns) and 10.3: after an action fails, or the world refuses it at admission (a
+    /// `rejected` receipt), the agent does not choose that same grounded action (the same action on the same
+    /// targets) again for this many ticks. 0 disables it.
+    pub failure_cooldown_ticks: Tick,
+    /// The retention rule for closed journal records (spec 18: "Do not remove persistent records to make room
+    /// unless an explicit retention rule permits removal"). `None`, the default: nothing is ever removed. `Some(n)`:
+    /// an intent, the id of the outcome that closed it and the receipt it was submitted under are kept for `n`
+    /// ticks after it closed, so a repeated outcome or submission inside that window is still recognised, and are
+    /// then removed; a receipt final when it was given (an actor created, a refusal) is kept `n` ticks from then.
+    /// An open intent is never removed. A host that replays operations after a restore sets `n` no shorter than
+    /// the span it may replay: past the window a repeated submission is new work and a repeated outcome is
+    /// refused as naming an unknown intent.
+    pub journal_retention_ticks: Option<Tick>,
+    /// Per-fact-class (predicate) maximum age in ticks under `SyncMode::BoundedStaleness` (spec §6.3, tw 412).
+    pub fact_staleness_bounds: BTreeMap<String, Tick>,
 }
 
 impl KernelConfig {
@@ -48,6 +92,13 @@ impl KernelConfig {
             max_queue_depth: 1024,
             min_fidelity_residence_ticks: 0,
             goal_hysteresis: 50,
+            failure_cooldown_ticks: DEFAULT_FAILURE_COOLDOWN,
+            journal_retention_ticks: None,
+            max_carried_events: 4096,
+            discover_locations: false,
+            max_delegation_depth: DEFAULT_DELEGATION_DEPTH,
+            max_delegation_fanout: DEFAULT_DELEGATION_FANOUT,
+            fact_staleness_bounds: BTreeMap::new(),
         }
     }
 }
@@ -64,6 +115,17 @@ pub struct KernelInspector {
     pub committed_outcomes: usize,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
+    /// Work carried forward (spec 13: "Record backlog and oldest-event age"): committed events not yet perceived,
+    /// observations not yet delivered, and how many ticks the oldest of either has waited.
+    pub deferred_events: usize,
+    pub deferred_observations: usize,
+    pub oldest_deferred_age: Option<Tick>,
+    /// Individual decision evaluations performed by the last step (one unit per actor, not per stage).
+    pub decision_work_spent: usize,
+    pub oldest_due_decision_tick: Option<Tick>,
+    /// Due individual actors still awaiting evaluation at this boundary.
+    pub missed_decision_windows: usize,
+    pub decision_starvation_risk: bool,
     pub failed_providers: Vec<String>,
     pub state_hash: String,
 }
@@ -94,7 +156,7 @@ impl TradeCoordinator {
         let rb = format!("res:{trade_id}:b");
         let r1 = prov_a.submit(
             &format!("{trade_id}:reserve_a"),
-            "reserve",
+            command::RESERVE,
             &Value::map([("reservation_id", ra.as_str().into()), ("location", loc_a.into()), ("resource", res_a.into()), ("amount", qty_a.into()), ("owner", trade_id.into())]),
         )?;
         if r1.status != Status::Completed {
@@ -102,27 +164,27 @@ impl TradeCoordinator {
         }
         let r2 = prov_b.submit(
             &format!("{trade_id}:reserve_b"),
-            "reserve",
+            command::RESERVE,
             &Value::map([("reservation_id", rb.as_str().into()), ("location", loc_b.into()), ("resource", res_b.into()), ("amount", qty_b.into()), ("owner", trade_id.into())]),
         );
         match r2 {
             Ok(rec) if rec.status == Status::Completed => {}
             _ => {
                 // Release first reservation cleanly
-                let _ = prov_a.submit(&format!("{trade_id}:release_a"), "release", &Value::map([("reservation_id", ra.as_str().into())]));
+                let _ = prov_a.submit(&format!("{trade_id}:release_a"), command::RELEASE, &Value::map([("reservation_id", ra.as_str().into())]));
                 self.trades_compensated += 1;
                 return Ok(false);
             }
         }
         // Commit A
-        let c1 = prov_a.submit(&format!("{trade_id}:commit_a"), "consume_stock", &Value::map([("reservation_id", ra.as_str().into())]))?;
+        let c1 = prov_a.submit(&format!("{trade_id}:commit_a"), command::CONSUME_STOCK, &Value::map([("reservation_id", ra.as_str().into())]))?;
         if c1.status != Status::Completed {
-            let _ = prov_b.submit(&format!("{trade_id}:release_b"), "release", &Value::map([("reservation_id", rb.as_str().into())]));
+            let _ = prov_b.submit(&format!("{trade_id}:release_b"), command::RELEASE, &Value::map([("reservation_id", rb.as_str().into())]));
             self.trades_compensated += 1;
             return Ok(false);
         }
         // Commit B — if B fails (e.g., provider B unavailable), compensate A by restoring its stock (V-022)!
-        let c2 = prov_b.submit(&format!("{trade_id}:commit_b"), "consume_stock", &Value::map([("reservation_id", rb.as_str().into())]));
+        let c2 = prov_b.submit(&format!("{trade_id}:commit_b"), command::CONSUME_STOCK, &Value::map([("reservation_id", rb.as_str().into())]));
         match c2 {
             Ok(rec) if rec.status == Status::Completed => {
                 self.trades_committed += 1;
@@ -131,10 +193,10 @@ impl TradeCoordinator {
             _ => {
                 let _ = prov_a.submit(
                     &format!("{trade_id}:compensate_a"),
-                    "produce_stock",
+                    command::PRODUCE_STOCK,
                     &Value::map([("location", loc_a.into()), ("resource", res_a.into()), ("amount", qty_a.into())]),
                 );
-                let _ = prov_b.submit(&format!("{trade_id}:release_b"), "release", &Value::map([("reservation_id", rb.as_str().into())]));
+                let _ = prov_b.submit(&format!("{trade_id}:release_b"), command::RELEASE, &Value::map([("reservation_id", rb.as_str().into())]));
                 self.trades_compensated += 1;
                 Ok(false)
             }
@@ -142,13 +204,31 @@ impl TradeCoordinator {
     }
 }
 
-/// Host adapter interface (spec 15, V-019): translates between kernel IDs and host representations without owning decision state.
+/// Host adapter interface (spec 15, V-019, tw 410): translates between kernel IDs and host representations without
+/// owning decision state. Exposes all seven §15 adapter operations: Attach, Detach, Observe, Execute (`on_intent`),
+/// Interrupt, Checkpoint, and Publish interest.
 pub trait HostAdapter {
     fn adapter_id(&self) -> &str;
     fn attach(&mut self, agent_id: &str);
     fn detach(&mut self, agent_id: &str);
     fn on_intent(&mut self, intent: &ActionIntent);
     fn attached_agents(&self) -> Vec<String>;
+    /// Deliver host observations to the kernel (spec §15 Observe).
+    fn observe(&mut self) -> Vec<Observation> {
+        Vec::new()
+    }
+    /// Request an execution safe point or cancellation on the host (spec §15 Interrupt).
+    fn interrupt(&mut self, _agent_id: &str, _conflict_scope: &str, _cause: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Return resumable host-side action state for `agent_id` (spec §15 Checkpoint).
+    fn checkpoint(&self, _agent_id: &str) -> Option<Value> {
+        None
+    }
+    /// Identify entities requiring additional fidelity demand (spec §15 Publish interest: agent_id -> demand 0..=1000).
+    fn publish_interest(&mut self) -> BTreeMap<String, i64> {
+        BTreeMap::new()
+    }
 }
 
 /// Structured diagnostic event emitted by the kernel (spec 19).
@@ -160,6 +240,124 @@ pub struct KernelEvent {
     pub event_type: String,
     pub correlation_id: String,
     pub reason_code: String,
+    /// The decision provider that answered the subject's stage, when the subject resolved to a decision profile
+    /// (addendum A6.1, A12: "Expose ... selected provider and stage ... budget use"); `None` for every other event.
+    pub provider: Option<String>,
+    /// The work the stage spent when it says so: a search's node expansions. `None` otherwise.
+    pub work: Option<u64>,
+    /// What the decision rested on, for `goal.selected` (BA-CAR-001 AN-03.T3: "The trace identifies the evaluated
+    /// terms and input references"): the selected goal's utility, each term with its contribution (`unknown` when its
+    /// input was), and each belief the evaluation read, cited with its sources and evidence. `Null` for other events.
+    pub detail: Value,
+    /// Causal event identifiers (world events, coordinator/narrative causes, or earlier `animus:ev:<n>` decision
+    /// events) that led to this event (NEXUS §10; BA-CAR-002 NX-R01.T3). Serialized when non-empty.
+    pub cause_event_ids: Vec<String>,
+}
+
+impl KernelEvent {
+    /// The event as a snapshot's decision journal writes it (NEXUS §18: "A provider checkpoint shall contain the
+    /// history consumed by each dependent engine"): the optional fields only when they are set.
+    pub fn to_value(&self) -> Value {
+        let mut m: BTreeMap<String, Value> = [
+            ("tick", Value::from(self.tick)),
+            ("instance_id", self.instance_id.as_str().into()),
+            ("entity", self.entity.as_str().into()),
+            ("event_type", self.event_type.as_str().into()),
+            ("correlation_id", self.correlation_id.as_str().into()),
+            ("reason_code", self.reason_code.as_str().into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        if let Some(p) = &self.provider {
+            m.insert("provider".into(), p.as_str().into());
+        }
+        if let Some(w) = self.work {
+            m.insert("work".into(), (w as i64).into());
+        }
+        if self.detail != Value::Null {
+            m.insert("detail".into(), self.detail.clone());
+        }
+        if !self.cause_event_ids.is_empty() {
+            m.insert("cause_event_ids".into(), Value::List(self.cause_event_ids.iter().map(|c| c.as_str().into()).collect()));
+        }
+        Value::Map(m)
+    }
+
+    /// Reads an event written by [`KernelEvent::to_value`].
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let work = match v.get("work") {
+            None => None,
+            Some(w) => Some(w.as_int().and_then(|w| u64::try_from(w).ok()).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a journal event's work is a whole number"))?),
+        };
+        let provider = match v.get("provider") {
+            None => None,
+            Some(p) => Some(p.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a journal event's provider is a name"))?.to_string()),
+        };
+        let cause_event_ids = match v.get("cause_event_ids") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a journal event's cause_event_ids must hold non-empty text"))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "a journal event's cause_event_ids must be a list")),
+        };
+        Ok(KernelEvent {
+            tick: req_int(v, "tick")?,
+            instance_id: req_str(v, "instance_id")?,
+            entity: req_str(v, "entity")?,
+            event_type: req_str(v, "event_type")?,
+            correlation_id: req_str(v, "correlation_id")?,
+            reason_code: req_str(v, "reason_code")?,
+            provider,
+            work,
+            detail: v.get("detail").cloned().unwrap_or(Value::Null),
+            cause_event_ids,
+        })
+    }
+}
+
+/// Extracts deduplicated causal event identifiers from an observation/belief `evidence` value.
+fn collect_evidence_events(evidence: &Value, out: &mut Vec<String>) {
+    for key in ["event", "event_id"] {
+        if let Some(id) = evidence.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|e| e == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if let Some(list) = evidence.get("cause_events").and_then(Value::as_list) {
+        for id in list.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|e| e == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+}
+
+/// Extracts causal event identifiers from cited belief entries (`UtilityBreakdown::beliefs` or `intent_basis`).
+fn collect_cited_belief_events(cited: &[Value], out: &mut Vec<String>) {
+    for b in cited {
+        if let Some(ev) = b.get("evidence") {
+            collect_evidence_events(ev, out);
+        }
+    }
+}
+
+/// Extracts causal event identifiers from the beliefs matching `keys` (`subject.predicate`) in `bs`.
+fn collect_belief_key_events<'a>(bs: &BeliefStore, keys: impl IntoIterator<Item = &'a str>, out: &mut Vec<String>) {
+    for key in keys {
+        if let Some((subject, predicate)) = crate::content::split_fact(key) {
+            if let Some(b) = bs.beliefs.get(&(subject.to_string(), predicate.to_string())) {
+                collect_evidence_events(&b.evidence, out);
+            }
+        }
+    }
 }
 
 /// Priority-queued scheduled event with cancellation token (spec 13).
@@ -174,8 +372,415 @@ pub struct ScheduledEvent {
 }
 
 /// The persistent autonomous agent middleware kernel (spec 5).
+/// Most intent explanations kept (oldest dropped first).
+pub const MAX_INTENT_BASIS: usize = 1024;
+
+fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key).and_then(Value::as_list).unwrap_or(&[])
+}
+
+/// What the actor remembers behind the cited beliefs of a goal: for each citation `subject.predicate`, the
+/// episodes about it, oldest first. A lookup, not a score.
+fn memory_behind(bs: &BeliefStore, cited: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for c in cited {
+        if let Some((subject, predicate)) = c.get("belief").and_then(Value::as_str).and_then(crate::content::split_fact) {
+            out.extend(bs.recall(subject, predicate));
+        }
+    }
+    out
+}
+
+/// A plan step as offered to the decision point: itself, every belief the actor holds about each entity it
+/// names, and every episode it remembers about them.
+fn candidate_for(bs: &BeliefStore, step: &str) -> crate::decision::ActionCandidate {
+    let (_, params) = crate::motivation::split_grounded(step);
+    let mut beliefs = Vec::new();
+    let mut memory = Vec::new();
+    if let Some(m) = params.as_map() {
+        for subject in m.values().filter_map(Value::as_str) {
+            beliefs.extend(bs.cite_all(subject));
+            memory.extend(bs.recall_about(subject));
+        }
+    }
+    crate::decision::ActionCandidate { step: step.to_string(), beliefs, memory }
+}
+
+/// The goal candidates as the decision point and a provider receive them (spec 8; addendum A6.2): `first`, what
+/// the reference chose or a provider chose, then the other eligible goals by utility. Each carries the beliefs it
+/// rests on and what the actor remembers behind them.
+fn goal_candidates(goals: &[GoalDef], breakdowns: &[UtilityBreakdown], first: Option<&GoalDef>, bs: &BeliefStore) -> Vec<crate::decision::GoalCandidate> {
+    let mut ranked: Vec<(GoalDef, UtilityBreakdown)> = goals.iter().zip(breakdowns.iter()).filter(|(g, b)| b.eligible && first.map_or(true, |r| r.id != g.id)).map(|(g, b)| (g.clone(), b.clone())).collect();
+    ranked.sort_by(|x, y| y.1.utility.cmp(&x.1.utility));
+    first.and_then(|r| breakdowns.iter().find(|b| b.goal_id == r.id).map(|b| (r.clone(), b.clone())))
+        .into_iter()
+        .chain(ranked)
+        .map(|(g, b)| crate::decision::GoalCandidate { goal_id: g.id, utility: b.utility, eligible: b.eligible, terms: b.terms, memory: memory_behind(bs, &b.beliefs), beliefs: b.beliefs })
+        .collect()
+}
+
+/// The parties a world event names: its subjects, in the event's order (a dealing between two names both).
+fn subjects_of(ev: &nexus::Event) -> Vec<String> {
+    ev.subject_ids.clone()
+}
+
+/// The one subject a perception rule or a projection reads an event under: its first subject, else its actor,
+/// else nothing.
+fn subject_of(ev: &nexus::Event) -> String {
+    ev.subject_ids.first().cloned().or_else(|| ev.actor_id.clone()).unwrap_or_default()
+}
+
+/// The observer policies an actor holds (I-06): its own belief policy (`belief:<entity>`, under which the world
+/// scopes its beliefs) and whatever the host granted it (`AgentRecord::observer_policies`).
+fn policies_of(agent: &AgentRecord) -> Vec<String> {
+    let mut policies = vec![world::belief_policy(&agent.entity_id())];
+    policies.extend(agent.observer_policies.iter().cloned());
+    policies
+}
+
+/// Whether an actor may see an event: NEXUS's one rule (`event_readable`), asked for the actor's agent id and
+/// for its world entity. A public event is readable by every observer; a witnessed one by the observers it
+/// names under `witnesses`; one under any other policy by an observer holding that policy. An actor's observer
+/// holds its own `belief:<entity>` policy and the policies the host granted it, and nothing else (`policies_of`).
+fn may_see(ev: &nexus::Event, agent_id: &str, agent: &AgentRecord) -> bool {
+    // The same answer as event_readable would give, without building an observer for the common cases: a public
+    // event is readable by every observer whatever it holds; a witnessed one by the ids it names. Only an event
+    // under another policy needs the actor's policies (its own belief policy and what the host granted it).
+    if ev.visibility == PUBLIC_POLICY {
+        return true;
+    }
+    let entity = agent.entity_id();
+    if ev.visibility == WITNESSED {
+        return ev.witnesses().iter().any(|w| w == agent_id || *w == entity);
+    }
+    // An event under a belief policy reaches the actor whose world entity it names, or one the host granted that
+    // policy: the same answer event_readable gives, with no observer built (the echoes of an actor's own beliefs
+    // are many, one per belief put).
+    if let Some(holder) = ev.visibility.strip_prefix(world::BELIEF_POLICY_PREFIX) {
+        return entity == holder || agent.observer_policies.contains(&ev.visibility);
+    }
+    let policies = policies_of(agent);
+    let held: Vec<&str> = policies.iter().map(String::as_str).collect();
+    event_readable(ev, &nexus::Observer::scoped(agent_id, &held)) || event_readable(ev, &nexus::Observer::scoped(&entity, &held))
+}
+
+/// The provider id the kernel passes itself for a put that goes to the world the composition hands it (the
+/// composition profile): no provider of the kernel's own, so the put is returned as an intent for B3.
+pub const CONTRACT_WORLD: &str = "contract:world";
+
+/// One reservation the kernel holds for an intent or a proposal: the request as NEXUS 13 states it ("Include
+/// reservation ID, intent, owner, quantity, expiry, and lease epoch") and who granted it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldReservation {
+    pub reservation: nexus::Reservation,
+    /// The world that granted it; `None` when the kernel's own capacities did.
+    pub provider: Option<String>,
+}
+
+impl HeldReservation {
+    pub fn to_value(&self) -> Value {
+        let mut v = self.reservation.to_value();
+        if let (Some(p), Value::Map(m)) = (&self.provider, &mut v) {
+            m.insert("provider".into(), p.as_str().into());
+        }
+        v
+    }
+
+    pub fn from_value(v: &Value) -> Option<Self> {
+        Some(HeldReservation { reservation: nexus::Reservation::from_value(v).ok()?, provider: v.get("provider").and_then(Value::as_str).map(str::to_string) })
+    }
+}
+
+/// Default ticks before an agent retries an action that failed on the same targets.
+pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
+
+/// Belief receipts kept (oldest dropped first).
+pub const MAX_BELIEF_RECEIPTS: usize = 1024;
+
+/// Goal receipts kept (oldest dropped first).
+pub const MAX_GOAL_RECEIPTS: usize = 1024;
+
+/// The channel an observation came through: the one its sensor recorded (a world that grades what was learned
+/// names it under `channel`), else the perception rule that taught it, else that it was an observation.
+fn channel_of(obs: &Observation) -> String {
+    ["channel", "rule"].into_iter().find_map(|k| obs.evidence.get(k).and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "observation".into())
+}
+
+/// The provider id a belief's source names: a direct event source (`<pid>`), a replacement snapshot
+/// (`snapshot:<pid>`) or an authorized query (`query:<pid>`).
+fn source_provider(source: &str) -> &str {
+    source.strip_prefix("snapshot:").or_else(|| source.strip_prefix("query:")).unwrap_or(source)
+}
+
+/// Whether `source` names provenance from provider `pid` (direct event `<pid>`, replacement snapshot
+/// `snapshot:<pid>` or authorized query `query:<pid>`).
+fn source_matches_provider(source: &str, pid: &str) -> bool {
+    source == pid || source.strip_prefix("snapshot:") == Some(pid) || source.strip_prefix("query:") == Some(pid)
+}
+
+/// Whether `belief` carries provenance from provider `pid` (direct event, replacement snapshot or query).
+fn belief_from_provider(belief: &Belief, pid: &str) -> bool {
+    belief.sources.iter().any(|s| source_matches_provider(s, pid))
+}
+
+/// A committed world event the kernel read and did not perceive, because the observation queue had no room for
+/// what it teaches an actor; perceived first at the next collection, in order, before anything newer (spec 13:
+/// deferred work is carried forward, nothing dropped). `source` is the name its observations take: the
+/// provider's id on the own-provider path, or `None` on the composition path, where the event's own journal
+/// names them. Saved with the snapshot.
+#[derive(Clone, Debug)]
+struct DeferredEvent {
+    source: Option<String>,
+    event: nexus::Event,
+}
+
+/// The kernel's state as one decision cycle finds it and may leave it (addendum A11: "Commit or abort provisional
+/// state according to the world's durable transaction decision"; AN-V039: "Failed world tick discards provisional
+/// decision state"): every field a decision cycle touches (its step, the perceptions and cursor reads of a
+/// collection, the intents it hands over). `prepare_provisional` captures it
+/// and `abort_provisional` puts it back, whole. What a cycle does not change (configuration, content, the
+/// providers, the decision point, the modules, the host's requests and the kernel's receipts of what it answered
+/// through the contract) is not kept here; nor is a module's own internal state, which is not the kernel's to copy.
+///
+/// The list is written once: capture and restore are both expanded from it.
+#[derive(Clone, Debug)]
+struct CycleState {
+    tick: Tick,
+    provider_cursors: BTreeMap<String, u64>,
+    failed_providers: BTreeSet<String>,
+    agents: BTreeMap<String, AgentRecord>,
+    beliefs: BTreeMap<String, BeliefStore>,
+    plans: BTreeMap<String, ActivePlan>,
+    plan_input_revisions: BTreeMap<String, String>,
+    goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
+    intent_basis: BTreeMap<String, Value>,
+    intent_basis_order: VecDeque<String>,
+    intent_steps: BTreeMap<String, String>,
+    failure_cooldowns: BTreeMap<(String, String), Tick>,
+    action_retry_counts: BTreeMap<(String, String), u32>,
+    goal_retry_state: BTreeMap<(String, String), (u32, Tick)>,
+    fidelity: FidelityManager,
+    fidelity_released: BTreeSet<String>,
+    intents: BTreeMap<String, ActionIntent>,
+    observation_proposals: Vec<ActionIntent>,
+    cancel_requests: BTreeMap<String, String>,
+    applied_outcomes: BTreeMap<String, Option<String>>,
+    outcome_consumed_resources: BTreeMap<String, BTreeMap<String, i64>>,
+    handed_over: BTreeSet<String>,
+    journal_closed: BTreeMap<String, (Tick, String)>,
+    observation_queue: VecDeque<Observation>,
+    deferred_events: VecDeque<DeferredEvent>,
+    deferred_observations: VecDeque<Observation>,
+    host_inbox: VecDeque<Observation>,
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
+    cancelled_tokens: BTreeSet<u64>,
+    executed_scheduled: Vec<ScheduledEvent>,
+    event_log: VecDeque<KernelEvent>,
+    decision_records: Vec<DecisionRecord>,
+    journal_seq: u64,
+    activities: BTreeMap<String, ActivityInstance>,
+    routines: BTreeMap<String, RoutineDef>,
+    collectives: BTreeMap<String, CollectiveAgent>,
+    assignments: BTreeMap<String, AssignmentRecord>,
+    assignment_targets: BTreeMap<String, String>,
+    next_assignment_seq: u64,
+    collective_cooldowns: BTreeMap<(String, String), Tick>,
+    adaptation: AdaptationEngine,
+    contract_families: BTreeSet<String>,
+    offered: Vec<nexus::Intent>,
+    offered_ids: BTreeMap<String, (String, Option<String>)>,
+    belief_offers: BTreeMap<String, Vec<(String, Value)>>,
+    belief_offer_ids: BTreeSet<String>,
+    belief_receipts: BTreeMap<String, nexus::Receipt>,
+    belief_receipt_order: VecDeque<String>,
+    goal_receipts: BTreeMap<String, nexus::Receipt>,
+    goal_receipt_order: VecDeque<String>,
+    resync_count: u64,
+    backpressure_rejections: u64,
+    next_intent_seq: u64,
+    next_sched_token: u64,
+    next_activity_seq: u64,
+    goal_temporal_constraints: BTreeMap<String, crate::motivation::TemporalConstraint>,
+    agent_goal_temporal_constraints: BTreeMap<(String, String), crate::motivation::TemporalConstraint>,
+    resource_capacities: BTreeMap<String, usize>,
+    scope_capacities: BTreeMap<String, usize>,
+    active_reservations: BTreeMap<String, HeldReservation>,
+    next_reservation_seq: u64,
+    negotiations: crate::agency::NegotiationLedger,
+}
+
+macro_rules! cycle_fields {
+    ($apply:ident($source:ident, $target:ident)) => {
+        $apply!($source, $target:
+            tick, provider_cursors, failed_providers, agents, beliefs, plans, plan_input_revisions, goal_choices, intent_basis,
+            intent_basis_order, intent_steps, failure_cooldowns, action_retry_counts, goal_retry_state, fidelity, fidelity_released, intents,
+            observation_proposals, cancel_requests, applied_outcomes, outcome_consumed_resources, handed_over, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
+            scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
+            collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
+            contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
+            belief_receipt_order, goal_receipts, goal_receipt_order, resync_count, backpressure_rejections,
+            next_intent_seq, next_sched_token, next_activity_seq,
+            goal_temporal_constraints, agent_goal_temporal_constraints, resource_capacities,
+            scope_capacities, active_reservations, next_reservation_seq, negotiations,)
+    };
+}
+
+macro_rules! capture_cycle_state {
+    ($source:ident, $unused:ident: $($field:ident),* $(,)?) => {
+        CycleState { $($field: $source.$field.clone(),)* }
+    };
+}
+
+macro_rules! restore_cycle_state {
+    ($source:ident, $target:ident: $($field:ident),* $(,)?) => {
+        $($target.$field = $source.$field;)*
+    };
+}
+
+impl CycleState {
+    fn capture(kernel: &AnimusKernel) -> Self {
+        cycle_fields!(capture_cycle_state(kernel, unused))
+    }
+
+    fn restore(self, kernel: &mut AnimusKernel) {
+        let state = self;
+        cycle_fields!(restore_cycle_state(state, kernel));
+    }
+}
+
+/// What a prepared transaction goes back to when the world aborts it (addendum A11). The kernel keeps the cycle's
+/// state as it found it; a kernel restored from a snapshot taken while the transaction was prepared has the
+/// snapshot of that state instead (A12: "provisional transaction status"), which an abort restores.
+enum Backup {
+    Cycle(Box<CycleState>),
+    Snapshot(Value),
+}
+
+/// The content a kernel was instantiated from (A12: "Save content and provider hashes"): the package's id, its
+/// version and its hash. Set by `AgentPackage::instantiate`; a host that builds a kernel by hand may set it; written
+/// with the snapshot, never taken from one (a restored kernel knows the content it loaded).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentIdentity {
+    pub package_id: String,
+    pub version: String,
+    pub hash: String,
+}
+
+/// The kernel's state inventory (BA-CAR-001 AN-11.T4; spec 17; addendum A12): every field of [`AnimusKernel`], by
+/// how it survives a save. `snapshot:<path>` is persistent and written at that path of the snapshot body (and so in
+/// the state hash, `intent_basis` excepted); `content` and `configuration` are immutable dependencies, which a host loads
+/// again and a restore validates by the content identity, the decision profile versions and the configuration hash;
+/// `host` is registered again by the host after a restore (providers, executors, deciders, the clock's grant, the
+/// instance's lifecycle); `rebuilt` is derived again from persistent state; `transient` is empty between steps;
+/// `diagnostic` is a trace (spec 19) that nothing decides by. `tests/snapshot_fields.rs` checks the list against the
+/// struct and every persistent field against a fixture's snapshot.
+pub const STATE_INVENTORY: &[(&str, &str)] = &[
+    ("cfg", "configuration"),
+    ("content", "content"),
+    ("state", "host"),
+    ("tick", "snapshot:/state/tick"),
+    ("external_authorized_tick", "host"),
+    ("authority_map", "snapshot:/authority_map"),
+    ("providers", "host"),
+    ("decision_point", "host"),
+    ("provider_cursors", "snapshot:/state/provider_cursors"),
+    ("provider_revisions", "transient"),
+    ("pending_revisions", "transient"),
+    ("failed_providers", "rebuilt"),
+    ("executors", "host"),
+    ("modules", "host"),
+    ("agents", "snapshot:/state/agents"),
+    ("retired_ids", "rebuilt"),
+    ("beliefs", "snapshot:/state/beliefs"),
+    ("plans", "snapshot:/state/plans"),
+    ("plan_input_revisions", "snapshot:/plan_input_revisions"),
+    ("need_rules", "content"),
+    ("goals", "content"),
+    ("actions", "content"),
+    ("inference_rules", "content"),
+    ("belief_decay", "content"),
+    ("perception_rules", "content"),
+    ("profiles", "content"),
+    ("profile_overrides", "snapshot:/profile_overrides"),
+    ("decision_profiles", "content"),
+    ("decision_providers", "host"),
+    ("reference", "host"),
+    ("decision_records", "snapshot:/decision_records"),
+    ("goal_choices", "snapshot:/goal_choices"),
+    ("intent_basis", "snapshot:/intent_basis"),
+    ("intent_basis_order", "snapshot:/intent_basis"),
+    ("intent_steps", "snapshot:/intent_steps"),
+    ("failure_cooldowns", "snapshot:/failure_cooldowns"),
+    ("action_failure_cooldowns", "content"),
+    ("goal_completion_predicates", "content"),
+    ("goal_retry_policies", "content"),
+    ("action_executors", "content"),
+    ("action_retry_policies", "content"),
+    ("action_retry_counts", "snapshot:/action_retry_counts"),
+    ("goal_retry_state", "snapshot:/goal_retry_state"),
+    ("fidelity", "snapshot:/state/fidelity"),
+    ("intents", "snapshot:/state/intents"),
+    ("observation_proposals", "snapshot:/observation_proposals"),
+    ("cancel_requests", "snapshot:/cancel_requests"),
+    ("applied_outcomes", "snapshot:/applied_outcomes"),
+    ("outcome_consumed_resources", "snapshot:/outcome_consumed_resources"),
+    ("handed_over", "snapshot:/handed_over"),
+    ("journal_closed", "snapshot:/journal_closed"),
+    ("observation_queue", "snapshot:/observation_queue"),
+    ("deferred_events", "snapshot:/deferred_events"),
+    ("deferred_observations", "snapshot:/deferred_observations"),
+    ("host_inbox", "snapshot:/host_inbox"),
+    ("host_offered_in_tx", "snapshot:/provisional_before/offered"),
+    ("scheduled_events", "snapshot:/scheduled_events"),
+    ("cancelled_tokens", "snapshot:/cancelled_tokens"),
+    ("executed_scheduled", "diagnostic"),
+    ("event_log", "snapshot:/journal/events"),
+    ("max_event_log", "configuration"),
+    ("journal_seq", "snapshot:/journal/head"),
+    ("activities", "snapshot:/state/activities"),
+    ("routines", "snapshot:/state/routines"),
+    ("activity_defs", "content"),
+    ("collectives", "snapshot:/state/collectives"),
+    ("assignments", "snapshot:/state/assignments"),
+    ("collective_defs", "content"),
+    ("assignment_targets", "snapshot:/life/assignments"),
+    ("next_assignment_seq", "snapshot:/life/next_assignment_seq"),
+    ("collective_cooldowns", "snapshot:/life/cooldowns"),
+    ("fidelity_policy", "content"),
+    ("observation_demand", "snapshot:/life/demand"),
+    ("fidelity_requests", "snapshot:/life/requests"),
+    ("fidelity_released", "snapshot:/life/released"),
+    ("adaptation", "snapshot:/state/adaptation"),
+    ("provisional_tx", "snapshot:/provisional_tx"),
+    ("provisional_backup", "snapshot:/provisional_before"),
+    ("nexus_receipts", "snapshot:/nexus_receipts"),
+    ("belief_receipts", "snapshot:/put_receipts/beliefs/receipts"),
+    ("belief_receipt_order", "snapshot:/put_receipts/beliefs/order"),
+    ("goal_receipts", "snapshot:/put_receipts/goals/receipts"),
+    ("goal_receipt_order", "snapshot:/put_receipts/goals/order"),
+    ("contract_families", "transient"),
+    ("offered", "transient"),
+    ("offered_ids", "transient"),
+    ("belief_offers", "transient"),
+    ("belief_offer_ids", "transient"),
+    ("decision_work_spent", "diagnostic"),
+    ("resync_count", "diagnostic"),
+    ("backpressure_rejections", "diagnostic"),
+    ("next_intent_seq", "snapshot:/next_intent_seq"),
+    ("next_sched_token", "snapshot:/next_sched_token"),
+    ("next_activity_seq", "snapshot:/next_activity_seq"),
+    ("goal_temporal_constraints", "snapshot:/state/temporal/goals"),
+    ("agent_goal_temporal_constraints", "snapshot:/state/temporal/agents"),
+    ("resource_capacities", "snapshot:/state/reservations/resource_capacities"),
+    ("scope_capacities", "snapshot:/state/reservations/scope_capacities"),
+    ("active_reservations", "snapshot:/state/reservations/held"),
+    ("next_reservation_seq", "snapshot:/state/reservations/next_seq"),
+    ("negotiations", "snapshot:/state/negotiations"),
+];
+
 pub struct AnimusKernel {
     pub cfg: KernelConfig,
+    pub content: Option<ContentIdentity>,
     pub state: InstanceState,
     tick: Tick,
     /// Authorised tick when `ClockAuthority::External` is configured (V-018).
@@ -183,7 +788,21 @@ pub struct AnimusKernel {
     /// Authority map: mutable field scope -> owner provider/service ID (V-004).
     authority_map: BTreeMap<String, String>,
     providers: BTreeMap<String, Box<dyn WorldProvider>>,
+    /// Whoever answers the kernel's choices in place of its reference stages (AN-A002, AN-V033). Not saved: a
+    /// host sets it again after a restore.
+    decision_point: Option<Box<dyn crate::decision::DecisionPoint>>,
     provider_cursors: BTreeMap<String, u64>,
+    /// The revision of each world, by its instance id, at the head of its journal, when this step's (or this
+    /// collection's) read reached that head and the kernel perceived all of it (spec 6.1 snapshot: "revision, event
+    /// cursor"): what its actors' beliefs from that world now rest on. A plan step carries it in `expected_revisions`
+    /// for every world a fact of its binding or preconditions came from, so the world refuses the step
+    /// (`RevisionConflict`) if it has moved since (spec 4.3: "Include expected revisions in commands"). Read again at
+    /// every decision point and empty between steps: nothing of it is saved.
+    provider_revisions: BTreeMap<String, String>,
+    /// A world whose head this step's read reached while events read are still carried for want of room (spec 13), or
+    /// whose read stopped short of its head: its actors' beliefs are behind what the world holds, and a step resting
+    /// on its facts waits. Empty between steps.
+    pending_revisions: BTreeMap<String, String>,
     failed_providers: BTreeSet<String>,
     executors: BTreeSet<String>,
     modules: Vec<Box<dyn KernelModule>>,
@@ -192,56 +811,211 @@ pub struct AnimusKernel {
     retired_ids: BTreeSet<String>,
     pub beliefs: BTreeMap<String, BeliefStore>,
     pub plans: BTreeMap<String, ActivePlan>,
+    /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
+    plan_input_revisions: BTreeMap<String, String>,
     pub need_rules: Vec<NeedRule>,
     pub goals: Vec<GoalDef>,
     pub actions: Vec<AgentActionDef>,
     pub inference_rules: Vec<InferenceRule>,
+    /// How fast each kind of belief fades (spec 8). Empty means beliefs keep their confidence until they expire.
+    pub belief_decay: Vec<BeliefDecayRule>,
+    /// Sensor rules that turn provider events into observations (spec 8). Starts with the reference graph
+    /// world's `open` sensor and its place sensors; a host replaces or extends the list for its own world.
+    pub perception_rules: Vec<PerceptionRule>,
+    /// Archetype profiles: which goals and actions each kind of agent uses (spec A6.1). An agent whose archetype
+    /// has no profile uses every registered goal and action.
+    pub profiles: BTreeMap<String, ArchetypeProfile>,
+    /// Per-agent profile overrides: agent id -> profile id (spec A6.1).
+    pub profile_overrides: BTreeMap<String, String>,
+    /// Decision profiles (addendum A6.1, A9): which decision provider decides each stage for a subject, and its
+    /// work budget, by id. Content: loaded by the package; the snapshot records each profile's identity and
+    /// version beside the content hash (A12), and a subject's profile is read again from its record on restore.
+    pub decision_profiles: BTreeMap<String, DecisionProfile>,
+    /// Host decision providers by name (addendum A6.1; AN-V033, AN-V043): what a decision profile's stage names
+    /// besides `"reference"`. Not saved: a host registers them again after a restore.
+    decision_providers: BTreeMap<String, Box<dyn DecisionProvider>>,
+    /// The kernel's own provider, under [`REFERENCE_PROVIDER`]: always there.
+    reference: ReferenceProvider,
+    /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): tick, subject, provider, stage,
+    /// request hash, result hash, and result. It is the accepted result ledger of A12: saved in the snapshot
+    /// (`/decision_records`, in the state hash) and given back by a restore, bounded by `MAX_DECISION_RECORDS` (the
+    /// oldest dropped with `decision.record_dropped`); a host reads it from [`AnimusKernel::decision_records`] and
+    /// writes it via [`DecisionRecord::to_value`].
+    decision_records: Vec<DecisionRecord>,
+    /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Saved in the snapshot
+    /// (`/goal_choices`) because a later intent's explanation cites it, and left out of the state hash ([`UNHASHED`]).
+    pub goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
+    /// Why each recent intent was issued: its goal with the utility terms, and every belief its target and
+    /// preconditions rested on, cited with evidence (spec 19). Bounded by `MAX_INTENT_BASIS`; saved in the snapshot
+    /// (`/intent_basis`) and left out of the state hash ([`UNHASHED`]).
+    pub intent_basis: BTreeMap<String, Value>,
+    intent_basis_order: VecDeque<String>,
+    /// The grounded plan step each outstanding intent carries out, until its outcome is applied.
+    intent_steps: BTreeMap<String, String>,
+    /// (agent, grounded step) -> the first tick the agent may choose that step again after it failed.
+    pub failure_cooldowns: BTreeMap<(String, String), Tick>,
+    /// Per-action overrides of `KernelConfig::failure_cooldown_ticks` (action id -> ticks).
+    pub action_failure_cooldowns: BTreeMap<String, Tick>,
+    /// Separate goal completion predicates (goal id -> fact map; spec §9.2, tw 408).
+    pub goal_completion_predicates: BTreeMap<String, crate::reference::GoapState>,
+    /// Bounded goal retry policies (goal id -> policy; spec §9.2, tw 408).
+    pub goal_retry_policies: BTreeMap<String, RetryPolicy>,
+    /// Permitted executor allow-lists per action type (action id -> executor ids; spec §10.1, ARC-007, tw 407).
+    pub action_executors: BTreeMap<String, Vec<String>>,
+    /// Bounded action retry policies (action id -> policy; spec §10.1, tw 407).
+    pub action_retry_policies: BTreeMap<String, RetryPolicy>,
+    /// Consecutive failure counts per `(agent_id, grounded_step)` for action retry limits (tw 407).
+    action_retry_counts: BTreeMap<(String, String), u32>,
+    /// Goal retry state `(attempts, cooldown_until_tick)` per `(agent_id, goal_id)` (tw 408).
+    goal_retry_state: BTreeMap<(String, String), (u32, Tick)>,
     pub fidelity: FidelityManager,
     /// Durable operation journal: intent_id -> ActionIntent (spec 11, 17).
     pub intents: BTreeMap<String, ActionIntent>,
     /// Uncommitted proposals emitted in `DeploymentMode::Observation` (V-003).
     pub observation_proposals: Vec<ActionIntent>,
-    /// Deduplication set of applied terminal outcome IDs (V-009).
-    applied_outcomes: BTreeSet<String>,
+    /// Requests to stop an intent an executor has taken (A4.5: "Request suspension or cancellation through the
+    /// execution coordinator"), by intent id with the reason, until the host takes them (`take_cancellations`). The
+    /// executor answers with the intent's outcome, `cancelled` or whatever it reached.
+    pub cancel_requests: BTreeMap<String, String>,
+    /// Deduplication map of applied terminal outcome IDs to their canonical payload hashes (`None` only for legacy
+    /// snapshots written before hashes were persisted; V-009, NEXUS §9, I-12; BA-CAR-002 INT-02.T2).
+    applied_outcomes: BTreeMap<String, Option<String>>,
+    /// Authoritative consumed resources reported on terminal intent outcomes (spec §11.2, tw 409), keyed by intent_id.
+    outcome_consumed_resources: BTreeMap<String, BTreeMap<String, i64>>,
+    /// The open intents a hand-over moved to a new lease (`hand_off`), until the journal lets them go: an outcome for
+    /// one must name the executor that reports it and its epoch (`apply_outcome_from`), since one that names nobody
+    /// may be the fenced executor's (spec 12.2: "Reject stale executor commands with an old epoch"; I-14). Saved in
+    /// the snapshot (`/handed_over`).
+    handed_over: BTreeSet<String>,
+    journal_closed: BTreeMap<String, (Tick, String)>,
     /// Bounded observation inbox for backpressure testing (V-021).
     observation_queue: VecDeque<Observation>,
+    /// Committed world events the kernel read and did not perceive, because the observation queue had no room for
+    /// what they teach, in order; perceived first at the next collection (spec 13: deferred work is carried
+    /// forward, nothing dropped).
+    deferred_events: VecDeque<DeferredEvent>,
+    /// Observations the kernel itself made that did not fit the queue, in order; delivered at the next drain, ahead
+    /// of anything newer (spec 13: deferred work is carried forward, nothing dropped).
+    deferred_observations: VecDeque<Observation>,
+    /// The host's lane: observations offered through `push_observation` (or `al_receive`), in order, at most
+    /// `max_queue_depth` of them; delivered at the next step after the world's carried observations of that pass
+    /// (spec 13: a fair queue, so neither stream starves the other).
+    host_inbox: VecDeque<Observation>,
+    /// What a host offered while a decision transaction was prepared: an abort does not take back what the kernel
+    /// accepted (spec 15: "Do not discard committed outcomes"; BA-CAR-001 AN-08.T2), so these go back into the lane.
+    host_offered_in_tx: Vec<Observation>,
     /// Priority-ordered scheduled events with cancellation tokens (spec 13).
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
     pub executed_scheduled: Vec<ScheduledEvent>,
-    /// Bounded structured diagnostic event log (spec 19).
+    /// The decision journal (spec 19; `nexus::journal::DECISION`): the bounded structured events the kernel serves
+    /// through `read_events`, saved in the snapshot (`/journal/events`) and left out of the state hash ([`UNHASHED`]).
     pub event_log: VecDeque<KernelEvent>,
     pub max_event_log: usize,
+    /// Every event ever recorded, past what the bound keeps: the journal's head (NEXUS §10), so the frontier
+    /// and the ids of its entries stay monotone when the log is full. Saved with the journal (`/journal/head`,
+    /// snapshot schema 3): a restored kernel's frontier is the saved head and its next event is numbered on from it.
+    journal_seq: u64,
     /// Addendum 01: Persistent activities, recurring routines, collectives, assignments, and adaptation.
     pub activities: BTreeMap<String, ActivityInstance>,
     pub routines: BTreeMap<String, RoutineDef>,
+    /// Activity definitions loaded from the package (A4.1). When any are loaded an activity must name one its
+    /// subject may carry out; a kernel that loaded none accepts any, as before.
+    pub activity_defs: BTreeMap<String, crate::content::ActivityDefinition>,
     pub collectives: BTreeMap<String, CollectiveAgent>,
     pub assignments: BTreeMap<String, AssignmentRecord>,
+    /// Content collectives (A5): groups that rank targets from beliefs and assign members each round.
+    pub collective_defs: Vec<crate::life::CollectiveDef>,
+    /// Assignment id -> the target it sends its recipient to.
+    pub assignment_targets: BTreeMap<String, String>,
+    pub next_assignment_seq: u64,
+    /// (collective, target) -> the first tick the collective may send someone there again after it went wrong.
+    pub collective_cooldowns: BTreeMap<(String, String), Tick>,
+    /// How each agent's fidelity profile is chosen, and what a profile means (spec 12.1). `None`: agents stay at
+    /// the profile they have, decide every tick and hear everything they may.
+    pub fidelity_policy: Option<crate::life::FidelityPolicy>,
+    /// Observation demand per agent, 0..=1000, set by the host (spec 12.1).
+    pub observation_demand: BTreeMap<String, i64>,
+    /// Host requests: agent -> (profile, executor). They outrank the policy until withdrawn.
+    pub fidelity_requests: BTreeMap<String, (FidelityProfile, String)>,
+    /// Agents a host gave back while they were not at a safe point; they return to the policy at the next one.
+    pub fidelity_released: BTreeSet<String>,
     pub adaptation: AdaptationEngine,
-    /// Addendum 01: Embedded ORACLE decision runtime for scoped controllers, epochs, and transfers (A6.5).
-    pub decision_runtime: oracle::DecisionRuntime,
-    /// Same-tick provisional transaction snapshot (A11, AN-V039).
-    provisional_backup: Option<(String, BTreeMap<String, ActivityInstance>, BTreeMap<String, ActionIntent>, AdaptationEngine)>,
+    /// Prepared provisional transactions (addendum A11): tx id -> the tick it was prepared at. The state the
+    /// cycle changes is the kernel's own, kept as it was in `provisional_backup` until the world's tick commits.
+    pub provisional_tx: BTreeMap<String, Tick>,
+    /// Same-tick provisional transaction snapshot (A11, AN-V039): the kernel's state as the cycle found it.
+    provisional_backup: Option<(String, Backup)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
+    /// Belief updates the kernel itself put to the world for an actor (an observation or an inference that formed
+    /// or confirmed a belief): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Saved
+    /// (snapshot schema 3): a put already answered is not made again after a restore (spec 17: the durable operation
+    /// journal; BA-CAR-001 AN-11: "idempotency records").
+    pub belief_receipts: BTreeMap<String, nexus::Receipt>,
+    /// The ids of `belief_receipts`, oldest first: the order the bound drops them in. Saved with them.
+    pub belief_receipt_order: VecDeque<String>,
+    /// Goal updates the kernel itself put to the world for an actor (a goal it selected for the actor, or one the
+    /// actor left): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Saved, as
+    /// `belief_receipts` are.
+    pub goal_receipts: BTreeMap<String, nexus::Receipt>,
+    /// The ids of `goal_receipts`, oldest first. Saved with them.
+    pub goal_receipt_order: VecDeque<String>,
+    /// In the composition profile (no world of the kernel's own) the state families the world the composition
+    /// hands the kernel at B2 declares (NEXUS §7): set for the length of a collection, so that the beliefs and
+    /// goals the kernel forms or selects are returned as intents for B3 instead of being submitted to a provider.
+    contract_families: BTreeSet<String>,
+    /// Belief and goal puts made for the composition to submit at B3 (NEXUS §9, §11), and by operation id what
+    /// each was (the actor, and the goal for a goal put), so the world's receipt can be logged when the
+    /// composition hands it back.
+    offered: Vec<nexus::Intent>,
+    offered_ids: BTreeMap<String, (String, Option<String>)>,
+    /// The beliefs each actor has put so far in this step (NEXUS 16: several of one holder go as one command at
+    /// the end of the step), with each one's id: agent -> [(id, parameters)]. Cleared when flushed.
+    belief_offers: BTreeMap<String, Vec<(String, Value)>>,
+    belief_offer_ids: BTreeSet<String>,
+    decision_work_spent: usize,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
     next_intent_seq: u64,
     next_sched_token: u64,
     next_activity_seq: u64,
+    /// Optional temporal constraints (deadline / execution window) per goal id (AN-06).
+    pub goal_temporal_constraints: BTreeMap<String, crate::motivation::TemporalConstraint>,
+    /// Optional per-agent overrides of goal temporal constraints (AN-06).
+    pub agent_goal_temporal_constraints: BTreeMap<(String, String), crate::motivation::TemporalConstraint>,
+    /// Shared resource concurrency capacities (`resource_key -> max concurrent holders`, AN-06.T3): the limit
+    /// when the kernel runs alone. A world that takes reservations is the authority instead (NEXUS 13).
+    pub resource_capacities: BTreeMap<String, usize>,
+    /// Execution conflict-scope concurrency capacities (`conflict_scope -> max concurrent active activities`, AN-06.T3).
+    pub scope_capacities: BTreeMap<String, usize>,
+    /// The reservations held for open intents and proposals, by reservation id.
+    pub active_reservations: BTreeMap<String, HeldReservation>,
+    /// The number the next reservation id takes (`<instance>/res.<n>`); ids are never reused (spec 7.2).
+    pub next_reservation_seq: u64,
+    /// Persistent counterparty negotiation ledger (AN-07).
+    pub negotiations: crate::agency::NegotiationLedger,
 }
 
 impl AnimusKernel {
     pub fn new(cfg: KernelConfig) -> Self {
         let min_res = cfg.min_fidelity_residence_ticks;
-        let seed = cfg.seed;
         AnimusKernel {
             cfg,
+            content: None,
             state: InstanceState::Created,
             tick: 0,
             external_authorized_tick: 0,
             authority_map: BTreeMap::new(),
             providers: BTreeMap::new(),
             provider_cursors: BTreeMap::new(),
+            provider_revisions: BTreeMap::new(),
+            pending_revisions: BTreeMap::new(),
+            contract_families: BTreeSet::new(),
+            offered: Vec::new(),
+            offered_ids: BTreeMap::new(),
+            belief_offers: BTreeMap::new(),
+            belief_offer_ids: BTreeSet::new(),
+            decision_point: None,
             failed_providers: BTreeSet::new(),
             executors: BTreeSet::new(),
             modules: Vec::new(),
@@ -249,67 +1023,903 @@ impl AnimusKernel {
             retired_ids: BTreeSet::new(),
             beliefs: BTreeMap::new(),
             plans: BTreeMap::new(),
+            plan_input_revisions: BTreeMap::new(),
             need_rules: Vec::new(),
             goals: Vec::new(),
             actions: Vec::new(),
             inference_rules: Vec::new(),
+            belief_decay: Vec::new(),
+            perception_rules: std::iter::once(PerceptionRule::reference_open()).chain(crate::world_provider::location_perception()).collect(),
+            profiles: BTreeMap::new(),
+            profile_overrides: BTreeMap::new(),
+            decision_profiles: BTreeMap::new(),
+            decision_providers: BTreeMap::new(),
+            reference: ReferenceProvider,
+            decision_records: Vec::new(),
+            goal_choices: BTreeMap::new(),
+            intent_basis: BTreeMap::new(),
+            intent_basis_order: VecDeque::new(),
+            intent_steps: BTreeMap::new(),
+            failure_cooldowns: BTreeMap::new(),
+            action_failure_cooldowns: BTreeMap::new(),
+            goal_completion_predicates: BTreeMap::new(),
+            goal_retry_policies: BTreeMap::new(),
+            action_executors: BTreeMap::new(),
+            action_retry_policies: BTreeMap::new(),
+            action_retry_counts: BTreeMap::new(),
+            goal_retry_state: BTreeMap::new(),
             fidelity: FidelityManager::new(min_res),
             intents: BTreeMap::new(),
             observation_proposals: Vec::new(),
-            applied_outcomes: BTreeSet::new(),
+            cancel_requests: BTreeMap::new(),
+            applied_outcomes: BTreeMap::new(),
+            outcome_consumed_resources: BTreeMap::new(),
+            handed_over: BTreeSet::new(),
+            journal_closed: BTreeMap::new(),
             observation_queue: VecDeque::new(),
+            deferred_events: VecDeque::new(),
+            deferred_observations: VecDeque::new(),
+            host_inbox: VecDeque::new(),
+            host_offered_in_tx: Vec::new(),
             scheduled_events: BTreeMap::new(),
             cancelled_tokens: BTreeSet::new(),
             executed_scheduled: Vec::new(),
             event_log: VecDeque::new(),
             max_event_log: 4096,
+            journal_seq: 0,
             activities: BTreeMap::new(),
             routines: BTreeMap::new(),
+            activity_defs: BTreeMap::new(),
             collectives: BTreeMap::new(),
             assignments: BTreeMap::new(),
+            collective_defs: Vec::new(),
+            assignment_targets: BTreeMap::new(),
+            next_assignment_seq: 0,
+            collective_cooldowns: BTreeMap::new(),
+            fidelity_policy: None,
+            observation_demand: BTreeMap::new(),
+            fidelity_requests: BTreeMap::new(),
+            fidelity_released: BTreeSet::new(),
             adaptation: AdaptationEngine::default(),
-            decision_runtime: oracle::DecisionRuntime::new(seed),
+            provisional_tx: BTreeMap::new(),
             provisional_backup: None,
             nexus_receipts: BTreeMap::new(),
+            belief_receipts: BTreeMap::new(),
+            belief_receipt_order: VecDeque::new(),
+            goal_receipts: BTreeMap::new(),
+            goal_receipt_order: VecDeque::new(),
+            decision_work_spent: 0,
             resync_count: 0,
             backpressure_rejections: 0,
             next_intent_seq: 1,
             next_sched_token: 1,
             next_activity_seq: 1,
+            goal_temporal_constraints: BTreeMap::new(),
+            agent_goal_temporal_constraints: BTreeMap::new(),
+            resource_capacities: BTreeMap::new(),
+            scope_capacities: BTreeMap::new(),
+            active_reservations: BTreeMap::new(),
+            next_reservation_seq: 1,
+            negotiations: crate::agency::NegotiationLedger::default(),
+        }
+    }
+
+    // ---------------------------------------------------------------- Negotiation & Counterparty Proposals (AN-07)
+
+    /// The negotiation stage of the tick (BA-CAR-001 AN-07). Proposals nobody settled in time lapse; the messages
+    /// actors or their hosts sent (`proposal.propose`, `.counter`, `.accept`, `.reject` intents waiting in the
+    /// journal) are carried out against the ledger and closed with their outcome; then each party whose answer is
+    /// awaited, and who has perceived the terms on the table, answers for itself.
+    pub(crate) fn run_negotiations(&mut self) {
+        use crate::agency::ProposalStatus;
+        self.expire_due_proposals();
+        let waiting: Vec<String> = self.intents.values().filter(|i| i.status == IntentStatus::Dispatched && negotiation::is_message(&i.action_type)).map(|i| i.intent_id.clone()).collect();
+        for id in waiting {
+            self.carry_out_message(&id);
+        }
+        let open: Vec<String> = self.negotiations.proposals.values().filter(|p| matches!(p.status, ProposalStatus::Proposed | ProposalStatus::Countered)).map(|p| p.proposal_id.clone()).collect();
+        for id in open {
+            self.answer_proposal(&id);
+        }
+    }
+
+    /// Carries out one message intent against the ledger and closes it: committed when the ledger took it (or had
+    /// taken the same message before), rejected with the reason when it did not. The outcome goes through the
+    /// journal like any other (spec 11.2).
+    fn carry_out_message(&mut self, intent_id: &str) {
+        let Some(intent) = self.intents.get(intent_id).cloned() else { return };
+        let params = &intent.parameters;
+        let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);
+        let refused = |reason: &str| -> std::result::Result<Value, String> { Err(reason.to_string()) };
+        let key = intent.idempotency_key.clone();
+        let duplicate = self.negotiations.applied_message_keys.contains(&key);
+        let result: std::result::Result<Value, String> = if duplicate {
+            // The same message again (a retry under a new envelope): answered, and nothing is done twice.
+            let proposal = self.negotiations.proposals.values().find(|p| p.idempotency_key == key).map(|p| p.proposal_id.clone()).or_else(|| text(negotiation::PROPOSAL_ID));
+            Ok(Value::map([("duplicate", true.into()), (negotiation::PROPOSAL_ID, proposal.as_deref().map_or(Value::Null, Value::from))]))
+        } else if intent.action_type == negotiation::PROPOSE {
+            self.message_propose(&intent).map_err(|e| e.code.as_str().to_string())
+        } else {
+            match text(negotiation::PROPOSAL_ID) {
+                None => refused("INVALID_SCHEMA"),
+                Some(pid) => {
+                    // An answer says which terms it answers: one that names a revision no longer on the table is a
+                    // delayed message, and authorises nothing.
+                    let answered = params.get(negotiation::REVISION).and_then(Value::as_int);
+                    let current = self.negotiations.proposals.get(&pid).map(|p| p.revision as i64);
+                    let needs_revision = intent.action_type != negotiation::REJECT;
+                    if current.is_some() && (answered.map_or(needs_revision, |r| Some(r) != current)) {
+                        refused("STALE_REVISION")
+                    } else {
+                        let done = match intent.action_type.as_str() {
+                            negotiation::COUNTER => match params.get(negotiation::TERMS) {
+                                Some(terms @ Value::Map(_)) => self.counter_offer(&pid, &intent.agent_id, terms.clone(), &key, None).map(|_| ()),
+                                _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a counter puts terms")),
+                            },
+                            negotiation::ACCEPT => self.accept_offer(&pid, &intent.agent_id, &key).map(|_| ()),
+                            _ => self.reject_offer(&pid, &intent.agent_id, &key, &text(negotiation::REASON).unwrap_or_else(|| "REJECTED".into())).map(|_| ()),
+                        };
+                        match done {
+                            Ok(()) => Ok(Value::map([(negotiation::PROPOSAL_ID, pid.as_str().into())])),
+                            Err(e) if e.message.contains("no more revisions") => refused("REVISIONS_EXHAUSTED"),
+                            Err(e) => refused(e.code.as_str()),
+                        }
+                    }
+                }
+            }
+        };
+        let (status, effects, reason) = match result {
+            Ok(effects) => (IntentStatus::Committed, effects, "DELIVERED".to_string()),
+            Err(reason) => (IntentStatus::Rejected, Value::Null, reason),
+        };
+        let now = self.tick;
+        let _ = self.apply_outcome_unchecked(ActionOutcome { intent_id: intent_id.to_string(), outcome_id: format!("{intent_id}:delivered"), status, completion_tick: now, effects, event_refs: Vec::new(), reason_code: reason });
+        // Both parties have authorised the same terms: the commitment is made, or put to the world.
+        let accepted: Vec<String> = self.negotiations.proposals.values().filter(|p| p.status == crate::agency::ProposalStatus::Accepted && p.commit_intent_id.is_none()).map(|p| p.proposal_id.clone()).collect();
+        for pid in accepted {
+            self.settle_proposal(&pid);
+        }
+    }
+
+    /// `proposal.propose`: a new proposal from the intent's actor, under the next proposal id.
+    fn message_propose(&mut self, intent: &ActionIntent) -> Result<Value> {
+        let params = &intent.parameters;
+        let names = |k: &str| -> Vec<String> { params.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+        let counterparty = req_str(params, negotiation::COUNTERPARTY)?;
+        // An actor that opens an offer as a step of its own plan puts the terms it prefers to open with: each
+        // integer preference `offer.<term>.open` it holds (BA-CAR-001 AN-07.T1: "Two subjects with different
+        // preferences can propose"). Terms the message names are taken as named.
+        let opening = || -> Option<Value> {
+            let a = self.agents.get(&intent.agent_id)?;
+            let terms: BTreeMap<String, Value> = a
+                .preferences
+                .iter()
+                .filter_map(|(k, v)| k.strip_prefix(negotiation::PREFERENCE_PREFIX).and_then(|t| t.strip_suffix(".open")).map(|t| (t.to_string(), Value::Int(*v))))
+                .collect();
+            (!terms.is_empty()).then_some(Value::Map(terms))
+        };
+        let terms = match params.get(negotiation::TERMS) {
+            Some(t @ Value::Map(_)) => t.clone(),
+            None => opening().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a proposal puts terms, or its proposer prefers some to open with"))?,
+            _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "a proposal puts terms")),
+        };
+        if counterparty == intent.agent_id {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a proposal is put to another"));
+        }
+        let pid = format!("proposal.{}", self.negotiations.next_proposal_seq + 1);
+        let mut record = crate::agency::ProposalRecord::new(&pid, &intent.agent_id, &counterparty, terms, self.tick, &intent.idempotency_key);
+        record.expires_tick = params.get(negotiation::EXPIRES_TICK).and_then(Value::as_int);
+        record.required_reservations = names(negotiation::RESERVATIONS);
+        record.required_capabilities = names(negotiation::CAPABILITIES).into_iter().collect();
+        record.commit_action = params.get(negotiation::COMMIT_ACTION).and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_string);
+        if let Some(n) = params.get(negotiation::MAX_REVISIONS).and_then(Value::as_int) {
+            record.max_revisions = n.max(1) as u64;
+        }
+        // The proposer authorises what it proposes: it must hold what the proposal requires of a party.
+        let proposer = self.agent(&intent.agent_id)?;
+        if let Some(missing) = record.required_capabilities.iter().find(|c| !proposer.capabilities.contains(*c)) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} lacks required capability {missing} to propose", intent.agent_id)));
+        }
+        self.propose_offer(record)?;
+        self.negotiations.next_proposal_seq += 1;
+        Ok(Value::map([(negotiation::PROPOSAL_ID, pid.as_str().into())]))
+    }
+
+    /// What one party put reaches the other as an observation (spec 6.3): the proposal is the subject, and the
+    /// value says which revision, who put it and the terms.
+    fn tell_of_offer(&mut self, proposal_id: &str, to: &str, by: &str) {
+        let Some(p) = self.negotiations.proposals.get(proposal_id) else { return };
+        let value = Value::map([("revision", (p.revision as i64).into()), ("by", by.into()), ("terms", p.terms.clone())]);
+        let now = self.tick;
+        self.carry_observation(Observation {
+            recipient: to.to_string(),
+            subject: proposal_id.to_string(),
+            predicate: negotiation::OFFER.into(),
+            value,
+            tick: now,
+            source: format!("proposal:{by}"),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::map([(negotiation::PROPOSAL_ID, proposal_id.into()), ("by", by.into())]),
+        });
+    }
+
+    /// The answers `agent` may give to `p`, the reference rule's first (BA-CAR-001 AN-07: "Two subjects with
+    /// different preferences"). The rule reads the actor's own preferences: an integer term `<term>` it would
+    /// authorise lies between `offer.<term>.min` and `offer.<term>.max`, where it has either. Terms within its
+    /// limits it accepts. Terms outside them it revises, each to its own nearest limit, while the proposal may
+    /// still be revised, and otherwise rejects. An actor without a capability the proposal requires cannot
+    /// authorise it, and rejects.
+    fn proposal_answers(agent: &AgentRecord, p: &crate::agency::ProposalRecord) -> Vec<Value> {
+        let answer = |kind: &str, extra: Option<(&str, Value)>| Value::Map([("answer".to_string(), Value::from(kind))].into_iter().chain(extra.map(|(k, v)| (k.to_string(), v))).collect());
+        let reject = |reason: &str| answer(negotiation::REJECT, Some((negotiation::REASON, reason.into())));
+        if p.required_capabilities.iter().any(|c| !agent.capabilities.contains(c)) {
+            return vec![reject("CAPABILITY")];
+        }
+        let bound = |term: &str, side: &str| agent.preferences.get(&format!("{}{term}.{side}", negotiation::PREFERENCE_PREFIX)).copied();
+        let mut revised = p.terms.as_map().cloned().unwrap_or_default();
+        let mut objects = false;
+        for (term, value) in revised.iter_mut() {
+            let Some(n) = value.as_int() else { continue };
+            let wanted = bound(term, "max").map_or(n, |max| n.min(max));
+            let wanted = bound(term, "min").map_or(wanted, |min| wanted.max(min));
+            if wanted != n {
+                *value = wanted.into();
+                objects = true;
+            }
+        }
+        let accept = answer(negotiation::ACCEPT, None);
+        if !objects {
+            vec![accept, reject("DECLINED")]
+        } else if p.revision < p.max_revisions {
+            vec![answer(negotiation::COUNTER, Some((negotiation::TERMS, Value::Map(revised)))), reject("TERMS"), accept]
+        } else {
+            vec![reject("REVISIONS_EXHAUSTED"), accept]
+        }
+    }
+
+    /// The party whose authorisation an open proposal waits on answers it, when it is one of the kernel's active
+    /// actors and has perceived the terms on the table (it believes the revision it is to answer). The answer is
+    /// the reference rule's on its own preferences, or the decision point's when one is installed (D1), and is
+    /// issued as the actor's own message intent and carried out at once.
+    fn answer_proposal(&mut self, proposal_id: &str) {
+        let Some(p) = self.negotiations.proposals.get(proposal_id).cloned() else { return };
+        let awaited = if !p.counterparty_authorized {
+            p.counterparty_id.clone()
+        } else if !p.proposer_authorized {
+            p.proposer_id.clone()
+        } else {
+            return;
+        };
+        // A party at the aggregate profile does not answer for itself (spec 12.1): the offer waits, or lapses.
+        let Some(agent) = self.agents.get(&awaited).filter(|a| a.lifecycle == AgentLifecycle::Active && a.fidelity != FidelityProfile::Aggregate).cloned() else { return };
+        let perceived = self.beliefs.get(&awaited).and_then(|b| b.get(proposal_id, negotiation::OFFER).get("revision").and_then(Value::as_int));
+        if perceived != Some(p.revision as i64) {
+            return;
+        }
+        let candidates = Self::proposal_answers(&agent, &p);
+        let now = self.tick;
+        let chosen = match self.decision_point.as_mut() {
+            None => candidates.first().cloned(),
+            Some(point) => {
+                let request = crate::decision::DecisionRequest::Proposal { agent_id: awaited.clone(), tick: now, proposal: p.to_value(), candidates: candidates.clone() };
+                match point.decide(&request) {
+                    crate::decision::DecisionAnswer::Choose(i) => candidates.get(i).cloned(),
+                    crate::decision::DecisionAnswer::Decline => None,
+                }
+            }
+        };
+        let Some(chosen) = chosen else { return };
+        let Some(action) = chosen.get("answer").and_then(Value::as_str).map(str::to_string) else { return };
+        let mut parameters = BTreeMap::from([(negotiation::PROPOSAL_ID.to_string(), Value::from(proposal_id)), (negotiation::REVISION.to_string(), Value::Int(p.revision as i64))]);
+        for extra in [negotiation::TERMS, negotiation::REASON] {
+            if let Some(v) = chosen.get(extra) {
+                parameters.insert(extra.to_string(), v.clone());
+            }
+        }
+        if let Some(intent_id) = self.issue_intent(&awaited, &action, Value::Map(parameters), p.expires_tick) {
+            self.carry_out_message(&intent_id);
+        }
+    }
+
+    /// Issues an intent the kernel itself makes for an actor outside its plan (a negotiation message, or the
+    /// world action a commitment is), under the actor's lease, with the next intent id. An Observation deployment
+    /// proposes and does not dispatch (V-003), and the limit on outstanding requests applies.
+    fn issue_intent(&mut self, agent_id: &str, action_type: &str, parameters: Value, deadline_tick: Option<Tick>) -> Option<String> {
+        let now = self.tick;
+        let seq = self.next_intent_seq;
+        let intent_id = format!("intent.{seq}");
+        let lease = self.fidelity.leases.current(agent_id).map(|l| (l.holder.clone(), l.epoch));
+        let intent = ActionIntent {
+            intent_id: intent_id.clone(),
+            agent_id: agent_id.to_string(),
+            action_type: action_type.to_string(),
+            parameters,
+            requested_tick: now,
+            deadline_tick: Some(deadline_tick.unwrap_or(now + 100)),
+            expected_revisions: BTreeMap::new(),
+            idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
+            execution_epoch: lease.as_ref().map_or(1, |l| l.1),
+            status: IntentStatus::Dispatched,
+            executor_id: lease.map_or(crate::life::DEFAULT_EXECUTOR.into(), |l| l.0),
+            progress: 0,
+            reservations: Vec::new(),
+        };
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            let mut proposed = intent;
+            proposed.status = IntentStatus::Proposed;
+            self.observation_proposals.push(proposed);
+            return None;
+        }
+        if self.outstanding() >= self.cfg.max_outstanding_requests {
+            return None;
+        }
+        self.next_intent_seq += 1;
+        self.intents.insert(intent_id.clone(), intent);
+        Some(intent_id)
+    }
+
+    /// Both parties have authorised the terms (BA-CAR-001 AN-07.T2: "No commitment becomes effective without the
+    /// required authorization"; correction: "Validate all final commitments through the authoritative
+    /// provider"). Each must still hold what the proposal requires. A proposal that names no world action is then
+    /// committed. One that names a world action waits on the world: the action goes out as the proposer's own
+    /// intent, with the proposal, the counterparty and the terms, and its outcome decides
+    /// (`settle_from_outcome`).
+    fn settle_proposal(&mut self, proposal_id: &str) {
+        use crate::agency::ProposalStatus;
+        let Some(p) = self.negotiations.proposals.get(proposal_id).cloned() else { return };
+        if p.status != ProposalStatus::Accepted || !p.proposer_authorized || !p.counterparty_authorized || p.commit_intent_id.is_some() {
+            return;
+        }
+        for party in [&p.proposer_id, &p.counterparty_id] {
+            let capable = self.agents.get(party).map_or(false, |a| p.required_capabilities.iter().all(|c| a.capabilities.contains(c)));
+            if !capable {
+                self.end_proposal(proposal_id, ProposalStatus::Rejected, party, "CAPABILITY");
+                return;
+            }
+        }
+        // With a world, a commitment is the world's to validate (correction: "Validate all final commitments through
+        // the authoritative provider"): a proposal that names no world action for it cannot become effective, and is
+        // rejected. Alone, the kernel's ledger is the record (AGENTS.md rule 1).
+        let world_present = !self.providers.is_empty() || !self.contract_families.is_empty();
+        match p.commit_action.as_deref() {
+            None if world_present => self.end_proposal(proposal_id, ProposalStatus::Rejected, &p.proposer_id, "UNVALIDATED"),
+            None => self.commit_proposal(proposal_id, None, &[]),
+            Some(action) => {
+                let parameters = Value::map([(negotiation::PROPOSAL_ID, proposal_id.into()), (negotiation::COUNTERPARTY, p.counterparty_id.as_str().into()), (negotiation::TERMS, p.terms.clone())]);
+                if let Some(intent_id) = self.issue_intent(&p.proposer_id, action, parameters, p.expires_tick) {
+                    if let Some(open) = self.negotiations.proposals.get_mut(proposal_id) {
+                        open.commit_intent_id = Some(intent_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The outcome of the intent that carried a proposal's commit action to the world: committed, the commitment
+    /// is effective and cites the intent and the events the world committed; ended any other way, the world has
+    /// refused, the proposal is rejected with the outcome's reason and there is no commitment.
+    fn settle_from_outcome(&mut self, outcome: &ActionOutcome) {
+        use crate::agency::ProposalStatus;
+        let Some(p) = self.negotiations.proposals.values().find(|p| p.commit_intent_id.as_deref() == Some(outcome.intent_id.as_str()) && p.status == ProposalStatus::Accepted).cloned() else { return };
+        if outcome.status == IntentStatus::Committed {
+            self.commit_proposal(&p.proposal_id, Some(&outcome.intent_id), &outcome.event_refs);
+        } else {
+            let reason = if outcome.reason_code.is_empty() { outcome.status.as_str() } else { outcome.reason_code.as_str() };
+            self.end_proposal(&p.proposal_id, ProposalStatus::Rejected, &p.proposer_id, reason);
+        }
+    }
+
+    /// Makes the one commitment of a proposal both parties have authorised, and releases what it reserved.
+    fn commit_proposal(&mut self, proposal_id: &str, intent_id: Option<&str>, event_refs: &[String]) {
+        use crate::agency::ProposalStatus;
+        let now = self.tick;
+        let Some(p) = self.negotiations.proposals.get(proposal_id).cloned() else { return };
+        if p.status != ProposalStatus::Accepted || p.commitment_id.is_some() {
+            return;
+        }
+        self.negotiations.next_commitment_seq += 1;
+        let cid = format!("commitment.{}", self.negotiations.next_commitment_seq);
+        let mut commitment = BTreeMap::from([
+            ("commitment_id".to_string(), Value::from(cid.as_str())),
+            ("proposal_id".to_string(), proposal_id.into()),
+            ("proposer_id".to_string(), p.proposer_id.as_str().into()),
+            ("counterparty_id".to_string(), p.counterparty_id.as_str().into()),
+            ("terms".to_string(), p.terms.clone()),
+            ("committed_tick".to_string(), now.into()),
+        ]);
+        if let Some(intent_id) = intent_id {
+            commitment.insert("intent_id".into(), intent_id.into());
+            commitment.insert("event_refs".into(), Value::List(event_refs.iter().map(|e| e.as_str().into()).collect()));
+        }
+        self.negotiations.commitments.insert(cid.clone(), Value::Map(commitment));
+        self.release_reservations_for(proposal_id);
+        if let Some(prop) = self.negotiations.proposals.get_mut(proposal_id) {
+            prop.status = ProposalStatus::Committed;
+            prop.commitment_id = Some(cid.clone());
+            prop.reservation_refs.clear();
+        }
+        self.record_caused_event(&p.proposer_id, event::PROPOSAL_COMMITTED, &cid, proposal_id, event_refs.to_vec());
+    }
+
+    /// Ends an open proposal as rejected or expired: what it reserved is released, and the event says who or what
+    /// ended it and why.
+    fn end_proposal(&mut self, proposal_id: &str, status: crate::agency::ProposalStatus, by: &str, reason: &str) {
+        let Some(p) = self.negotiations.proposals.get_mut(proposal_id).filter(|p| !p.status.is_terminal()) else { return };
+        p.status = status;
+        p.reservation_refs.clear();
+        self.release_reservations_for(proposal_id);
+        let kind = if status == crate::agency::ProposalStatus::Expired { event::PROPOSAL_EXPIRED } else { event::PROPOSAL_REJECTED };
+        self.record_event(by, kind, proposal_id, reason);
+    }
+
+    /// Enters a new proposal in the ledger: acquires what it reserves as one bundle, and tells the counterparty.
+    fn propose_offer(&mut self, mut proposal: crate::agency::ProposalRecord) -> Result<String> {
+        let _ = self.agent(&proposal.proposer_id)?;
+        let _ = self.agent(&proposal.counterparty_id)?;
+        if !proposal.required_reservations.is_empty() {
+            let refs = self.acquire_reservations(&proposal.proposal_id, &proposal.proposer_id, &proposal.required_reservations, &Value::Null, proposal.expires_tick)?;
+            proposal.reservation_refs = refs;
+        }
+        let id = proposal.proposal_id.clone();
+        let counterparty = proposal.counterparty_id.clone();
+        let proposer = proposal.proposer_id.clone();
+        self.negotiations.applied_message_keys.insert(proposal.idempotency_key.clone());
+        self.negotiations.proposals.insert(id.clone(), proposal);
+        self.record_event(&counterparty, event::PROPOSAL_PROPOSED, &id, &proposer);
+        self.tell_of_offer(&id, &counterparty, &proposer);
+        Ok(id)
+    }
+
+    /// The open proposal `actor_id` is a party to, or why its message cannot be taken.
+    fn open_proposal_of(&mut self, proposal_id: &str, actor_id: &str) -> Result<crate::agency::ProposalRecord> {
+        let now = self.tick;
+        let p = self.negotiations.proposals.get(proposal_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown proposal {proposal_id}")))?.clone();
+        if p.status.is_terminal() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already {}", p.status.as_str())));
+        }
+        if actor_id != p.proposer_id && actor_id != p.counterparty_id {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} is not a party to {proposal_id}")));
+        }
+        if p.commit_intent_id.is_none() && p.expires_tick.map_or(false, |e| now >= e) {
+            self.end_proposal(proposal_id, crate::agency::ProposalStatus::Expired, &p.proposer_id, "EXPIRED");
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} has expired")));
+        }
+        Ok(p)
+    }
+
+    /// A party puts other terms: a new revision, authorised by the party that put it and by no one else.
+    fn counter_offer(&mut self, proposal_id: &str, actor_id: &str, new_terms: Value, message_key: &str, new_expires_tick: Option<Tick>) -> Result<bool> {
+        use crate::agency::ProposalStatus;
+        let p = self.open_proposal_of(proposal_id, actor_id)?;
+        if p.status == ProposalStatus::Accepted {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} is already accepted")));
+        }
+        if p.revision >= p.max_revisions {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("proposal {proposal_id} allows no more revisions")));
+        }
+        let other_party = if actor_id == p.proposer_id { p.counterparty_id.clone() } else { p.proposer_id.clone() };
+        self.negotiations.applied_message_keys.insert(message_key.into());
+        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
+            p.terms = new_terms;
+            p.status = ProposalStatus::Countered;
+            p.revision += 1;
+            p.proposer_authorized = actor_id == p.proposer_id;
+            p.counterparty_authorized = actor_id == p.counterparty_id;
+            if let Some(exp) = new_expires_tick {
+                p.expires_tick = Some(exp);
+            }
+        }
+        self.record_event(&other_party, event::PROPOSAL_COUNTERED, proposal_id, actor_id);
+        self.tell_of_offer(proposal_id, &other_party, actor_id);
+        Ok(true)
+    }
+
+    /// A party authorises the terms on the table. It must hold what the proposal requires of a party.
+    fn accept_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str) -> Result<bool> {
+        use crate::agency::ProposalStatus;
+        let p = self.open_proposal_of(proposal_id, actor_id)?;
+        let agent = self.agent(actor_id)?;
+        if let Some(missing) = p.required_capabilities.iter().find(|c| !agent.capabilities.contains(*c)) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor_id} lacks required capability {missing} to authorize {proposal_id}")));
+        }
+        self.negotiations.applied_message_keys.insert(message_key.into());
+        if let Some(p) = self.negotiations.proposals.get_mut(proposal_id) {
+            if actor_id == p.proposer_id {
+                p.proposer_authorized = true;
+            }
+            if actor_id == p.counterparty_id {
+                p.counterparty_authorized = true;
+            }
+            if p.proposer_authorized && p.counterparty_authorized {
+                p.status = ProposalStatus::Accepted;
+            }
+        }
+        self.record_event(actor_id, event::PROPOSAL_ACCEPTED, proposal_id, "ACCEPTED");
+        Ok(true)
+    }
+
+    /// A party ends an open proposal. One whose commitment is with the world is the world's to end.
+    fn reject_offer(&mut self, proposal_id: &str, actor_id: &str, message_key: &str, reason: &str) -> Result<bool> {
+        let p = self.open_proposal_of(proposal_id, actor_id)?;
+        if p.commit_intent_id.is_some() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("proposal {proposal_id} waits on the world")));
+        }
+        self.negotiations.applied_message_keys.insert(message_key.into());
+        self.end_proposal(proposal_id, crate::agency::ProposalStatus::Rejected, actor_id, reason);
+        Ok(true)
+    }
+
+    /// Proposals nobody settled by their expiry lapse. One whose commitment is with the world does not lapse
+    /// under it: the world's outcome decides.
+    pub(crate) fn expire_due_proposals(&mut self) {
+        let now = self.tick;
+        let due: Vec<(String, String)> = self
+            .negotiations
+            .proposals
+            .values()
+            .filter(|p| !p.status.is_terminal() && p.commit_intent_id.is_none() && p.expires_tick.map_or(false, |e| now >= e))
+            .map(|p| (p.proposal_id.clone(), p.proposer_id.clone()))
+            .collect();
+        for (id, proposer) in due {
+            self.end_proposal(&id, crate::agency::ProposalStatus::Expired, &proposer, "EXPIRED");
+        }
+    }
+
+    // ---------------------------------------------------------------- Temporal constraints & reservations (AN-06)
+
+    /// Sets an execution window / deadline constraint for a goal across all agents (AN-06.T1).
+    pub fn set_goal_temporal(&mut self, goal_id: &str, constraint: crate::motivation::TemporalConstraint) {
+        self.goal_temporal_constraints.insert(goal_id.into(), constraint);
+    }
+
+    /// Sets an execution window / deadline constraint for a specific agent's goal (AN-06.T1).
+    pub fn set_agent_goal_temporal(&mut self, agent_id: &str, goal_id: &str, constraint: crate::motivation::TemporalConstraint) {
+        self.agent_goal_temporal_constraints.insert((agent_id.into(), goal_id.into()), constraint);
+    }
+
+    /// Resolves the active temporal constraint for `(agent_id, goal_id)`, preferring per-agent overrides.
+    pub fn temporal_constraint_for(&self, agent_id: &str, goal_id: &str) -> Option<crate::motivation::TemporalConstraint> {
+        self.agent_goal_temporal_constraints
+            .get(&(agent_id.into(), goal_id.into()))
+            .copied()
+            .or_else(|| self.goal_temporal_constraints.get(goal_id).copied())
+    }
+
+    /// Reports a change in a temporal dependency (deadline moved, execution window changed), invalidating
+    /// affected plans and waking affected agents for immediate reevaluation (AN-06.T3).
+    pub fn report_temporal_change(&mut self, goal_or_agent: &str, new_constraint: crate::motivation::TemporalConstraint) {
+        let now = self.tick;
+        let is_agent = self.agents.contains_key(goal_or_agent);
+        if !is_agent {
+            self.goal_temporal_constraints.insert(goal_or_agent.into(), new_constraint);
+        } else if let Some(g) = self.agents.get(goal_or_agent).and_then(|a| a.current_goal.clone()) {
+            self.agent_goal_temporal_constraints.insert((goal_or_agent.into(), g), new_constraint);
+        }
+        let affected: Vec<String> = self
+            .plans
+            .iter()
+            .filter(|(aid, p)| aid.as_str() == goal_or_agent || p.goal_id == goal_or_agent)
+            .map(|(aid, _)| aid.clone())
+            .collect();
+        for aid in affected {
+            let goal = self.plans.get(&aid).map(|p| p.goal_id.clone()).unwrap_or_default();
+            if let Some(p) = self.plans.get_mut(&aid) {
+                p.valid = false;
+            }
+            if let Some(a) = self.agents.get_mut(&aid) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            self.record_event(&aid, event::TEMPORAL_CHANGED, goal_or_agent, "WINDOW_CHANGED");
+            // An intent sent under the old window is obsolete if the new window does not hold it: one no executor has
+            // taken is cancelled, with its reservations, and the executor of one under way is asked to stop it; the actor
+            // replans (AN-06.T3: "A change in a temporal dependency causes reevaluation").
+            let Some(tc) = self.temporal_constraint_for(&aid, &goal) else { continue };
+            let obsolete: Vec<String> = self
+                .intents
+                .values()
+                .filter(|i| i.agent_id == aid && !i.status.is_terminal())
+                .filter(|i| {
+                    let duration = self.actions.iter().find(|a| a.id == i.action_type).map_or(0, |a| a.duration_ticks.max(0));
+                    tc.earliest_tick.map_or(false, |e| e > now) || tc.deadline_tick.map_or(false, |d| now > d || i.requested_tick.max(now).saturating_add(duration) > d)
+                })
+                .map(|i| i.intent_id.clone())
+                .collect();
+            for intent_id in obsolete {
+                self.withdraw_intent(&intent_id, "WINDOW_CHANGED");
+            }
+        }
+    }
+
+    /// Reports an execution delay for an agent, invalidating its active plan and waking it for reevaluation (AN-06.T3).
+    pub fn report_action_delay(&mut self, agent_id: &str, _extra_ticks: Tick) {
+        let now = self.tick;
+        if let Some(p) = self.plans.get_mut(agent_id) {
+            p.valid = false;
+        }
+        if let Some(a) = self.agents.get_mut(agent_id) {
+            a.next_decision_tick = a.next_decision_tick.min(now);
+        }
+        self.record_event(agent_id, event::TEMPORAL_CHANGED, agent_id, "DELAY_REPORTED");
+    }
+
+    /// The world reservations are asked of (NEXUS 13: "Reserve resources at their authoritative owner"): the first
+    /// registered provider, in id order, that takes them. `None`: the kernel's own capacities decide.
+    fn reservation_world(&self) -> Option<String> {
+        self.providers.iter().find(|(id, p)| !self.failed_providers.contains(*id) && p.takes_reservations()).map(|(id, _)| id.clone())
+    }
+
+    /// The reservations held on `resource`.
+    pub fn reservations_on(&self, resource: &str) -> Vec<&HeldReservation> {
+        self.active_reservations.values().filter(|h| h.reservation.resource == resource).collect()
+    }
+
+    /// Acquires the reservations `owner_ref` (an intent or a proposal) requires, for `agent`, as one bundle in stable
+    /// resource order (spec 11.3; NEXUS 13: "Use stable resource order or an atomic bundle. Include reservation
+    /// ID, intent, owner, quantity, expiry, and lease epoch"). With a world that takes reservations registered,
+    /// each is asked of that world through the provider contract, and what was granted is given back when a later
+    /// one of the bundle is refused. Alone, the kernel's own capacities are checked for the whole bundle before
+    /// any is held. Returns the reservation ids, in the order acquired.
+    pub(crate) fn acquire_reservations(&mut self, owner_ref: &str, agent: &str, resources: &[String], params: &Value, expiry_tick: Option<Tick>) -> Result<Vec<String>> {
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, "observation mode forbids acquiring reservations"));
+        }
+        let mut resolved: Vec<String> = resources
+            .iter()
+            .map(|r| {
+                let mut key = r.clone();
+                if let Some(m) = params.as_map() {
+                    for (k, v) in m {
+                        if let Some(s) = v.as_str() {
+                            key = key.replace(&format!("{{{k}}}"), s);
+                        }
+                    }
+                }
+                key
+            })
+            .collect();
+        resolved.sort();
+        resolved.dedup();
+
+        let world = self.reservation_world();
+        if world.is_none() {
+            // Check all capacities before holding any reservation (atomic bundle, spec 11.3).
+            for res in &resolved {
+                if let Some(&cap) = self.resource_capacities.get(res) {
+                    let held = self.reservations_on(res).len();
+                    if held >= cap {
+                        return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("resource {res} is at capacity {cap}")));
+                    }
+                }
+            }
+        }
+        let lease_epoch = self.fidelity.leases.current(agent).map_or(1, |l| l.epoch);
+        let mut ids: Vec<String> = Vec::with_capacity(resolved.len());
+        for res in resolved {
+            let rid = format!("{}/res.{}", self.cfg.instance_id, self.next_reservation_seq);
+            self.next_reservation_seq += 1;
+            let reservation = nexus::Reservation { reservation_id: rid.clone(), intent_id: owner_ref.to_string(), owner: agent.to_string(), resource: res, quantity: 1, expiry_tick, lease_epoch };
+            if let Some(pid) = world.as_deref() {
+                let granted = match self.ask_provider(pid).and_then(|p| p.acquire_reservation(&reservation)) {
+                    Ok(receipt) if !matches!(receipt.status, Status::Rejected | Status::Failed) => Ok(()),
+                    Ok(receipt) => Err(NexusError::new(receipt.code.unwrap_or(ErrorCode::InsufficientResource), receipt.message)),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = granted {
+                    // The bundle is all or nothing: what the world granted of it goes back.
+                    for id in ids {
+                        self.release_reservation(&id);
+                    }
+                    return Err(e);
+                }
+            }
+            self.active_reservations.insert(rid.clone(), HeldReservation { reservation, provider: world.clone() });
+            ids.push(rid);
+        }
+        Ok(ids)
+    }
+
+    /// Gives one reservation back: to the world that granted it, under the lease epoch that acquired it, and out
+    /// of the kernel's record.
+    fn release_reservation(&mut self, reservation_id: &str) {
+        let Some(held) = self.active_reservations.remove(reservation_id) else { return };
+        if let Some(pid) = held.provider.as_deref() {
+            if let Ok(provider) = self.ask_provider(pid) {
+                let _ = provider.release_reservation(reservation_id, held.reservation.lease_epoch);
+            }
+        }
+    }
+
+    /// Releases all reservations held for `owner_ref` (an intent or a proposal).
+    pub fn release_reservations_for(&mut self, owner_ref: &str) {
+        let ids: Vec<String> = self.active_reservations.iter().filter(|(_, h)| h.reservation.intent_id == owner_ref).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.release_reservation(&id);
+        }
+    }
+
+    /// Renews an active reservation before it expires (spec §11.3: "Use expiry and renewal to recover abandoned
+    /// reservations"; tw 401). Rejects unknown reservations (`UnknownReference`) and non-future or already-expired
+    /// ticks (`PreconditionFailed`).
+    pub fn renew_reservation(&mut self, reservation_id: &str, new_expiry_tick: Tick) -> Result<()> {
+        if new_expiry_tick <= self.tick {
+            return Err(NexusError::new(
+                ErrorCode::PreconditionFailed,
+                format!("renewal expiry {new_expiry_tick} must be after current tick {}", self.tick),
+            ));
+        }
+        let (provider_id, owner, lease_epoch, current_expiry) = {
+            let held = self
+                .active_reservations
+                .get(reservation_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown reservation {reservation_id}")))?;
+            (
+                held.provider.clone(),
+                held.reservation.owner.clone(),
+                held.reservation.lease_epoch,
+                held.reservation.expiry_tick,
+            )
+        };
+        if current_expiry.map_or(false, |exp| exp <= self.tick) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("reservation {reservation_id} has already expired")));
+        }
+        if let Some(pid) = provider_id.as_deref() {
+            match self.ask_provider(pid).and_then(|p| p.renew_reservation(reservation_id, new_expiry_tick, lease_epoch)) {
+                Ok(receipt) if !matches!(receipt.status, Status::Rejected | Status::Failed) => {}
+                Ok(receipt) => {
+                    return Err(NexusError::new(receipt.code.unwrap_or(ErrorCode::PreconditionFailed), receipt.message));
+                }
+                Err(e) if e.code == ErrorCode::Unsupported => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(held) = self.active_reservations.get_mut(reservation_id) {
+            held.reservation.expiry_tick = Some(new_expiry_tick);
+        }
+        self.record_event(&owner, event::RESERVATION_RENEWED, reservation_id, "RENEWED");
+        Ok(())
+    }
+
+    /// Expires overdue reservations at `now` and performs §18 recovery ("Reservation expired | Stop conflicting
+    /// execution and reacquire or replan"; spec §11.3, §18; tw 401): releases expired holds, emits
+    /// `reservation.expired`, withdraws conflicting open intents, invalidates affected plans, and wakes owners.
+    fn sweep_expired_reservations(&mut self, now: Tick) {
+        let expired: Vec<(String, String, String)> = self
+            .active_reservations
+            .iter()
+            .filter(|(_, h)| h.reservation.expiry_tick.map_or(false, |exp| exp <= now))
+            .map(|(rid, h)| (rid.clone(), h.reservation.owner.clone(), h.reservation.intent_id.clone()))
+            .collect();
+        for (rid, owner, owner_ref) in expired {
+            self.release_reservation(&rid);
+            self.record_event(&owner, event::RESERVATION_EXPIRED, &rid, "EXPIRED");
+            for act in self.activities.values_mut() {
+                act.reservation_refs.retain(|r| r != &rid);
+            }
+            let conflicting: Vec<String> = self
+                .intents
+                .values()
+                .filter(|i| !i.status.is_terminal() && (i.intent_id == owner_ref || i.reservations.contains(&rid)))
+                .map(|i| i.intent_id.clone())
+                .collect();
+            for intent_id in conflicting {
+                self.withdraw_intent(&intent_id, "RESERVATION_EXPIRED");
+            }
+            if let Some(plan) = self.plans.get_mut(&owner) {
+                plan.valid = false;
+            }
+            if let Some(agent) = self.agents.get_mut(&owner) {
+                agent.next_decision_tick = agent.next_decision_tick.min(now);
+            }
         }
     }
 
     // ---------------------------------------------------------------- Addendum 01: Activities & Routines (A4)
 
+    /// Starts a persistent activity for an actor (A4.2, A4.3). Refuses a duplicate `activity_id` with
+    /// `DuplicateConflict` and lifts `next_activity_seq` past any numeric `activity.<n>` suffix so live and restored
+    /// counters agree (spec 7.2). With activity definitions loaded (A4.1), the activity must name one, its subject
+    /// must be of an archetype the definition permits and hold the capabilities it requires, and an instance that
+    /// cites no goal takes up the definition's. The units and scope it was started with are kept: they are the
+    /// starter's to say (a routine overrides its definition's through its own terms). An activity commits no world
+    /// effect itself (base §11).
     pub fn start_activity(&mut self, mut activity: ActivityInstance) -> Result<String> {
+        self.reject_if_not_accepting_work("start_activity")?;
+        if self.retired_ids.contains(&activity.subject_id) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "a retired actor cannot start an activity"));
+        }
+        if self.activities.contains_key(&activity.activity_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("activity {} already exists", activity.activity_id)));
+        }
+        if let Some(def) = self.activity_defs.get(&activity.definition_id) {
+            let subject = self.agent(&activity.subject_id)?;
+            if !def.subject_archetypes.is_empty() && !def.subject_archetypes.contains(&subject.archetype) {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is a {} and does not carry out {}", subject.agent_id, subject.archetype, def.id)));
+            }
+            if let Some(missing) = def.required_capabilities.iter().find(|c| !subject.capabilities.contains(*c)) {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{} lacks the capability {} that {} requires", subject.agent_id, missing, def.id)));
+            }
+            if activity.goal_refs.is_empty() {
+                activity.goal_refs = def.goals.clone();
+            }
+        } else if !self.activity_defs.is_empty() {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{} is not an activity definition of this package", activity.definition_id)));
+        }
+        if let Some(&cap) = self.scope_capacities.get(&activity.conflict_scope) {
+            let active_in_scope = self
+                .activities
+                .values()
+                .filter(|a| a.conflict_scope == activity.conflict_scope && !a.status.is_terminal())
+                .count();
+            if active_in_scope >= cap {
+                return Err(NexusError::new(
+                    ErrorCode::WorkLimitReached,
+                    format!("conflict scope {} is at capacity {cap}", activity.conflict_scope),
+                ));
+            }
+        }
         if activity.status == ActivityStatus::Proposed {
             activity.transition(ActivityStatus::Active)?;
         }
+        if activity.executor_id.is_none() {
+            if let Some(lease) = self.fidelity.leases.current(&activity.subject_id) {
+                activity.executor_id = Some(lease.holder.clone());
+                activity.execution_epoch = Some(lease.epoch);
+            }
+        }
         let id = activity.activity_id.clone();
-        self.record_event(&activity.subject_id, "activity.started", &id, "START");
+        if let Some(n) = id.strip_prefix("activity.").and_then(|s| s.parse::<u64>().ok()) {
+            self.next_activity_seq = self.next_activity_seq.max(n.saturating_add(1));
+        }
+        self.record_event(&activity.subject_id, event::ACTIVITY_STARTED, &id, "START");
         self.activities.insert(id.clone(), activity);
         Ok(id)
     }
 
-    /// Interrupts any active interruptible activity for `subject_id` in `conflict_scope` so urgent work can run (A4.5, AN-V024).
-    /// Preserves confirmed progress so resuming never repeats completed work.
+    /// Interrupts any active interruptible activity for `subject_id` in `conflict_scope` so urgent work can run (A4.5,
+    /// AN-V024): the activity is suspending; an intent of it that no executor has taken yet is cancelled (its
+    /// reservations released, `intent.cancelled` with reason `SUSPENDED`), and the executor of one already under way is
+    /// asked to stop it (`take_cancellations`) and its outcome is waited for (A4.3: "A suspension or abandonment must
+    /// not imply that outstanding effects did not occur"). An action under way that may not be interrupted (its
+    /// definition's `interruptible: false`) is not asked to stop: it runs to its outcome, which counts, and the activity
+    /// waits for it (spec 9.2: "A critical interruption must cancel or suspend only actions that permit interruption";
+    /// A4.5 step 1: "Check the interruption policy and the active action's safe boundary"); `interruption.deferred`
+    /// (`UNINTERRUPTIBLE`) names it. One no executor has taken has not begun, and is withdrawn as any other. With nothing
+    /// outstanding the activity is suspended at once; otherwise when the last outcome comes. Confirmed progress is
+    /// kept, so resuming never repeats committed work. Every activity is checked before any is changed.
     pub fn interrupt_for_urgent(&mut self, subject_id: &str, conflict_scope: &str, cause: &str) -> Result<Vec<String>> {
-        let mut suspended_ids = Vec::new();
-        for (id, act) in &mut self.activities {
-            if act.subject_id == subject_id && act.conflict_scope == conflict_scope && act.status == ActivityStatus::Active {
-                if !act.interruptible {
-                    return Err(NexusError::new(ErrorCode::InvalidTransition, format!("activity {id} is uninterruptible")));
+        let ids: Vec<String> = self.activities.values().filter(|a| a.subject_id == subject_id && a.conflict_scope == conflict_scope && a.status == ActivityStatus::Active).map(|a| a.activity_id.clone()).collect();
+        if let Some(id) = ids.iter().find(|id| !self.activities[*id].interruptible) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("activity {id} is uninterruptible")));
+        }
+        for id in &ids {
+            let act = self.activities.get_mut(id).expect("listed above");
+            act.transition(ActivityStatus::Suspending)?;
+            act.interruption_cause = Some(cause.into());
+            for intent_id in act.active_intent_ids.clone() {
+                if self.runs_to_outcome(&intent_id) {
+                    self.record_event(subject_id, event::INTERRUPTION_DEFERRED, &intent_id, "UNINTERRUPTIBLE");
+                    continue;
                 }
-                act.transition(ActivityStatus::Suspending)?;
+                self.withdraw_intent(&intent_id, "SUSPENDED");
+            }
+            let act = self.activities.get_mut(id).expect("listed above");
+            if act.status == ActivityStatus::Suspending && act.active_intent_ids.is_empty() {
                 act.transition(ActivityStatus::Suspended)?;
-                act.interruption_cause = Some(cause.into());
-                suspended_ids.push(id.clone());
+                self.record_event(subject_id, event::ACTIVITY_SUSPENDED, id, cause);
             }
         }
-        for id in &suspended_ids {
-            self.record_event(subject_id, "activity.suspended", id, cause);
+        Ok(ids)
+    }
+
+    /// Whether `intent_id` is an action under way (an executor has taken it, and it has no outcome yet) whose definition,
+    /// in its actor's profile, may not be interrupted (spec 9.2, 10.1).
+    fn runs_to_outcome(&self, intent_id: &str) -> bool {
+        let Some(intent) = self.intents.get(intent_id) else { return false };
+        if intent.status == IntentStatus::Dispatched || intent.status.is_terminal() {
+            return false;
         }
-        Ok(suspended_ids)
+        self.profile_for(&intent.agent_id).1.iter().find(|a| a.id == intent.action_type).map_or(false, |a| !a.interruptible)
     }
 
     /// Resumes a suspended activity from its preserved `confirmed_units` (A4.5, AN-V024).
@@ -318,10 +1928,26 @@ impl AnimusKernel {
             .activities
             .get_mut(activity_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown activity {activity_id}")))?;
+        // Revalidated before it resumes (A4.5 step 6): its subject must still be one that may carry it out.
+        if act.status != ActivityStatus::Suspended {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("activity {activity_id} is {} and resumes only when suspended", act.status.as_str())));
+        }
+        let (subj, def_id) = (act.subject_id.clone(), act.definition_id.clone());
+        if let Some(def) = self.activity_defs.get(&def_id) {
+            let subject = self.agent(&subj)?;
+            if let Some(missing) = def.required_capabilities.iter().find(|c| !subject.capabilities.contains(*c)) {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{subj} no longer holds the capability {missing} that {def_id} requires")));
+            }
+        }
+        let now = self.tick;
+        let act = self.activities.get_mut(activity_id).expect("found above");
         act.transition(ActivityStatus::Active)?;
         act.interruption_cause = None;
-        let subj = act.subject_id.clone();
-        self.record_event(&subj, "activity.resumed", activity_id, "RESUME");
+        // The actor takes the work up again at its next decision, from the plan step after the last committed one.
+        if let Some(a) = self.agents.get_mut(&subj) {
+            a.next_decision_tick = a.next_decision_tick.min(now);
+        }
+        self.record_event(&subj, event::ACTIVITY_RESUMED, activity_id, "RESUME");
         Ok(())
     }
 
@@ -340,10 +1966,13 @@ impl AnimusKernel {
             if !due {
                 continue;
             }
-            let (subj, def_id, req_units, scope, max_ov, interval, rec_idx) = {
+            let (subj, def_id, req_units, scope, max_ov, interval, rec_idx, goal_refs) = {
                 let r = &self.routines[&rid];
-                (r.subject_id.clone(), r.activity_def_id.clone(), r.required_units, r.conflict_scope.clone(), r.max_overlap, r.interval_ticks, r.recurrence_index)
+                (r.subject_id.clone(), r.activity_def_id.clone(), r.required_units, r.conflict_scope.clone(), r.max_overlap, r.interval_ticks, r.recurrence_index, r.goal_refs.clone())
             };
+            if self.retired_ids.contains(&subj) {
+                continue;
+            }
             let occ_key = format!("{rid}:{rec_idx}");
             if self.routines[&rid].created_keys.contains(&occ_key) {
                 continue;
@@ -353,14 +1982,27 @@ impl AnimusKernel {
                 .values()
                 .filter(|a| a.subject_id == subj && a.definition_id == def_id && !a.status.is_terminal())
                 .count();
-            if active_overlap < max_ov {
+            // The conflict scope's capacity binds a routine's occurrence as it binds a started activity (AN-06.T3).
+            let scope_full = self.scope_capacities.get(&scope).map_or(false, |cap| self.activities.values().filter(|a| a.conflict_scope == scope && !a.status.is_terminal()).count() >= *cap);
+            if scope_full {
+                self.record_event(&subj, event::ROUTINE_OCCURRENCE_CREATED, &occ_key, "SCOPE_FULL");
+            }
+            if active_overlap < max_ov && !scope_full {
                 let aid = format!("activity.{}", self.next_activity_seq);
                 self.next_activity_seq += 1;
                 let mut act = ActivityInstance::new(&aid, &def_id, &subj, req_units, now);
                 act.conflict_scope = scope;
+                act.goal_refs = goal_refs;
+                if let Some(def) = self.activity_defs.get(&def_id) {
+                    act.interruptible = def.interruptible;
+                }
                 act.transition(ActivityStatus::Active)?;
+                if let Some(lease) = self.fidelity.leases.current(&subj) {
+                    act.executor_id = Some(lease.holder.clone());
+                    act.execution_epoch = Some(lease.epoch);
+                }
                 self.activities.insert(aid.clone(), act);
-                self.record_event(&subj, "routine.occurrence_created", &occ_key, "DUE");
+                self.record_event(&subj, event::ROUTINE_OCCURRENCE_CREATED, &occ_key, "DUE");
             }
             let r = self.routines.get_mut(&rid).unwrap();
             r.created_keys.insert(occ_key);
@@ -376,25 +2018,121 @@ impl AnimusKernel {
         if self.collectives.contains_key(&collective.subject_id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("collective {} already registered", collective.subject_id)));
         }
+        if collective.autonomous {
+            self.beliefs.entry(collective.subject_id.clone()).or_insert_with(|| BeliefStore::new(64));
+        }
         self.collectives.insert(collective.subject_id.clone(), collective);
         Ok(())
     }
 
+    /// Returns true when `issuer_id` holds explicit domain authority to issue a compulsory assignment to
+    /// `recipient_id` under `scope` (addendum A5.2: "A compulsory assignment requires explicit domain authority").
+    /// Ordinary delegation scopes do not satisfy this check. When a world owns `capabilities`, it requires an
+    /// explicit `compulsory:<scope>` or `compulsory:*` grant from the world (or declared `compulsory_scopes` for a
+    /// registered group whose membership the world holds for the recipient); otherwise declared `compulsory_scopes`.
+    pub fn has_compulsory_authority(&self, issuer_id: &str, recipient_id: &str, scope: &str) -> bool {
+        let Some(issuer) = self.collectives.get(issuer_id) else {
+            return false;
+        };
+        let world_authority = self
+            .providers
+            .values()
+            .any(|p| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::CAPABILITIES))
+            || self.contract_world_owns(nexus::ownership::family::CAPABILITIES);
+        let declared = issuer.compulsory_scopes.contains(scope) || issuer.compulsory_scopes.contains("*");
+        if world_authority {
+            let compulsory_cap = format!("compulsory:{scope}");
+            issuer.granted_scopes.contains(&compulsory_cap)
+                || issuer.granted_scopes.contains("compulsory:*")
+                || (declared && self.agents.get(recipient_id).map_or(false, |a| a.memberships.contains(scope)))
+        } else {
+            declared
+        }
+    }
+
     /// Proposes an assignment from `issuer_id` to `recipient_id`.
-    /// Rejects unauthorized issuers and cyclic delegation chains (A5.1-A5.2, AN-V031).
+    /// Rejects duplicate `assignment_id` (`DuplicateConflict`), unauthorized issuers, compulsory assignments lacking
+    /// explicit compulsory domain authority (`NotAuthorised`), expired deadlines at or before the current tick
+    /// (`PreconditionFailed`), and cyclic delegation chains (spec 7.2, A5.1-A5.2, AN-V031, BA-CAR-002 AN-R01.T2):
+    /// the issuer must be a registered collective whose authority covers the scope (when a world owns capabilities,
+    /// the world's grants or the group the world holds the recipient a member of; else its registration's), the
+    /// recipient one of its members, the chain it extends no longer than `max_delegation_depth`, and the issuer's
+    /// open assignments fewer than `max_delegation_fanout`. A numeric `assignment.<n>` id advances
+    /// `next_assignment_seq` past `n` so live and restored counters agree (spec 7.2).
     pub fn propose_assignment(&mut self, assignment: AssignmentRecord) -> Result<String> {
+        self.reject_if_not_accepting_work("propose_assignment")?;
+        if self.assignments.contains_key(&assignment.assignment_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("assignment {} already exists", assignment.assignment_id)));
+        }
         let issuer = self
             .collectives
             .get(&assignment.issuer_id)
             .ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("issuer {} is not an authorized collective", assignment.issuer_id)))?;
-        if !issuer.delegated_scopes.contains(&assignment.scope) && !issuer.delegated_scopes.contains("*") {
+        // Who validates the issuer's rights (A5.2): a world that owns capabilities, by what it granted the collective;
+        // with none, the registration the host made.
+        // A collective formed over a group delegates within that group: the registered group is the authority there
+        // (A5.2: "The registered group or world authority"), and the world says who belongs to it, so a recipient the
+        // world holds as the group's member (its projected memberships) may be assigned under the group's scope.
+        let world_authority = self.providers.values().any(|p| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::CAPABILITIES)) || self.contract_world_owns(nexus::ownership::family::CAPABILITIES);
+        let declared = issuer.delegated_scopes.contains(&assignment.scope) || issuer.delegated_scopes.contains("*");
+        let authorised = if world_authority {
+            issuer.granted_scopes.contains(&assignment.scope) || issuer.granted_scopes.contains("*") || (declared && self.agents.get(&assignment.recipient_id).map_or(false, |a| a.memberships.contains(&assignment.scope)))
+        } else {
+            declared
+        };
+        if !authorised {
             return Err(NexusError::new(
                 ErrorCode::NotAuthorised,
                 format!("collective {} lacks delegation authority for scope {}", assignment.issuer_id, assignment.scope),
             ));
         }
+        if assignment.compulsory && !self.has_compulsory_authority(&assignment.issuer_id, &assignment.recipient_id, &assignment.scope) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("collective {} lacks explicit compulsory domain authority for scope {}", assignment.issuer_id, assignment.scope),
+            ));
+        }
         if assignment.issuer_id == assignment.recipient_id {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "self-delegation cycle rejected"));
+        }
+        if !self.collectives[&assignment.issuer_id].members.contains(&assignment.recipient_id) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is not a member of {}", assignment.recipient_id, assignment.issuer_id)));
+        }
+        if let Some(deadline) = assignment.deadline_tick {
+            if deadline <= self.tick {
+                self.record_event(&assignment.issuer_id, event::ASSIGNMENT_REJECTED, &assignment.assignment_id, "DEADLINE");
+                return Err(NexusError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("assignment {} deadline {} is at or before current tick {}", assignment.assignment_id, deadline, self.tick),
+                ));
+            }
+        }
+        // A recipient answers an assignment for itself (A5.2): one at the aggregate profile decides only as its cohort
+        // (spec 12.1), so it is not offered work until it is individual again.
+        if !self.decides_individually(&assignment.recipient_id) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{} is aggregate: it decides as its cohort, not for itself", assignment.recipient_id)));
+        }
+        let open = self.assignments.values().filter(|a| a.issuer_id == assignment.issuer_id && !a.status.is_terminal()).count();
+        if open >= self.cfg.max_delegation_fanout {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("collective {} has {open} assignments open, the limit", assignment.issuer_id)));
+        }
+        // The issuer's depth: the longest active chain of assignments that reaches it from above.
+        let depth = {
+            let mut depth = 0usize;
+            let mut level: BTreeSet<String> = BTreeSet::from([assignment.issuer_id.clone()]);
+            let mut seen = level.clone();
+            while !level.is_empty() && depth <= self.cfg.max_delegation_depth {
+                let above: BTreeSet<String> = self.assignments.values().filter(|a| !a.status.is_terminal() && level.contains(&a.recipient_id)).map(|a| a.issuer_id.clone()).filter(|i| seen.insert(i.clone())).collect();
+                if above.is_empty() {
+                    break;
+                }
+                depth += 1;
+                level = above;
+            }
+            depth
+        };
+        if depth + 1 > self.cfg.max_delegation_depth {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("a delegation chain of {} exceeds the limit of {}", depth + 1, self.cfg.max_delegation_depth)));
         }
         // Check for cycles in active delegation chain: does recipient already transitively delegate to issuer?
         let mut frontier = vec![assignment.recipient_id.clone()];
@@ -413,50 +2151,659 @@ impl AnimusKernel {
             }
         }
         let id = assignment.assignment_id.clone();
-        self.record_event(&assignment.recipient_id, "assignment.proposed", &id, &assignment.issuer_id);
+        if let Some(n) = id.strip_prefix("assignment.").and_then(|s| s.parse::<u64>().ok()) {
+            self.next_assignment_seq = self.next_assignment_seq.max(n.saturating_add(1));
+        }
+        self.record_event(&assignment.recipient_id, &assignment_event(AssignmentStatus::Proposed), &id, &assignment.issuer_id);
         self.assignments.insert(id.clone(), assignment);
         Ok(id)
     }
 
     pub fn update_assignment_status(&mut self, assignment_id: &str, next: AssignmentStatus) -> Result<()> {
+        self.set_assignment_status(assignment_id, next, "TRANSITION")
+    }
+
+    /// Moves an assignment to `next` when the schema permits the transition, and logs it with why (A5.2: "Use an
+    /// operation receipt for the acceptance and terminal disposition"): the event names the recipient, the
+    /// assignment and the reason.
+    fn set_assignment_status(&mut self, assignment_id: &str, next: AssignmentStatus, reason: &str) -> Result<()> {
         let a = self
             .assignments
             .get_mut(assignment_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
         a.transition(next)?;
         let subj = a.recipient_id.clone();
-        self.record_event(&subj, &format!("assignment.{}", next.as_str()), assignment_id, "TRANSITION");
+        self.record_event(&subj, &assignment_event(next), assignment_id, reason);
         Ok(())
+    }
+
+    /// The recipient's own answer to an assignment proposed to it (A5.2: "The recipient must accept or decline
+    /// according to the applicable policy"), and why. A compulsory assignment backed by explicit domain authority
+    /// is accepted and nobody is asked (A5.2: "A compulsory assignment requires explicit domain authority").
+    /// Otherwise the reference rule is the recipient's own priorities: it declines when the goal it would choose
+    /// now, on its own beliefs, is of a higher priority class than the assignment. A decision point stands in
+    /// front of the rule (D1) and is put the assignment with the two answers, the rule's first.
+    pub(crate) fn decide_assignment(&mut self, assignment: &AssignmentRecord) -> (bool, &'static str) {
+        if assignment.compulsory && self.has_compulsory_authority(&assignment.issuer_id, &assignment.recipient_id, &assignment.scope) {
+            return (true, "COMPULSORY");
+        }
+        let now = self.tick;
+        let member = assignment.recipient_id.as_str();
+        // A member held by a goal that may not be interrupted declines what it may decline, whatever the order's
+        // priority (spec 9.2; ORACLE 13: "An emergency priority shall not override an uninterruptible transaction").
+        let (own, held) = {
+            let (mut goals, _) = self.profile_for(member);
+            if let Some(a) = self.agents.get(member) {
+                goals.retain(|g| !a.ended_goals.contains(&g.id));
+            }
+            let empty = BeliefStore::default();
+            let bs = self.beliefs.get(member).unwrap_or(&empty);
+            let own = self.agents.get(member).and_then(|a| select_goal(a, bs, &goals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class)).unwrap_or(i64::MIN);
+            (own, self.agents.get(member).map_or(false, |a| held_goal(a, bs, &goals).is_some()))
+        };
+        let accepts = !held && own <= assignment.priority_class;
+        let Some(point) = self.decision_point.as_mut() else {
+            return if accepts {
+                (true, "ACCEPTED")
+            } else if held {
+                (false, "UNINTERRUPTIBLE")
+            } else {
+                (false, "HIGHER_PRIORITY")
+            };
+        };
+        use crate::decision::{ASSIGNMENT_ACCEPT, ASSIGNMENT_DECLINE};
+        let candidates: Vec<String> = if accepts { vec![ASSIGNMENT_ACCEPT.into(), ASSIGNMENT_DECLINE.into()] } else { vec![ASSIGNMENT_DECLINE.into(), ASSIGNMENT_ACCEPT.into()] };
+        let request = crate::decision::DecisionRequest::Assignment { agent_id: member.to_string(), tick: now, assignment: crate::life::assignment_value(assignment, None), candidates };
+        match point.decide(&request) {
+            crate::decision::DecisionAnswer::Choose(i) => match &request {
+                crate::decision::DecisionRequest::Assignment { candidates, .. } => (candidates.get(i).map_or(false, |c| c == ASSIGNMENT_ACCEPT), "HOST"),
+                _ => (false, "HOST"),
+            },
+            crate::decision::DecisionAnswer::Decline => (false, "HOST_DECLINED"),
+        }
+    }
+
+    /// Recipient accepts or declines a proposed assignment (A5.2). On decline, triggers the issuing collective's
+    /// configured failure policy (`Replan`, `Reassign`, `Escalate`, `Abort`). Refuses acceptance when the assignment's
+    /// deadline has already passed (`PreconditionFailed`), expiring it with reason `DEADLINE`.
+    pub fn respond_assignment(&mut self, assignment_id: &str, accept: bool, reason: &str) -> Result<()> {
+        let (issuer_id, recipient_id, deadline, status) = {
+            let a = self
+                .assignments
+                .get(assignment_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
+            (a.issuer_id.clone(), a.recipient_id.clone(), a.deadline_tick, a.status)
+        };
+        if accept {
+            if !status.is_terminal() && deadline.map_or(false, |d| self.tick >= d) {
+                let _ = self.set_assignment_status(assignment_id, AssignmentStatus::Expired, "DEADLINE");
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("assignment {assignment_id} expired at tick {}", deadline.unwrap())));
+            }
+            self.set_assignment_status(assignment_id, AssignmentStatus::Accepted, reason)?;
+            self.set_assignment_status(assignment_id, AssignmentStatus::Active, reason)?;
+            if let Some(col) = self.collectives.get_mut(&issuer_id) {
+                if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                    task.status = AssignmentStatus::Active;
+                }
+            }
+            // Work taken on is a decision event for the recipient (spec 13): its next turn is not put off.
+            let now = self.tick;
+            if let Some(a) = self.agents.get_mut(&recipient_id) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+        } else {
+            self.set_assignment_status(assignment_id, AssignmentStatus::Declined, reason)?;
+            self.on_collective_task_failed(&issuer_id, assignment_id, &recipient_id, AssignmentStatus::Declined, reason);
+        }
+        Ok(())
+    }
+
+    /// Reports a terminal outcome (`Fulfilled` or `Failed`) for an active assignment (A5.2, A5.3).
+    /// On failure, triggers the issuing collective's configured failure policy.
+    pub fn report_assignment_outcome(&mut self, assignment_id: &str, fulfilled: bool, reason: &str) -> Result<()> {
+        let (issuer_id, recipient_id) = {
+            let a = self
+                .assignments
+                .get(assignment_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown assignment {assignment_id}")))?;
+            (a.issuer_id.clone(), a.recipient_id.clone())
+        };
+        let next = if fulfilled { AssignmentStatus::Fulfilled } else { AssignmentStatus::Failed };
+        self.set_assignment_status(assignment_id, next, reason)?;
+        if fulfilled {
+            // The step is done in the shared plan's progress record and in the collective's plan, which is complete
+            // when its last step is (the collective then decides again, as an agent whose plan is complete does).
+            let mut done = false;
+            if let Some(col) = self.collectives.get_mut(&issuer_id) {
+                if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                    task.status = AssignmentStatus::Fulfilled;
+                    done = true;
+                }
+            }
+            if done {
+                if let Some(plan) = self.plans.get_mut(&issuer_id) {
+                    plan.advance();
+                }
+            }
+        } else {
+            self.on_collective_task_failed(&issuer_id, assignment_id, &recipient_id, AssignmentStatus::Failed, reason);
+        }
+        Ok(())
+    }
+
+    fn on_collective_task_failed(
+        &mut self,
+        issuer_id: &str,
+        assignment_id: &str,
+        recipient_id: &str,
+        status: AssignmentStatus,
+        reason: &str,
+    ) {
+        use crate::agency::CollectiveFailurePolicy;
+        let now = self.tick;
+        let Some((policy, lease_ticks, action_step, leader_id, has_other_candidate)) = self.collectives.get_mut(issuer_id).and_then(|col| {
+            let task = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id))?;
+            task.declined_by.insert(recipient_id.to_string());
+            let action_step = task.action_step.clone();
+            let declined = task.declined_by.clone();
+            let has_other = col.members.iter().any(|m| !declined.contains(m));
+            Some((col.failure_policy, col.lease_ticks.max(1), action_step, col.leader_id.clone(), has_other))
+        }) else {
+            return;
+        };
+
+        let effective = match policy {
+            CollectiveFailurePolicy::Reassign if has_other_candidate => CollectiveFailurePolicy::Reassign,
+            CollectiveFailurePolicy::Reassign => CollectiveFailurePolicy::Replan,
+            other => other,
+        };
+
+        match effective {
+            CollectiveFailurePolicy::Reassign => {
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                        task.assignee = None;
+                        task.assignment_id = None;
+                        task.status = AssignmentStatus::Proposed;
+                        task.intent_id = None;
+                    }
+                }
+            }
+            CollectiveFailurePolicy::Replan => {
+                self.failure_cooldowns.insert((issuer_id.to_string(), action_step.clone()), now + lease_ticks);
+                self.record_event(issuer_id, event::ACTION_COOLDOWN, &action_step, reason);
+                if let Some(plan) = self.plans.get_mut(issuer_id) {
+                    plan.valid = false;
+                }
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    col.shared_plan.clear();
+                    col.shared_plan_steps.clear();
+                }
+            }
+            CollectiveFailurePolicy::Escalate => {
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    if let Some(task) = col.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id)) {
+                        task.status = AssignmentStatus::Suspended;
+                    }
+                }
+                self.record_event(issuer_id, event::COLLECTIVE_ESCALATED, assignment_id, reason);
+                if let Some(leader) = leader_id.filter(|l| self.agents.contains_key(l)) {
+                    self.carry_observation(Observation {
+                        recipient: leader,
+                        subject: issuer_id.to_string(),
+                        predicate: crate::vocabulary::collective::ASSIGNMENT_ESCALATED.into(),
+                        value: status.as_str().into(),
+                        tick: now,
+                        source: format!("assignment:{assignment_id}"),
+                        confidence: 1000,
+                        expiry_tick: None,
+                        evidence: Value::map([("assignment", assignment_id.into()), ("reason", reason.into())]),
+                    });
+                }
+            }
+            CollectiveFailurePolicy::Abort => {
+                // The collective gives the goal up. It leaves it alone for one lease, as a collective leaves a
+                // target that just went wrong (`collective_cooldowns`): without that it would take the same goal
+                // up on the next tick and the response would be no response.
+                let mut given_up = None;
+                if let Some(col) = self.collectives.get_mut(issuer_id) {
+                    given_up = col.active_goal.take();
+                    col.shared_plan.clear();
+                    col.shared_plan_steps.clear();
+                    col.revision += 1;
+                }
+                if let Some(goal) = given_up {
+                    self.collective_cooldowns.insert((issuer_id.to_string(), goal), now + lease_ticks);
+                }
+                self.plans.remove(issuer_id);
+            }
+        }
+    }
+
+    /// Autonomous decision lifecycle for registered collectives with `autonomous == true` (addendum A5.1-A5.3).
+    /// Selects a collective goal from permitted observations, produces a shared plan without a domain-specific
+    /// controller, and issues authorized assignments to eligible members.
+    pub(crate) fn run_autonomous_collectives(&mut self) {
+        let now = self.tick;
+        let ids: Vec<String> = self
+            .collectives
+            .iter()
+            .filter(|(_, c)| c.autonomous)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for cid in ids {
+            // Expire overdue assignments issued by this collective.
+            let overdue: Vec<(String, String)> = self
+                .assignments
+                .values()
+                .filter(|a| a.issuer_id == cid && !a.status.is_terminal() && a.deadline_tick.map_or(false, |d| now >= d))
+                .map(|a| (a.assignment_id.clone(), a.recipient_id.clone()))
+                .collect();
+            for (aid, recipient) in overdue {
+                if self.set_assignment_status(&aid, AssignmentStatus::Expired, "DEADLINE").is_ok() {
+                    self.on_collective_task_failed(&cid, &aid, &recipient, AssignmentStatus::Expired, "DEADLINE");
+                }
+            }
+
+            let Some(col) = self.collectives.get(&cid).cloned() else { continue };
+
+            // The collective decides on what it was told itself (A5.1: "shared observations ... Do not infer that
+            // membership grants access to private beliefs"): a member's beliefs, its leader's included, reach it only as
+            // observations addressed to it (A5.3: "permitted reports"). Before, the leader's whole store was read.
+            let bs = self.beliefs.get(&cid).cloned().unwrap_or_default();
+
+            // Build synthetic subject record with union of active members' capabilities for planning.
+            let mut synth = AgentRecord::new(&cid, "collective");
+            synth.current_goal = col.active_goal.clone();
+            synth.failed_goal = col.failed_goal.clone();
+            for m in &col.members {
+                if let Some(a) = self.agents.get(m).filter(|a| a.lifecycle == AgentLifecycle::Active) {
+                    for cap in &a.capabilities {
+                        synth.capabilities.insert(cap.clone());
+                    }
+                }
+            }
+
+            // The goals and actions are the collective's own profile's, as an actor's are (A5: "the same lifecycle,
+            // observation, decision, intent, and outcome interfaces as an individual agent"), narrowed to its declared
+            // collective goals.
+            let (profile_goals, actions) = self.profile_for(&cid);
+            let goals: Vec<GoalDef> = if col.collective_goals.is_empty() { profile_goals } else { profile_goals.into_iter().filter(|g| col.collective_goals.contains(&g.id)).collect() };
+            // A goal the collective gave up (the `Abort` response) is not its candidate until its lease has run.
+            let goals: Vec<GoalDef> = goals.into_iter().filter(|g| self.collective_cooldowns.get(&(cid.clone(), g.id.clone())).map_or(true, |until| now >= *until)).collect();
+            if goals.is_empty() {
+                continue;
+            }
+            let profile = match self.decision_profile_for(&cid) {
+                Ok(p) => p,
+                Err(_) => {
+                    self.record_event(&cid, event::GOAL_REJECTED, "", "AMBIGUOUS_PROFILE");
+                    continue;
+                }
+            };
+            if let Some(profile) = profile.as_ref() {
+                if !self.check_profile_providers(&cid, profile) {
+                    continue;
+                }
+            }
+
+            // The goal stage, by the collective's decision profile's provider or the kernel's own, then the decision
+            // point in front of it, exactly as for an actor (addendum A6.2; D1).
+            let (goal_provider, goal_budget) = profile.as_ref().and_then(|p| p.goal.as_ref()).map_or((REFERENCE_PROVIDER, u64::MAX), |s| (s.provider.as_str(), s.budget));
+            let goal_provider = goal_provider.to_string();
+            let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(&synth, &bs)).collect();
+            let reference = select_goal(&synth, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+            // A goal that may not be interrupted holds the collective as it holds an actor (spec 9.2; A5: "the same ...
+            // decision ... interfaces as an individual agent"): no stage is put the choice of another.
+            let held = held_goal(&synth, &bs, &goals).cloned();
+            if let Some(goal) = &held {
+                if let Some(instead) = select_goal_by_score(&synth, &bs, &goals, now, self.cfg.goal_hysteresis).filter(|g| g.id != goal.id) {
+                    let instead = instead.id.clone();
+                    self.record_event(&cid, event::GOAL_HELD, &goal.id, "UNINTERRUPTIBLE");
+                    self.detail_last_event(Value::map([("instead_of", instead.as_str().into())]));
+                }
+            }
+            let request = crate::decision::GoalRequest {
+                agent_id: cid.clone(),
+                tick: now,
+                budget: goal_budget,
+                current_goal: col.active_goal.clone(),
+                candidates: goal_candidates(&goals, &breakdowns, reference.as_ref(), &bs),
+                relationships: bs.relationships.clone(),
+                beliefs: bs.clone(),
+            };
+            let first: Option<GoalDef> = if held.is_some() { None } else { match self.goal_stage(profile.as_ref(), &request) {
+                Ok(GoalResult::Selected(id)) => {
+                    let found = goals.iter().find(|g| g.id == id).cloned();
+                    if found.is_none() {
+                        self.reject_goal(&cid, profile.as_ref(), "INVALID_RESULT");
+                    }
+                    found
+                }
+                Ok(GoalResult::None) => {
+                    if goal_provider != REFERENCE_PROVIDER {
+                        self.reject_goal(&cid, profile.as_ref(), "NO_GOAL");
+                    }
+                    None
+                }
+                Ok(GoalResult::BudgetExhausted) => {
+                    self.reject_goal(&cid, profile.as_ref(), "BUDGET_EXHAUSTED");
+                    None
+                }
+                Err(e) => {
+                    let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                    self.reject_goal(&cid, profile.as_ref(), reason);
+                    None
+                }
+            } };
+            let mut goal_reason = if goal_provider == REFERENCE_PROVIDER { "UTILITY" } else { "PROVIDER" };
+            let chosen = match (first, self.decision_point.as_mut()) {
+                _ if held.is_some() => held.clone(),
+                (None, _) => None,
+                (Some(g), None) => Some(g),
+                (Some(g), Some(point)) => {
+                    goal_reason = "HOST";
+                    let point_request = crate::decision::DecisionRequest::SelectGoal {
+                        agent_id: cid.clone(),
+                        tick: now,
+                        current_goal: col.active_goal.clone(),
+                        candidates: goal_candidates(&goals, &breakdowns, Some(&g), &bs),
+                        relationships: bs.relationships.clone(),
+                    };
+                    match point.decide(&point_request) {
+                        crate::decision::DecisionAnswer::Choose(i) => match &point_request {
+                            crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id).cloned()),
+                            _ => None,
+                        },
+                        crate::decision::DecisionAnswer::Decline => None,
+                    }
+                }
+            };
+            let Some(goal) = chosen else {
+                if goal_reason == "HOST" {
+                    self.record_event(&cid, event::GOAL_SELECTED, "", "HOST_DECLINED");
+                }
+                continue;
+            };
+
+            if col.active_goal.as_deref() != Some(goal.id.as_str()) {
+                if let Some(c) = self.collectives.get_mut(&cid) {
+                    c.active_goal = Some(goal.id.clone());
+                    c.failed_goal = None;
+                    c.revision += 1;
+                }
+                let named = profile.as_ref().map(|_| goal_provider.as_str());
+                self.record_stage_event(&cid, event::GOAL_SELECTED, &goal.id, goal_reason, named, None);
+                let mut causes = Vec::new();
+                if let Some(b) = breakdowns.iter().find(|b| b.goal_id == goal.id) {
+                    collect_cited_belief_events(&b.beliefs, &mut causes);
+                }
+                collect_belief_key_events(&bs, goal.eligibility.keys().map(String::as_str), &mut causes);
+                self.attach_causes_to_last_event(causes);
+            }
+
+            let needs_plan = self.plans.get(&cid).map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete())
+                || self.collectives[&cid].shared_plan.is_empty();
+            if needs_plan && !actions.is_empty() {
+                let cooling: BTreeSet<String> = self
+                    .failure_cooldowns
+                    .iter()
+                    .filter(|((ag, _), until)| ag == &cid && **until > now)
+                    .map(|((_, s), _)| s.clone())
+                    .collect();
+                // The plan stage, by the collective's profile's provider or the kernel's own search; another provider's
+                // plan is checked as an actor's is (A6.3) before it becomes the shared plan.
+                let (plan_provider, plan_budget) = profile.as_ref().and_then(|p| p.plan.as_ref()).map_or((REFERENCE_PROVIDER, self.cfg.max_planning_expansions), |s| (s.provider.as_str(), s.budget));
+                let plan_provider = plan_provider.to_string();
+                let named = profile.as_ref().map(|_| plan_provider.as_str());
+                let request = crate::decision::PlanRequest {
+                    agent_id: cid.clone(),
+                    tick: now,
+                    budget: plan_budget,
+                    agent: synth.clone(),
+                    beliefs: bs.clone(),
+                    goal: goal.clone(),
+                    actions: actions.clone(),
+                    excluded: cooling,
+                    temporal: self.temporal_constraint_for(&cid, &goal.id),
+                };
+                let expected_rev = request.revision();
+                let planned = match self.plan_stage(profile.as_ref(), &request) {
+                    Ok((outcome, returned_rev)) if returned_rev != expected_rev => {
+                        self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, "STALE_REVISION", named.as_deref(), outcome.work);
+                        None
+                    }
+                    Ok((outcome, _)) => match outcome.result {
+                        Ok(plan) => {
+                            let invalid = if plan_provider == REFERENCE_PROVIDER {
+                                None
+                            } else if outcome.work.map_or(false, |w| w > plan_budget) {
+                                Some("BUDGET_EXCEEDED")
+                            } else {
+                                crate::motivation::check_plan(&synth, &bs, &goal, &actions, &request.excluded, &plan.steps).err()
+                            };
+                            // The collective's goal under a window or deadline: a shared plan that cannot meet it is
+                            // rejected as an actor's is (AN-06.T1).
+                            let invalid = invalid.or_else(|| request.temporal.filter(|tc| !tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions))).map(|_| "DEADLINE_EXCEEDED"));
+                            match invalid {
+                                None => Some(plan),
+                                Some(reason) => {
+                                    self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), outcome.work);
+                                    self.note_goal_failure(&cid, &goal, Some(reason));
+                                    None
+                                }
+                            }
+                        }
+                        Err(o) => {
+                            let verdict = crate::motivation::PlanVerdict::of(&Ok(Err(o)));
+                            let reason = if request.temporal.is_some() && verdict == crate::motivation::PlanVerdict::ProvenInfeasible { "INFEASIBLE_TEMPORAL" } else { verdict.reason_code() };
+                            self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), outcome.work);
+                            self.note_goal_failure(&cid, &goal, Some(reason));
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                        self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, reason, named.as_deref(), None);
+                        None
+                    }
+                };
+                if let Some(plan) = planned {
+                    let scope = if col.assignment_scope.is_empty() { cid.clone() } else { col.assignment_scope.clone() };
+                    let tasks: Vec<crate::agency::SharedPlanTask> = plan
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, step)| crate::agency::SharedPlanTask {
+                            step_index: idx,
+                            action_step: step.clone(),
+                            scope: scope.clone(),
+                            assignee: None,
+                            assignment_id: None,
+                            status: AssignmentStatus::Proposed,
+                            declined_by: BTreeSet::new(),
+                            intent_id: None,
+                        })
+                        .collect();
+                    if let Some(c) = self.collectives.get_mut(&cid) {
+                        c.shared_plan_steps = plan.steps.clone();
+                        c.shared_plan = tasks;
+                        c.revision += 1;
+                    }
+                    let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
+                    self.plans.insert(cid.clone(), plan);
+                    let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
+                    let mut causes = Vec::new();
+                    if let Some(goal_ev) = self.last_decision_event_id(&cid, event::GOAL_SELECTED, &goal.id) {
+                        causes.push(goal_ev);
+                    }
+                    collect_belief_key_events(&bs, deps.iter().map(String::as_str), &mut causes);
+                    self.record_stage_event(&cid, event::PLAN_GENERATED, &goal.id, reason, named.as_deref(), None);
+                    self.attach_causes_to_last_event(causes);
+                    self.note_goal_failure(&cid, &goal, Some("PLANNED"));
+                }
+            }
+
+            // Issue an authorized assignment for the next ready unassigned step in the shared plan.
+            let next_task = self.collectives.get(&cid).and_then(|c| {
+                for (i, t) in c.shared_plan.iter().enumerate() {
+                    if t.status == AssignmentStatus::Fulfilled {
+                        continue;
+                    }
+                    if t.assignment_id.is_none() && t.status == AssignmentStatus::Proposed {
+                        return Some((i, t.clone()));
+                    }
+                    // Earlier step is still in progress or suspended: respect step dependency order.
+                    return None;
+                }
+                None
+            });
+
+            if let Some((task_idx, task)) = next_task {
+                let (base_action_id, _) = crate::motivation::split_grounded(&task.action_step);
+                let req_caps: BTreeSet<String> = actions.iter().find(|a| a.id == base_action_id).map(|a| a.required_capabilities.clone()).unwrap_or_default();
+                let busy: BTreeSet<String> = self
+                    .assignments
+                    .values()
+                    .filter(|a| a.issuer_id == cid && !a.status.is_terminal())
+                    .map(|a| a.recipient_id.clone())
+                    .collect();
+                let mut eligible: Vec<(usize, String)> = col
+                    .members
+                    .iter()
+                    .filter(|m| !busy.contains(*m) && !task.declined_by.contains(*m))
+                    .filter(|m| {
+                        self.agents.get(*m).map_or(false, |a| {
+                            a.lifecycle == AgentLifecycle::Active && req_caps.iter().all(|cap| a.capabilities.contains(cap))
+                        })
+                    })
+                    // A member is handed only work its own profile offers it (A5.2: "The kernel must not bypass a
+                    // recipient's execution constraints").
+                    .filter(|m| self.profile_for(m).1.iter().any(|a| a.id == base_action_id))
+                    .map(|m| (self.open_intents_of(m), m.clone()))
+                    .collect();
+                // The stable allocation (A5.3): the member with the fewest open intents, then by id.
+                eligible.sort();
+                if let Some((_, member)) = eligible.into_iter().next() {
+                    let id = format!("assignment.{}", self.next_assignment_seq);
+                    let record = AssignmentRecord {
+                        assignment_id: id.clone(),
+                        issuer_id: cid.clone(),
+                        recipient_id: member.clone(),
+                        activity_def_id: task.action_step.clone(),
+                        scope: task.scope.clone(),
+                        priority_class: col.priority_class,
+                        deadline_tick: Some(now + col.lease_ticks.max(1)),
+                        compulsory: col.compulsory,
+                        status: AssignmentStatus::Proposed,
+                        cause: format!("collective goal {} step {}", goal.id, task.step_index),
+                    };
+                    match self.propose_assignment(record) {
+                        Ok(asgn_id) => {
+                            if let Some(c) = self.collectives.get_mut(&cid) {
+                                if let Some(t) = c.shared_plan.get_mut(task_idx) {
+                                    t.assignee = Some(member.clone());
+                                    t.assignment_id = Some(asgn_id.clone());
+                                }
+                            }
+                            // The recipient answers for itself (A5.2), unless the collective is one whose recipients
+                            // are answered for from outside, through `respond_assignment`.
+                            if col.auto_accept {
+                                let proposed = self.assignments[&asgn_id].clone();
+                                let (accept, reason) = self.decide_assignment(&proposed);
+                                let _ = self.respond_assignment(&asgn_id, accept, reason);
+                            }
+                        }
+                        Err(e) => {
+                            self.record_event(&cid, event::ASSIGNMENT_REJECTED, &task.action_step, e.code.as_str());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- Addendum 01: Same-Tick Provisional Transactions (A11, AN-V039)
 
+    /// Begins the transaction `tx_id`: what the kernel changes from here is provisional until `commit_provisional`.
+    ///
+    /// The kernel is in one transaction at a time. One still prepared when the next begins was never decided, so it
+    /// was not committed (NEXUS 11: "Commit the associated A-Life decision state only when PWSE commits the tick;
+    /// otherwise discard or restore it"): it is discarded as an abort discards it, and one kernel event names it.
     pub fn prepare_provisional(&mut self, tx_id: &str) -> Result<()> {
-        self.decision_runtime.prepare_tick(tx_id)?;
-        self.provisional_backup = Some((
-            tx_id.into(),
-            self.activities.clone(),
-            self.intents.clone(),
-            self.adaptation.clone(),
-        ));
+        if self.provisional_tx.contains_key(tx_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("transaction {tx_id} is already prepared")));
+        }
+        let undecided: Vec<String> = self.provisional_tx.keys().cloned().collect();
+        for old in undecided {
+            self.abort_provisional(&old)?;
+            let instance = self.cfg.instance_id.clone();
+            self.record_event(&instance, event::TRANSACTION_DISCARDED, &old, "UNDECIDED");
+        }
+        self.provisional_tx.insert(tx_id.into(), self.tick);
+        self.host_offered_in_tx.clear();
+        self.provisional_backup = Some((tx_id.into(), Backup::Cycle(Box::new(CycleState::capture(self)))));
+        for provider in self.decision_providers.values_mut() {
+            provider.prepare_provisional(tx_id);
+        }
         Ok(())
     }
 
     pub fn commit_provisional(&mut self, tx_id: &str) -> Result<()> {
-        self.decision_runtime.commit_tick(tx_id)?;
-        if self.provisional_backup.as_ref().map_or(false, |(id, _, _, _)| id == tx_id) {
+        if self.provisional_tx.remove(tx_id).is_none() {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
+        }
+        if self.provisional_backup.as_ref().map_or(false, |(id, _)| id == tx_id) {
             self.provisional_backup = None;
+            self.host_offered_in_tx.clear();
+        }
+        for provider in self.decision_providers.values_mut() {
+            provider.commit_provisional(tx_id);
         }
         Ok(())
     }
 
     pub fn abort_provisional(&mut self, tx_id: &str) -> Result<()> {
-        self.decision_runtime.abort_tick(tx_id)?;
-        if let Some((id, acts, ints, adapt)) = self.provisional_backup.take() {
+        if self.provisional_tx.remove(tx_id).is_none() {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("transaction {tx_id} is not prepared")));
+        }
+        for provider in self.decision_providers.values_mut() {
+            provider.abort_provisional(tx_id);
+        }
+        if let Some((id, backup)) = self.provisional_backup.take() {
             if id == tx_id {
-                self.activities = acts;
-                self.intents = ints;
-                self.adaptation = adapt;
+                // What the aborted cycle acquired from a world goes back to it: the kernel's record of it is about
+                // to be undone, and the world's would otherwise outlive it.
+                let held_before: BTreeSet<String> = match &backup {
+                    Backup::Cycle(state) => state.active_reservations.keys().cloned().collect(),
+                    Backup::Snapshot(body) => body
+                        .get("state")
+                        .and_then(|st| st.get("reservations"))
+                        .and_then(|r| r.get("held"))
+                        .and_then(Value::as_list)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(HeldReservation::from_value)
+                        .map(|h| h.reservation.reservation_id)
+                        .collect(),
+                };
+                let acquired: Vec<String> = self.active_reservations.keys().filter(|id| !held_before.contains(*id)).cloned().collect();
+                for id in acquired {
+                    self.release_reservation(&id);
+                }
+                let offered = std::mem::take(&mut self.host_offered_in_tx);
+                match backup {
+                    Backup::Cycle(state) => state.restore(self),
+                    Backup::Snapshot(body) => {
+                        let checksum = json::hash(&body);
+                        self.restore_snapshot(&Value::map([("body", body), ("checksum", checksum.as_str().into())]))?;
+                    }
+                }
+                // What the host offered during the transaction was accepted: it waits in the lane again.
+                self.host_inbox.extend(offered);
             }
         }
         Ok(())
@@ -469,9 +2816,25 @@ impl AnimusKernel {
     }
 
     pub fn record_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str) {
-        if self.event_log.len() >= self.max_event_log {
+        self.record_stage_event(entity, event_type, correlation_id, reason_code, None, None);
+    }
+
+    /// Records a kernel event carrying causal event identifiers (NEXUS §10; BA-CAR-002 NX-R01.T3).
+    pub fn record_caused_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str, cause_event_ids: Vec<String>) {
+        self.record_stage_event(entity, event_type, correlation_id, reason_code, None, None);
+        self.attach_causes_to_last_event(cause_event_ids);
+    }
+
+    /// Records a kernel event (spec 19), naming the decision provider that answered the subject's stage and the work
+    /// it spent when the subject resolved to a decision profile (addendum A12: "Expose ... selected provider and
+    /// stage ... budget use"); with none, the event is as it always was.
+    fn record_stage_event(&mut self, entity: &str, event_type: &str, correlation_id: &str, reason_code: &str, provider: Option<&str>, work: Option<u64>) {
+        // The bound (spec 19: "bounded retention"): a journal restored from a kernel with a larger bound comes back
+        // whole and is trimmed here, oldest first, so a cursor before what is kept is refused, never misread.
+        while !self.event_log.is_empty() && self.event_log.len() >= self.max_event_log {
             self.event_log.pop_front();
         }
+        self.journal_seq += 1;
         self.event_log.push_back(KernelEvent {
             tick: self.tick,
             instance_id: self.cfg.instance_id.clone(),
@@ -479,7 +2842,349 @@ impl AnimusKernel {
             event_type: event_type.into(),
             correlation_id: correlation_id.into(),
             reason_code: reason_code.into(),
+            provider: provider.map(str::to_string),
+            work,
+            detail: Value::Null,
+            cause_event_ids: Vec::new(),
         });
+    }
+
+    /// Attaches deduplicated, acyclic causal event identifiers to the event just recorded (NEXUS §10; NX-R01.T3).
+    /// Drops empty identifiers and any self/forward `animus:ev:<n>` reference (`n >= self.journal_seq`).
+    fn attach_causes_to_last_event(&mut self, causes: Vec<String>) {
+        let current_seq = self.journal_seq;
+        let Some(last) = self.event_log.back_mut() else { return };
+        for c in causes {
+            if c.is_empty() {
+                continue;
+            }
+            if let Some(n) = c.strip_prefix("animus:ev:").and_then(|s| s.parse::<u64>().ok()) {
+                if n >= current_seq {
+                    continue;
+                }
+            }
+            if !last.cause_event_ids.iter().any(|existing| existing == &c) {
+                last.cause_event_ids.push(c);
+            }
+        }
+    }
+
+    /// The `animus:ev:<seq>` identifier of the most recent kept decision-journal event matching
+    /// `(entity, event_type, correlation_id)`, if still retained in `event_log`.
+    fn last_decision_event_id(&self, entity: &str, event_type: &str, correlation_id: &str) -> Option<String> {
+        let first_kept = self.journal_seq.saturating_sub(self.event_log.len() as u64);
+        self.event_log
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.entity == entity && e.event_type == event_type && e.correlation_id == correlation_id)
+            .map(|(i, _)| format!("animus:ev:{}", first_kept + i as u64 + 1))
+    }
+
+    /// Causal event identifiers behind a dispatched intent (decision-journal `plan.generated` / `goal.selected`
+    /// events plus world event IDs recorded in the intent's basis beliefs; NEXUS §10; BA-CAR-002 NX-R01.T3).
+    pub fn intent_cause_event_ids(&self, intent_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let push = |out: &mut Vec<String>, id: String| {
+            if !id.is_empty() && !out.iter().any(|e| e == &id) {
+                out.push(id);
+            }
+        };
+        if let Some(basis) = self.intent_basis.get(intent_id) {
+            let agent = basis.get("agent").and_then(Value::as_str).unwrap_or_default();
+            let goal = basis.get("goal").and_then(Value::as_str).unwrap_or_default();
+            if !agent.is_empty() && !goal.is_empty() {
+                if let Some(ev) = self.last_decision_event_id(agent, event::PLAN_GENERATED, goal) {
+                    push(&mut out, ev);
+                }
+                if let Some(ev) = self.last_decision_event_id(agent, event::GOAL_SELECTED, goal) {
+                    push(&mut out, ev);
+                }
+            }
+            for key in ["goal_beliefs", "action_beliefs"] {
+                if let Some(list) = basis.get(key).and_then(Value::as_list) {
+                    collect_cited_belief_events(list, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Attaches what a decision rested on to the event just recorded (`KernelEvent::detail`).
+    fn detail_last_event(&mut self, detail: Value) {
+        if let Some(e) = self.event_log.back_mut() {
+            e.detail = detail;
+        }
+    }
+
+    /// Registers a host decision provider under `name`, which a decision profile's stage then names (addendum
+    /// A6.1; AGENTS.md rule 1: the slot is the host's to fill, and ANIMUS links no decision library). Refused: an
+    /// empty name, the kernel's own `"reference"` (always there), a name already registered, or a provider whose
+    /// own name is another. Not saved: a host registers again after a restore.
+    pub fn register_decision_provider(&mut self, name: &str, provider: Box<dyn DecisionProvider>) -> Result<()> {
+        if name.is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a decision provider is registered under a name"));
+        }
+        if name == REFERENCE_PROVIDER {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{name} is the kernel's own decision provider and is always there")));
+        }
+        if self.decision_providers.contains_key(name) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("decision provider {name} is already registered")));
+        }
+        if provider.name() != name {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("decision provider {} is not registered as {name}", provider.name())));
+        }
+        self.decision_providers.insert(name.to_string(), provider);
+        Ok(())
+    }
+
+    /// The names of the decision providers registered, in order.
+    pub fn decision_provider_names(&self) -> Vec<&str> {
+        self.decision_providers.keys().map(String::as_str).collect()
+    }
+
+    /// Unconsumed recorded external answers across all registered decision providers (BA-CAR-002 SYS-R03.T3). Empty
+    /// when every registered replay provider has consumed all of its recorded answers (or when only live providers are
+    /// registered).
+    pub fn unconsumed_decision_records(&self) -> BTreeMap<String, Vec<DecisionRecord>> {
+        self.decision_providers
+            .iter()
+            .filter_map(|(name, provider)| {
+                let remaining = provider.unconsumed_records();
+                (!remaining.is_empty()).then(|| (name.clone(), remaining))
+            })
+            .collect()
+    }
+
+    /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): the accepted result ledger.
+    ///
+    /// It is saved with the kernel snapshot (`decision_records`) and given back by a restore (A12: "Extend the base
+    /// checkpoint with ... accepted result ledger"). A host that replays a run also writes the records it takes with
+    /// [`DecisionRecord::to_value`] and supplies them to [`crate::decision::RecordedProvider`].
+    pub fn decision_records(&self) -> &[DecisionRecord] {
+        &self.decision_records
+    }
+
+    /// Puts the goal stage to the provider the subject's profile names (addendum A6.2 "Goal selection"): the
+    /// kernel's own under `"reference"`, else the host's registered by that name. An unregistered name is an error
+    /// the loop reports before it asks (one event, `PROVIDER_UNKNOWN`). Every call to a non-reference provider is
+    /// recorded in [`AnimusKernel::decision_records`] for replay (addendum A12, AN-V043).
+    fn goal_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::GoalRequest) -> Result<GoalResult> {
+        let name = profile.and_then(|p| p.goal.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
+        if name == REFERENCE_PROVIDER {
+            return self.reference.select_goal(request);
+        }
+        let request_hash = request.revision();
+        let Some(provider) = self.decision_providers.get_mut(name) else {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered")));
+        };
+        let version = provider.version().to_string();
+        // A provider that panics fails its call and nothing else (addendum A6.4: "A failed external provider must not
+        // prevent independent agents from acting").
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.select_goal(request)))
+            .unwrap_or_else(|_| Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} panicked"))));
+        if !res.as_ref().err().map_or(false, crate::decision::is_replay_mismatch) {
+            let value = match &res {
+                Ok(r) => r.to_value(),
+                Err(e) => crate::decision::error_to_value(e),
+            };
+            self.record_decision(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), version, DecisionStage::Goal, request_hash, value));
+        }
+        res
+    }
+
+    /// Keeps a recorded provider call, at most [`MAX_DECISION_RECORDS`] of them: at the bound the oldest goes, with one
+    /// `decision.record_dropped` event naming its job (spec 19: "Use bounded retention"). A host that replays a run
+    /// takes the records as they come (`take_decision_records`).
+    fn record_decision(&mut self, record: DecisionRecord) {
+        if self.decision_records.len() >= MAX_DECISION_RECORDS {
+            let dropped = self.decision_records.remove(0);
+            let instance = self.cfg.instance_id.clone();
+            self.record_event(&instance, event::DECISION_RECORD_DROPPED, &dropped.job_id, "RECORD_LIMIT");
+        }
+        self.decision_records.push(record);
+    }
+
+    /// Takes the recorded provider calls kept so far, oldest first, leaving none (addendum A12: a host writes them
+    /// beside its snapshots for replay).
+    pub fn take_decision_records(&mut self) -> Vec<DecisionRecord> {
+        std::mem::take(&mut self.decision_records)
+    }
+
+    /// Returns the input revision (SHA-256 of `PlanRequest`) recorded on `agent_id`'s active plan (spec §10.2, tw 406).
+    pub fn plan_input_revision(&self, agent_id: &str) -> Option<&str> {
+        self.plan_input_revisions.get(agent_id).map(String::as_str)
+    }
+
+    /// Configures a separate completion predicate for `goal_id` (spec §9.2, tw 408).
+    pub fn set_goal_completion_predicate(&mut self, goal_id: &str, predicate: crate::reference::GoapState) {
+        self.goal_completion_predicates.insert(goal_id.into(), predicate);
+    }
+
+    /// Configures a bounded retry policy for `goal_id` (spec §9.2, tw 408).
+    pub fn set_goal_retry_policy(&mut self, goal_id: &str, policy: RetryPolicy) {
+        self.goal_retry_policies.insert(goal_id.into(), policy);
+    }
+
+    /// Configures permitted executor IDs for `action_id` (spec §10.1, ARC-007, tw 407).
+    pub fn set_action_executors(&mut self, action_id: &str, executors: Vec<String>) {
+        self.action_executors.insert(action_id.into(), executors);
+    }
+
+    /// Configures a bounded retry policy for `action_id` (spec §10.1, tw 407).
+    pub fn set_action_retry_policy(&mut self, action_id: &str, policy: RetryPolicy) {
+        self.action_retry_policies.insert(action_id.into(), policy);
+    }
+
+    /// Evaluates whether `goal` is complete under `beliefs`, consulting its separate `completion_predicate`
+    /// when configured and otherwise `desired_state` (spec §9.2, tw 408).
+    pub fn goal_is_complete(&self, goal: &GoalDef, beliefs: &BeliefStore) -> bool {
+        match self.goal_completion_predicates.get(&goal.id) {
+            Some(pred) if !pred.is_empty() => predicate_met(pred, beliefs),
+            _ => goal.met(beliefs),
+        }
+    }
+
+    /// Whether `goal_id` is currently blocked for `agent_id` by its goal `retry_policy` (backoff or exhausted).
+    fn goal_retry_blocked(&self, agent_id: &str, goal_id: &str, now: Tick) -> bool {
+        let Some(policy) = self.goal_retry_policies.get(goal_id) else { return false };
+        let Some(&(attempts, until)) = self.goal_retry_state.get(&(agent_id.to_string(), goal_id.to_string())) else {
+            return false;
+        };
+        attempts >= policy.max_retries || now < until
+    }
+
+    /// Whether `executor_id` is permitted to carry out `action_id` under `action_executors` (spec §10.1, tw 407).
+    fn action_allows_executor(&self, action_id: &str, executor_id: &str) -> bool {
+        match self.action_executors.get(action_id) {
+            Some(allowed) if !allowed.is_empty() => allowed.iter().any(|e| e == executor_id),
+            _ => true,
+        }
+    }
+
+    /// Puts the stage to the provider the subject's profile names, returning both the outcome and the
+    /// `input_revision` the provider computed it from (spec §10.2, tw 406).
+    fn plan_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::PlanRequest) -> Result<(crate::decision::PlanOutcome, String)> {
+        let name = profile.and_then(|p| p.plan.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
+        let request_hash = request.revision();
+        if name == REFERENCE_PROVIDER {
+            return Ok((self.reference.plan(request)?, request_hash));
+        }
+        let Some(provider) = self.decision_providers.get_mut(name) else {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered")));
+        };
+        let version = provider.version().to_string();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.plan_with_revision(request)))
+            .unwrap_or_else(|_| Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} panicked"))));
+        if !res.as_ref().err().map_or(false, crate::decision::is_replay_mismatch) {
+            let value = match &res {
+                Ok((r, _)) => r.to_value(),
+                Err(e) => crate::decision::error_to_value(e),
+            };
+            self.record_decision(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), version, DecisionStage::Plan, request_hash, value));
+        }
+        res
+    }
+
+    /// Attempts to reuse a valid suffix of `old_plan` on partial invalidation (spec §10.3: "Reuse the valid suffix
+    /// when possible"; tw 406): first tries directly valid suffixes from the current beliefs; otherwise plans only a
+    /// prefix reaching the weakest entry preconditions of the earliest consistent tail suffix and splices it.
+    fn try_reuse_valid_suffix(
+        &mut self,
+        profile: Option<&DecisionProfile>,
+        request: &crate::decision::PlanRequest,
+        old_plan: &ActivePlan,
+    ) -> Option<ActivePlan> {
+        if old_plan.goal_id != request.goal.id || old_plan.next_step >= old_plan.steps.len() {
+            return None;
+        }
+        let rem = &old_plan.steps[old_plan.next_step..];
+        let build_plan = |steps: Vec<String>| -> ActivePlan {
+            let mut deps = BTreeSet::new();
+            let mut cost = 0i64;
+            for step in &steps {
+                let (action_id, _) = crate::motivation::split_grounded(step);
+                if let Some(def) = request.actions.iter().find(|a| a.id == action_id) {
+                    cost = cost.saturating_add(def.cost);
+                    let (grounded, _) = def.ground_at(&request.beliefs, request.agent.location.as_deref());
+                    if let Some(g) = grounded.into_iter().find(|c| &c.id == step) {
+                        deps.extend(g.preconditions.keys().cloned());
+                    }
+                }
+            }
+            ActivePlan { goal_id: request.goal.id.clone(), steps, next_step: 0, cost, dependencies: deps, valid: true }
+        };
+        // Case A: a remaining suffix is directly valid from current beliefs (e.g., an intermediate fact already holds).
+        for k in 0..rem.len() {
+            let suffix = &rem[k..];
+            if crate::motivation::check_plan(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, suffix).is_ok()
+                && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(suffix, &request.actions)))
+            {
+                return Some(build_plan(suffix.to_vec()));
+            }
+        }
+        // Case B: replan only the invalidated prefix to reach the entry preconditions of a valid tail suffix.
+        for k in 1..rem.len() {
+            let tail = &rem[k..];
+            let Some(entry_needed) = suffix_entry_preconditions(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, tail) else {
+                continue;
+            };
+            let mut sub_goal = request.goal.clone();
+            sub_goal.desired_state = entry_needed;
+            let mut sub_req = request.clone();
+            sub_req.goal = sub_goal;
+            if let Ok((outcome, rev)) = self.plan_stage(profile, &sub_req) {
+                if rev == sub_req.revision() {
+                    if let Ok(prefix) = outcome.result {
+                        let mut spliced = prefix.steps;
+                        spliced.extend(tail.iter().cloned());
+                        if crate::motivation::check_plan(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, &spliced).is_ok()
+                            && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(&spliced, &request.actions)))
+                        {
+                            return Some(build_plan(spliced));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Checks that every provider named by `profile`'s stages is registered and at the version the stage is approved
+    /// for (addendum A6.1: "Reject an incompatible required stage"; A5: same decision interface for individuals and
+    /// collectives). On refusal records one `goal.rejected` event (`PROVIDER_UNKNOWN` or `PROVIDER_VERSION`, naming
+    /// the profile and the provider) and returns `false` before any stage runs or mutates state.
+    fn check_profile_providers(&mut self, subject_id: &str, profile: &DecisionProfile) -> bool {
+        let missing = profile
+            .goal
+            .iter()
+            .chain(profile.plan.iter())
+            .map(|s| s.provider.as_str())
+            .find(|name| *name != REFERENCE_PROVIDER && !self.decision_providers.contains_key(*name));
+        if let Some(missing) = missing {
+            self.record_stage_event(subject_id, event::GOAL_REJECTED, &profile.id, "PROVIDER_UNKNOWN", Some(missing), None);
+            return false;
+        }
+        // A stage approved for one version of its provider is not decided by another (addendum A6.1).
+        let unapproved = profile.goal.iter().chain(profile.plan.iter()).find(|s| {
+            s.version.as_deref().map_or(false, |wanted| {
+                let have = if s.provider == REFERENCE_PROVIDER { self.reference.version() } else { self.decision_providers[&s.provider].version() };
+                have != wanted
+            })
+        });
+        if let Some(stage) = unapproved {
+            let name = stage.provider.clone();
+            self.record_stage_event(subject_id, event::GOAL_REJECTED, &profile.id, "PROVIDER_VERSION", Some(&name), None);
+            return false;
+        }
+        true
+    }
+
+    /// A goal stage that gave no goal (addendum A6.4: "A rejected result may cause a new job, fallback, or wait"):
+    /// one event, naming the profile and the provider that answered, and the subject keeps the goal and plan it has.
+    fn reject_goal(&mut self, agent: &str, profile: Option<&DecisionProfile>, reason: &str) {
+        let provider = profile.and_then(|p| p.goal.as_ref()).map(|s| s.provider.as_str());
+        self.record_stage_event(agent, event::GOAL_REJECTED, profile.map_or("", |p| p.id.as_str()), reason, provider, None);
     }
 
     pub fn filter_events(&self, entity: Option<&str>, event_type: Option<&str>) -> Vec<&KernelEvent> {
@@ -538,6 +3243,123 @@ impl AnimusKernel {
         self.tick
     }
 
+    /// Synchronizes all enabled §15 host adapter operations with the kernel (spec §15, tw 410):
+    /// applies published fidelity interest, ingests host observations, delivers dispatched intents for attached
+    /// actors, and forwards cancellation/interruption requests to `adapter.interrupt`.
+    pub fn sync_host_adapter(&mut self, adapter: &mut dyn HostAdapter) -> Result<()> {
+        for (agent_id, demand) in adapter.publish_interest() {
+            if self.agents.contains_key(&agent_id) {
+                self.set_observation_demand(&agent_id, demand);
+            }
+        }
+        for obs in adapter.observe() {
+            self.push_observation(obs)?;
+        }
+        let attached: BTreeSet<String> = adapter.attached_agents().into_iter().collect();
+        let dispatched = self.take_dispatched();
+        for intent in dispatched {
+            if attached.is_empty() || attached.contains(&intent.agent_id) {
+                adapter.on_intent(&intent);
+            }
+        }
+        let cancellations = self.take_cancellations();
+        for (intent_id, reason) in cancellations {
+            if let Some(intent) = self.intents.get(&intent_id) {
+                if attached.is_empty() || attached.contains(&intent.agent_id) {
+                    let scope = self
+                        .activities
+                        .values()
+                        .find(|a| a.active_intent_ids.contains(&intent_id))
+                        .map_or("default", |a| a.conflict_scope.as_str());
+                    let _ = adapter.interrupt(&intent.agent_id, scope, &reason)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drives one bounded step together with a `HostAdapter`: applies interest and observations before stepping,
+    /// then forwards dispatched intents and cancellations to the adapter (spec §15, tw 410).
+    pub fn step_with_adapter(&mut self, target_tick: Tick, work_budget: usize, adapter: &mut dyn HostAdapter) -> Result<Tick> {
+        for (agent_id, demand) in adapter.publish_interest() {
+            if self.agents.contains_key(&agent_id) {
+                self.set_observation_demand(&agent_id, demand);
+            }
+        }
+        for obs in adapter.observe() {
+            self.push_observation(obs)?;
+        }
+        let reached = self.step(target_tick, work_budget)?;
+        self.sync_host_adapter(adapter)?;
+        Ok(reached)
+    }
+
+    /// Captures the authoritative execution checkpoint for `agent_id` combined with any resumable host-side
+    /// state from `adapter.checkpoint` (spec §15 Checkpoint, tw 410).
+    pub fn checkpoint_with_adapter(&self, agent_id: &str, adapter: &dyn HostAdapter) -> Result<Value> {
+        let mut cp = nexus::ActivityHandoff::execution_checkpoint(self, agent_id)?;
+        if let (Some(host_state), Value::Map(m)) = (adapter.checkpoint(agent_id), &mut cp) {
+            m.insert("host_checkpoint".into(), host_state);
+        }
+        Ok(cp)
+    }
+
+    /// Configured maximum age in ticks for `predicate` under `SyncMode::BoundedStaleness` (spec §6.3, tw 412).
+    fn staleness_bound_for(&self, predicate: &str) -> Option<Tick> {
+        match self.cfg.sync_mode {
+            SyncMode::Strict => None,
+            SyncMode::BoundedStaleness(default_max) => Some(
+                self.cfg
+                    .fact_staleness_bounds
+                    .get(predicate)
+                    .copied()
+                    .unwrap_or(default_max)
+                    .max(0),
+            ),
+        }
+    }
+
+    /// Marks beliefs whose age exceeds their configured fact-class staleness bound and invalidates dependent plans
+    /// (spec §6.3, §18; tw 412).
+    fn enforce_bounded_staleness(&mut self, now: Tick) {
+        let active: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for aid in active {
+            let mut stale_keys = Vec::new();
+            let default_max = match self.cfg.sync_mode {
+                SyncMode::Strict => continue,
+                SyncMode::BoundedStaleness(m) => m.max(0),
+            };
+            if let Some(bs) = self.beliefs.get_mut(&aid) {
+                for ((subj, pred), belief) in bs.beliefs.iter_mut() {
+                    let bound = self.cfg.fact_staleness_bounds.get(pred).copied().unwrap_or(default_max).max(0);
+                    let effective = belief.evidence.get("effective_tick").and_then(Value::as_int).unwrap_or(belief.updated_tick);
+                    let age = now.saturating_sub(effective).max(0);
+                    if age > bound {
+                        let already_marked = belief.evidence.get("stale").and_then(Value::as_bool) == Some(true);
+                        if !already_marked {
+                            let mut map = belief.evidence.as_map().cloned().unwrap_or_default();
+                            map.insert("stale".into(), true.into());
+                            map.insert("age_ticks".into(), age.into());
+                            belief.evidence = Value::Map(map);
+                            stale_keys.push(format!("{subj}.{pred}"));
+                        }
+                    }
+                }
+            }
+            for key in stale_keys {
+                self.record_event(&aid, event::OBSERVATION_STALE, &key, "STALE_BELIEF");
+                if let Some(plan) = self.plans.get_mut(&aid) {
+                    plan.notify_fact_changed(&key);
+                }
+            }
+        }
+    }
+
     /// Authorizes logical time advance when `ClockAuthority::External` is configured (V-018).
     pub fn authorize_external_tick(&mut self, tick: Tick) -> Result<()> {
         if tick < self.external_authorized_tick {
@@ -548,28 +3370,143 @@ impl AnimusKernel {
     }
 
     /// Registers authoritative ownership of a mutable field scope; rejects overlapping ownership (AUTH-001, V-004).
+    /// The owner of a scope registering it again is no overlap: after a restore the authority map is the saved one,
+    /// and a world attached again registers the scopes it owned.
     pub fn register_authority(&mut self, scope: &str, owner: &str) -> Result<()> {
         if let Some(prev) = self.authority_map.get(scope) {
-            return Err(NexusError::new(
-                ErrorCode::DuplicateConflict,
-                format!("authority conflict on scope {scope}: already owned by {prev}, cannot assign to {owner}"),
-            ));
+            if prev != owner {
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    format!("authority conflict on scope {scope}: already owned by {prev}, cannot assign to {owner}"),
+                ));
+            }
+            return Ok(());
         }
         self.authority_map.insert(scope.into(), owner.into());
         Ok(())
     }
 
+    /// Registers a provider's authority scopes atomically: every scope is checked for conflict before any is written,
+    /// so a conflicting later scope leaves `authority_map` unchanged (AUTH-001, V-004, GEN-05).
+    pub(crate) fn register_authorities(&mut self, scopes: &[String], owner: &str) -> Result<()> {
+        for scope in scopes {
+            if let Some(prev) = self.authority_map.get(scope) {
+                if prev != owner {
+                    return Err(NexusError::new(
+                        ErrorCode::DuplicateConflict,
+                        format!("authority conflict on scope {scope}: already owned by {prev}, cannot assign to {owner}"),
+                    ));
+                }
+            }
+        }
+        for scope in scopes {
+            self.authority_map.insert(scope.clone(), owner.into());
+        }
+        Ok(())
+    }
+
+    /// The hash of the kernel's configuration (spec 17: "A kernel snapshot must contain the configuration hash"):
+    /// what a host compares with the one a snapshot was saved under.
+    pub fn configuration_hash(&self) -> String {
+        json::hash(&self.configuration_value())
+    }
+
+    fn configuration_value(&self) -> Value {
+        let mode = |m: &DeploymentMode| match m {
+            DeploymentMode::Headless => "headless",
+            DeploymentMode::Integrated => "integrated",
+            DeploymentMode::ExternalWorld => "external_world",
+            DeploymentMode::Distributed => "distributed",
+            DeploymentMode::Observation => "observation",
+        };
+        let clock = match self.cfg.clock_authority {
+            ClockAuthority::Kernel => "kernel",
+            ClockAuthority::External => "external",
+        };
+        let sync = match self.cfg.sync_mode {
+            SyncMode::Strict => Value::from("strict"),
+            SyncMode::BoundedStaleness(t) => Value::map([("bounded_staleness", t.into())]),
+        };
+        Value::map([
+            ("instance_id", self.cfg.instance_id.as_str().into()),
+            ("seed", (self.cfg.seed as i64).into()),
+            ("deployment_mode", mode(&self.cfg.deployment_mode).into()),
+            ("clock_authority", clock.into()),
+            ("sync_mode", sync),
+            ("max_agents", (self.cfg.max_agents as i64).into()),
+            ("max_planning_expansions", (self.cfg.max_planning_expansions as i64).into()),
+            ("max_outstanding_requests", (self.cfg.max_outstanding_requests as i64).into()),
+            ("max_queue_depth", (self.cfg.max_queue_depth as i64).into()),
+            ("min_fidelity_residence_ticks", self.cfg.min_fidelity_residence_ticks.into()),
+            ("goal_hysteresis", self.cfg.goal_hysteresis.into()),
+            ("failure_cooldown_ticks", self.cfg.failure_cooldown_ticks.into()),
+        ]
+        .into_iter()
+        // Written only when the host set one, so a configuration without it hashes as it did.
+        .chain(self.cfg.journal_retention_ticks.map(|n| ("journal_retention_ticks", Value::from(n))))
+        .chain((self.cfg.max_carried_events != 4096).then(|| ("max_carried_events", Value::from(self.cfg.max_carried_events as i64))))
+        .chain(self.cfg.discover_locations.then(|| ("discover_locations", Value::from(true))))
+        .chain((self.cfg.max_delegation_depth != DEFAULT_DELEGATION_DEPTH).then(|| ("max_delegation_depth", Value::from(self.cfg.max_delegation_depth as i64))))
+        .chain((self.cfg.max_delegation_fanout != DEFAULT_DELEGATION_FANOUT).then(|| ("max_delegation_fanout", Value::from(self.cfg.max_delegation_fanout as i64))))
+        .chain((!self.cfg.fact_staleness_bounds.is_empty()).then(|| {
+            (
+                "fact_staleness_bounds",
+                Value::Map(self.cfg.fact_staleness_bounds.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect()),
+            )
+        })))
+    }
+
+    /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
+    /// candidates are still the reference mechanisms' (utility order, GOAP plan); the answer picks one or declines.
+    pub fn set_decision_point(&mut self, point: impl crate::decision::DecisionPoint + 'static) {
+        self.decision_point = Some(Box::new(point));
+    }
+
+    /// Removes the decision point; the reference order stands again.
+    pub fn take_decision_point(&mut self) -> Option<Box<dyn crate::decision::DecisionPoint>> {
+        self.decision_point.take()
+    }
+
+    /// In the composition profile the kernel reads the world's journal through the contract after a cursor; this sets
+    /// it. A host that opens a fresh session beside a world that has just run its setup sets it to 0, so the actors
+    /// perceive the setup: the world's initial state in event form (what link's `perceive_setup` did). A restore keeps
+    /// the cursor the snapshot holds (spec 6.3), so a loaded session never replays its past.
+    pub fn rewind_contract_events(&mut self, cursor: nexus::Cursor) {
+        self.provider_cursors.insert("nexus".into(), cursor);
+    }
+
+    /// Attaches a world to the kernel. A kernel that holds no cursor for it starts from the provider's snapshot
+    /// (spec 5.2 step 7). A kernel restored from its snapshot already holds the cursor it committed for a
+    /// provider of this id: it resumes the stream strictly after that cursor (spec 6.3, 17), and the provider's
+    /// own report of its first unread event does not replace it. A host that re-attaches the world after a load
+    /// puts back what lies after that cursor; the kernel then neither re-reads what it had read nor takes a
+    /// fresh feed for a gap in the stream.
     pub fn register_provider(&mut self, provider: Box<dyn WorldProvider>) -> Result<()> {
         let info = provider.describe();
         if self.providers.contains_key(&info.id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("provider {} already registered", info.id)));
         }
-        for sc in &info.authority_scopes {
-            self.register_authority(sc, &info.id)?;
+        self.register_authorities(&info.authority_scopes, &info.id)?;
+        if !self.provider_cursors.contains_key(&info.id) {
+            let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
+            self.provider_cursors.insert(info.id.clone(), cursor);
         }
-        let cursor = provider.snapshot().map(|s| s.cursor).unwrap_or(0);
-        self.provider_cursors.insert(info.id.clone(), cursor);
-        self.providers.insert(info.id, provider);
+        // A world that owns beliefs or goals holds the actors' already: they are taken up beside the stream the
+        // cursor resumes (spec 6.3).
+        let takes_beliefs = info.authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS);
+        let takes_goals = info.authority_scopes.iter().any(|s| s == nexus::ownership::family::GOALS);
+        self.providers.insert(info.id.clone(), provider);
+        // An actor with no location of its own starts where this world holds its individual (AUTH-005).
+        let here: Vec<String> = self.agents.iter().filter(|(_, a)| a.location.is_none() && a.world_entity.as_ref().map_or(false, |e| e.instance_id == info.id)).map(|(id, _)| id.clone()).collect();
+        self.take_up_location(here);
+        if takes_beliefs {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_beliefs(&info.id, agents);
+        }
+        if takes_goals {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_goals(&info.id, agents);
+        }
         Ok(())
     }
 
@@ -581,8 +3518,186 @@ impl AnimusKernel {
         self.executors.insert(executor_id.into());
     }
 
+    /// The executors a host registered (spec 5: "Register providers and executors"), in id order. The kernel
+    /// keeps the list for whoever reads it; a lease is granted to the executor a hand-over or a fidelity profile
+    /// names, registered or not.
+    pub fn registered_executors(&self) -> Vec<&str> {
+        self.executors.iter().map(String::as_str).collect()
+    }
+
+    /// How many intents each actor has open, for those that have any (spec 14.2: a candidate's existing
+    /// obligations).
+    pub fn open_intent_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for i in self.intents.values().filter(|i| !i.status.is_terminal()) {
+            *counts.entry(i.agent_id.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The requests outstanding (spec 18): the intents whose outcome is not yet known.
+    fn outstanding(&self) -> usize {
+        self.intents.values().filter(|i| !i.status.is_terminal()).count()
+    }
+
+    /// Applies the retention rule, when the host set one: closed records older than it are removed, each intent
+    /// with the outcome id that closed it, its plan step and basis, and the receipt it was submitted under.
+    fn prune_journal(&mut self) {
+        let Some(keep) = self.cfg.journal_retention_ticks else { return };
+        let now = self.tick;
+        // A closed intent with no record of when it closed (one from a snapshot written before there was a rule)
+        // is kept the whole window from here.
+        let unrecorded: Vec<String> = self.intents.iter().filter(|(id, i)| i.status.is_terminal() && !self.journal_closed.contains_key(*id)).map(|(id, _)| id.clone()).collect();
+        for id in unrecorded {
+            self.journal_closed.insert(id, (now, String::new()));
+        }
+        let old: Vec<String> = self.journal_closed.iter().filter(|(_, (closed, _))| closed.saturating_add(keep.max(0)) < now).map(|(id, _)| id.clone()).collect();
+        for id in old {
+            let Some((_, outcome_id)) = self.journal_closed.remove(&id) else { continue };
+            if self.intents.get(&id).map_or(false, |i| !i.status.is_terminal()) {
+                continue;
+            }
+            self.intents.remove(&id);
+            self.applied_outcomes.remove(&outcome_id);
+            self.outcome_consumed_resources.remove(&id);
+            self.handed_over.remove(&id);
+            self.nexus_receipts.remove(&id);
+            self.intent_steps.remove(&id);
+            self.intent_basis.remove(&id);
+        }
+    }
+
+    /// Rejects operations that create new work when the instance is draining, stopped, failed, or initializing
+    /// (spec §5.2: "Reject operations that are not valid for the current state"; tw 404).
+    fn reject_if_not_accepting_work(&self, op: &str) -> Result<()> {
+        if matches!(
+            self.state,
+            InstanceState::Initializing | InstanceState::Draining | InstanceState::Stopped | InstanceState::Failed
+        ) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot {op} in state {}", self.state.as_str()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs the 10-step initialization procedure (spec §5.2, tw 404):
+    /// Created -> Initializing -> Ready (or Failed on validation/provider error).
+    pub fn initialize(&mut self) -> Result<()> {
+        if self.state != InstanceState::Created {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot initialize from {}", self.state.as_str()),
+            ));
+        }
+        self.state = InstanceState::Initializing;
+        let run = (|| -> Result<()> {
+            // Step 1: Validate instance configuration.
+            if self.cfg.instance_id.trim().is_empty()
+                || self.cfg.max_agents == 0
+                || self.cfg.max_planning_expansions == 0
+                || self.cfg.max_outstanding_requests == 0
+                || self.cfg.min_fidelity_residence_ticks < 0
+                || self.cfg.failure_cooldown_ticks < 0
+            {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "invalid instance configuration"));
+            }
+            // Step 2: Validate schemas and identifiers (non-empty, unique goal/action/routine IDs).
+            let mut goal_ids = BTreeSet::new();
+            for g in &self.goals {
+                if g.id.trim().is_empty() || !goal_ids.insert(g.id.as_str()) {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid or duplicate goal id {:?}", g.id)));
+                }
+            }
+            let mut action_ids = BTreeSet::new();
+            for a in &self.actions {
+                if a.id.trim().is_empty() || !action_ids.insert(a.id.as_str()) {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid or duplicate action id {:?}", a.id)));
+                }
+            }
+            // Steps 3-5: Verify providers, negotiate capabilities, and validate the authority map.
+            for (scope, owner) in &self.authority_map {
+                if scope.trim().is_empty() || owner.trim().is_empty() {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, "authority map entries must be non-empty"));
+                }
+            }
+            for (pid, prov) in &self.providers {
+                let info = prov.describe();
+                for scope in &info.authority_scopes {
+                    if let Some(existing) = self.authority_map.get(scope) {
+                        if existing != pid {
+                            return Err(NexusError::new(
+                                ErrorCode::DuplicateConflict,
+                                format!("authority conflict on scope {scope}: {existing} vs {pid}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            // Step 6: Ensure initial kernel state consistency for existing agents.
+            for aid in self.agents.keys() {
+                self.beliefs.entry(aid.clone()).or_insert_with(|| BeliefStore::new(64));
+            }
+            // Step 7: Establish world snapshots and event cursors for registered providers.
+            // Isolate individual unavailable providers (V-017) when another provider is healthy; fail
+            // initialization when every registered provider is unavailable so no world frontier exists.
+            let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
+            let mut last_err = None;
+            let mut healthy = 0usize;
+            for pid in &provider_ids {
+                match self.providers[pid].snapshot() {
+                    Ok(snap) => {
+                        self.failed_providers.remove(pid);
+                        self.provider_cursors.entry(pid.clone()).or_insert(snap.cursor);
+                        healthy += 1;
+                    }
+                    Err(e) => {
+                        self.failed_providers.insert(pid.clone());
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if !provider_ids.is_empty() && healthy == 0 {
+                return Err(last_err.unwrap_or_else(|| NexusError::new(ErrorCode::ProviderUnavailable, "no world provider available")));
+            }
+            // Step 8: Reconcile incomplete operations already past deadline.
+            let now = self.tick;
+            let overdue: Vec<String> = self
+                .intents
+                .values()
+                .filter(|i| matches!(i.status, IntentStatus::Dispatched | IntentStatus::Running) && i.deadline_tick.map_or(false, |d| now > d))
+                .map(|i| i.intent_id.clone())
+                .collect();
+            for id in overdue {
+                let agent = {
+                    let i = self.intents.get_mut(&id).expect("listed above");
+                    i.status = IntentStatus::Reconciling;
+                    i.agent_id.clone()
+                };
+                self.record_event(&agent, event::INTENT_TIMEOUT, &id, "INIT_RECONCILE");
+            }
+            // Step 9: Scheduler ready (existing queues and cursors validated).
+            Ok(())
+        })();
+        match run {
+            Ok(()) => {
+                // Step 10: Set the instance status to READY.
+                self.state = InstanceState::Ready;
+                Ok(())
+            }
+            Err(e) => {
+                self.state = InstanceState::Failed;
+                Err(e)
+            }
+        }
+    }
+
     pub fn start(&mut self) -> Result<()> {
-        if !matches!(self.state, InstanceState::Created | InstanceState::Ready | InstanceState::Paused) {
+        if self.state == InstanceState::Created {
+            self.initialize()?;
+        }
+        if !matches!(self.state, InstanceState::Ready | InstanceState::Paused) {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot start from {}", self.state.as_str())));
         }
         self.state = InstanceState::Running;
@@ -597,13 +3712,45 @@ impl AnimusKernel {
         Ok(())
     }
 
-    /// Graceful drain: stops new intents while preserving outstanding work (spec 5.2).
+    /// Graceful drain: stops new intents while preserving and reporting outstanding work (spec §5.2, tw 404).
+    /// Only a running or paused instance can begin draining; a repeat is idempotent.
     pub fn drain(&mut self) -> Result<()> {
+        if !matches!(self.state, InstanceState::Running | InstanceState::Paused | InstanceState::Draining) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot drain from {}", self.state.as_str())));
+        }
         self.state = InstanceState::Draining;
         Ok(())
     }
 
+    /// Lists non-terminal outstanding work (open intent IDs in canonical order) that must settle before graceful
+    /// shutdown completes (spec §5.2, tw 404).
+    pub fn drain_outstanding_work(&self) -> Vec<String> {
+        self.intents
+            .iter()
+            .filter(|(_, i)| !i.status.is_terminal())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Completes graceful shutdown into `STOPPED` once all outstanding work has settled (spec §5.2, tw 404).
+    /// Refuses while running, failed, already stopped, initializing, or while any non-terminal intent remains.
+    pub fn stop(&mut self) -> Result<()> {
+        if !matches!(self.state, InstanceState::Created | InstanceState::Ready | InstanceState::Paused | InstanceState::Draining) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot stop from {}", self.state.as_str())));
+        }
+        let open = self.drain_outstanding_work();
+        if !open.is_empty() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot stop with {} outstanding intent(s): {}", open.len(), open.join(", ")),
+            ));
+        }
+        self.state = InstanceState::Stopped;
+        Ok(())
+    }
+
     pub fn create_agent(&mut self, agent: AgentRecord) -> Result<()> {
+        self.reject_if_not_accepting_work("create_agent")?;
         if self.agents.len() >= self.cfg.max_agents {
             return Err(NexusError::new(ErrorCode::WorkLimitReached, "max_agents limit reached"));
         }
@@ -613,31 +3760,66 @@ impl AnimusKernel {
         let id = agent.agent_id.clone();
         self.fidelity.grant_lease(&id, "executor:default");
         self.beliefs.insert(id.clone(), BeliefStore::new(64));
-        self.agents.insert(id, agent);
+        let has_entity = agent.world_entity.is_some();
+        self.agents.insert(id.clone(), agent);
+        // What the world already holds of the actor's beliefs and goals is taken up, when a world that owns them is
+        // present.
+        if has_entity {
+            self.take_up_location(vec![id.clone()]);
+            if let Some(pid) = self.beliefs_provider().map(str::to_string) {
+                self.take_up_beliefs(&pid, vec![id.clone()]);
+            }
+            if let Some(pid) = self.goals_provider().map(str::to_string) {
+                self.take_up_goals(&pid, vec![id]);
+            }
+        }
         Ok(())
     }
 
-    pub fn retire_agent(&mut self, agent_id: &str) -> Result<()> {
+    /// Grants an actor the observer policies the host lets it read besides its own beliefs and what is public
+    /// or witnessed (I-06): an event under one of them reaches the actor, as one under `belief:<entity>` does.
+    /// The list replaces what it held.
+    pub fn set_agent_observer_policies(&mut self, agent_id: &str, policies: BTreeSet<String>) -> Result<()> {
         let a = self
             .agents
             .get_mut(agent_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
-        a.lifecycle = AgentLifecycle::Retired;
+        a.observer_policies = policies;
+        Ok(())
+    }
+
+    /// Retire the agency record, not its world entity. Retain the record as a tombstone (spec 7.2).
+    /// A host must first reconcile the actor's outstanding execution or move it out of a cohort.
+    pub fn retire_agent(&mut self, agent_id: &str) -> Result<()> {
+        let agent = self.agent(agent_id)?;
+        if agent.lifecycle == AgentLifecycle::Retired || self.open_intents_of(agent_id) != 0 || self.cohort_of(agent_id).is_some() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot retire {agent_id}: already retired or still executing")));
+        }
+        self.agents.get_mut(agent_id).expect("validated actor").lifecycle = AgentLifecycle::Retired;
         self.retired_ids.insert(agent_id.into());
         Ok(())
     }
 
-    /// Enqueues an observation with bounded queue backpressure (V-021).
+    /// Offers a host's observation (spec 15 "Observe"). It waits in the host's lane, delivered at the next step after
+    /// the world's carried observations of that pass; at the lane's bound (`max_queue_depth`, 0 counting as 1) it is
+    /// refused with backpressure (spec 18: "Reject new work when a hard limit is reached"). The world's carried work
+    /// does not hold it back, and it does not hold that work back (spec 13: "Apply aging or a fair queue to prevent
+    /// starvation"). One accepted while a decision transaction is prepared survives the transaction's abort.
     pub fn push_observation(&mut self, obs: Observation) -> Result<()> {
-        if self.observation_queue.len() >= self.cfg.max_queue_depth {
+        if self.host_inbox.len() >= self.cfg.max_queue_depth.max(1) {
             self.backpressure_rejections += 1;
             return Err(NexusError::new(ErrorCode::WorkLimitReached, "observation queue backpressure"));
         }
-        self.observation_queue.push_back(obs);
+        if !self.provisional_tx.is_empty() {
+            self.host_offered_in_tx.push(obs.clone());
+        }
+        self.host_inbox.push_back(obs);
         Ok(())
     }
 
-    /// Runs the 10-step update cycle toward `target_tick` within `work_budget` (spec 5.3, V-016, V-017, V-018).
+    /// Runs up to `work_budget` ticks and performs up to `work_budget` individual decisions across the call
+    /// (both normalized to at least one as before). Planning stages retain their own work limits.
+    /// (Spec 5.3, 13, A9, AN-R02.T3.)
     pub fn step(&mut self, target_tick: Tick, work_budget: usize) -> Result<Tick> {
         if self.state != InstanceState::Running && self.state != InstanceState::Draining {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot step in state {}", self.state.as_str())));
@@ -650,90 +3832,1386 @@ impl AnimusKernel {
         if self.cfg.clock_authority == ClockAuthority::External {
             effective_target = effective_target.min(self.external_authorized_tick);
         }
-        // Respect strict provider watermark (spec 6.3, V-018).
-        if self.cfg.sync_mode == SyncMode::Strict {
-            for (pid, p) in &self.providers {
-                if !self.failed_providers.contains(pid) {
-                    effective_target = effective_target.min(p.watermark());
+        // Respect strict provider watermark or bounded-staleness maximum lag (spec §6.3, V-018, tw 412).
+        match self.cfg.sync_mode {
+            SyncMode::Strict => {
+                for (pid, p) in &self.providers {
+                    if !self.failed_providers.contains(pid) {
+                        effective_target = effective_target.min(p.watermark());
+                    }
+                }
+            }
+            SyncMode::BoundedStaleness(max_age) => {
+                let bound = max_age.max(0);
+                for (pid, p) in &self.providers {
+                    if !self.failed_providers.contains(pid) {
+                        let ceiling = p.watermark().saturating_add(bound);
+                        if effective_target > ceiling {
+                            effective_target = ceiling;
+                        }
+                    }
                 }
             }
         }
 
+        self.decision_work_spent = 0;
         let mut budget_left = work_budget.max(1);
+        let mut decision_budget = budget_left;
         while self.tick < effective_target && budget_left > 0 {
             self.tick += 1;
             budget_left = budget_left.saturating_sub(1);
-            self.step_one_tick()?;
+            self.step_one_tick(&mut decision_budget)?;
         }
         Ok(self.tick)
     }
 
-    fn step_one_tick(&mut self) -> Result<()> {
-        let now = self.tick;
+    /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
+    /// each actor's projections from it when it is the world committing a change to that actor's own
+    /// relationships, memberships, capabilities, beliefs or goals (addendum A3, A5.1, A8, A11; AUTH-005).
+    ///
+    /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
+    /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
+    /// The observations the perception rules yield for one event, to the agents it may reach. Visibility bounds
+    /// every sensor (V-005): only existing agents the event may reach. A public event reaches every agent that
+    /// hears broadcasts, and no observer is built for it. `pid` is the source each observation is named under.
+    fn observations_of(&self, pid: &str, ev: &nexus::Event, now: Tick) -> Vec<Observation> {
+        let public = ev.visibility == PUBLIC_POLICY;
+        let visible: Vec<String> = if public {
+            self.agents.keys().filter(|id| self.hears_broadcasts(id)).cloned().collect()
+        } else {
+            self.agents.iter().filter(|(id, a)| may_see(ev, id, a)).map(|(id, _)| id.clone()).collect()
+        };
+        self.perception_rules
+            .iter()
+            .flat_map(|rule| rule.observe(&ev.event_type, &subject_of(ev), &ev.payload, &visible, now, pid))
+            .map(|mut obs| {
+                if !ev.event_id.is_empty() {
+                    if let Value::Map(m) = &mut obs.evidence {
+                        m.entry("event".into()).or_insert_with(|| ev.event_id.as_str().into());
+                    }
+                }
+                obs
+            })
+            .collect()
+    }
 
-        // 1-2. Poll provider events, detect gaps (V-016), isolate failed providers (V-017).
+    /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
+    /// each actor's projections from it when it is the world committing a change to that actor's own
+    /// relationships, memberships, capabilities, beliefs or goals (addendum A3, A5.1, A8, A11; AUTH-005).
+    ///
+    /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
+    /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
+    fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, now: Tick) {
+        let observed = self.observations_of(pid, ev, now);
+        self.perceive_with(ev, observed);
+    }
+
+    /// Applies an event whose observations are computed: the projections from the event (spec 5.3 step 2), then
+    /// each observation carried to the queue (step 3). Neither depends on the other: the projections write where
+    /// an actor is and what it holds, and visibility reads what an actor is.
+    fn perceive_with(&mut self, ev: &nexus::Event, observed: Vec<Observation>) {
+        self.project_location(ev);
+        self.project_relationship(ev);
+        self.project_membership(ev);
+        self.project_capability(ev);
+        self.project_belief(ev);
+        self.project_goal(ev);
+        for obs in observed {
+            self.carry_observation(obs);
+        }
+    }
+
+    /// Who the actors are in the world's own words: for each world an actor of this kernel has an entity in, that
+    /// entity and the actor's id.
+    fn actor_bindings(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut bindings = BTreeMap::<String, BTreeMap<String, String>>::new();
+        for agent in self.agents.values() {
+            if let Some(entity) = &agent.world_entity {
+                bindings.entry(entity.instance_id.clone()).or_default().insert(agent.entity_id(), agent.agent_id.clone());
+            }
+        }
+        bindings
+    }
+
+    /// The event as the composition delivers it: as it was committed, with the actor ids of the entities it names
+    /// added under `agents` for the perception rules. Its payload, its parties and its visibility are its own.
+    fn nexus_view(&self, event: &nexus::Event, bindings: &BTreeMap<String, BTreeMap<String, String>>) -> nexus::Event {
+        let mut view = event.clone();
+        if let Some(actors) = bindings.get(&event.source) {
+            let fields = event.actor_fields(|entity| actors.get(entity).cloned());
+            if !fields.is_empty() {
+                let mut payload = view.payload.as_map().cloned().unwrap_or_default();
+                payload.insert("agents".into(), Value::Map(fields));
+                view.payload = Value::Map(payload);
+            }
+        }
+        view
+    }
+
+    /// Whether the observation queue has room for one more. A depth of 0 admits the kernel's own work one at a
+    /// time: nothing the kernel accepted is lost; what a host pours in is still refused at its bound.
+    fn queue_has_room(&self) -> bool {
+        self.observation_queue.len() < self.cfg.max_queue_depth.max(1)
+    }
+
+    /// Queues an observation the kernel itself made, for this tick's drain; when the queue has no room for it, or
+    /// older work already waits, it waits behind that work instead of being refused (spec 13: deferred work is
+    /// carried forward, nothing dropped). What a host pours in goes through `push_observation`, whose refusal is
+    /// the bound's (V-021).
+    pub(crate) fn carry_observation(&mut self, obs: Observation) {
+        if self.deferred_observations.is_empty() && self.queue_has_room() {
+            self.observation_queue.push_back(obs);
+        } else {
+            self.deferred_observations.push_back(obs);
+        }
+    }
+
+    /// How many more committed events the kernel may take from `source` now (spec 18: a hard limit on queue entries).
+    /// `None` at the limit: the read is refused, reported once per refusal as `observation.backlog` with the number
+    /// carried, and the events stay in the world's journal.
+    fn carry_room(&mut self, source: &str) -> Option<usize> {
+        let carried = self.deferred_events.len();
+        let room = self.cfg.max_carried_events.saturating_sub(carried);
+        if room == 0 {
+            self.record_event(source, event::OBSERVATION_BACKLOG, &carried.to_string(), "CARRIED_LIMIT");
+            return None;
+        }
+        Some(room)
+    }
+
+    /// Moves carried observations back into the queue, in order, as long as it has room.
+    fn admit_deferred(&mut self) {
+        while self.queue_has_room() {
+            let Some(obs) = self.deferred_observations.pop_front() else { break };
+            self.observation_queue.push_back(obs);
+        }
+    }
+
+    /// Writes an actor's location from the world's committed event: `individual.arrived`, which is what
+    /// `core:relocate_individual` commits (AUTH-005: the kernel updates its projections from provider events;
+    /// spec 15: an adapter keeps no copy of position). The individual is the payload's `individual` and the
+    /// place its `place`; only an actor that is the individual writes its location, the place as the world
+    /// names it (an actor with no world entity is its own entity, as for every projection). Who may see the
+    /// event is not asked: an actor's own whereabout is not information it may lack (5.3 applies events to
+    /// the projections in step 2 and sorts observations by visibility in step 3). An event that does not say
+    /// where writes nothing: nothing is guessed.
+    fn project_location(&mut self, ev: &nexus::Event) {
+        if ev.event_type != world::INDIVIDUAL_ARRIVED {
+            return;
+        }
+        let Some(individual) = ev.payload.get("individual").and_then(Value::as_str) else { return };
+        let Some(place) = ev.payload.get("place").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+        let written: Vec<String> = self.agents.iter().filter(|(_, a)| a.entity_id() == individual).map(|(id, _)| id.clone()).collect();
+        for id in written {
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.location = Some(place.to_string());
+            }
+            self.record_caused_event(&id, event::LOCATION_PROJECTED, place, "COMMITTED", vec![ev.event_id.clone()]);
+        }
+    }
+
+    /// Writes an actor's relationship summaries from the world's committed event. The event is the world's
+    /// `relationship.dimension_changed`: its parties are `subjects: [from, to]` and it carries `dimension` and
+    /// `value`. Only an actor that is `from`, and that may see the event, writes `<to>.<dimension>`; what
+    /// others feel about the actor, a stranger's relationship, and a concealed dealing (addendum A8) are not
+    /// its summary. Nothing is estimated: the value is the world's.
+    fn project_relationship(&mut self, ev: &nexus::Event) {
+        if ev.event_type != world::RELATIONSHIP_DIMENSION_CHANGED {
+            return;
+        }
+        let Some(dimension) = ev.payload.get("dimension").and_then(Value::as_str) else { return };
+        let Some(value) = ev.payload.get("value").and_then(Value::as_int) else { return };
+        let parties = subjects_of(ev);
+        let [from, to] = parties.as_slice() else { return };
+        // (actor, the key its summary is written under)
+        let written: Vec<(String, String)> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| a.entity_id() == *from && may_see(ev, id, a))
+            .map(|(id, _)| (id.clone(), format!("{to}.{dimension}")))
+            .collect();
+        for (id, key) in written {
+            if let Some(bs) = self.beliefs.get_mut(&id) {
+                bs.relationships.insert(key.clone(), value);
+            }
+            self.record_caused_event(&id, event::RELATIONSHIP_SUMMARIZED, &key, "COMMITTED", vec![ev.event_id.clone()]);
+        }
+    }
+
+    /// Writes an actor's memberships from the world's committed event: `membership.started` and
+    /// `membership.ended`, which are what `core:add_member` and `core:remove_member` commit (addendum A3,
+    /// A5.1: membership is the world's). The institution and the individual are the event's subjects, in that
+    /// order. Only an actor that is the individual, and that may see the event, takes up or lays down the
+    /// institution. Nothing is inferred: who else is a member is not the actor's projection.
+    fn project_membership(&mut self, ev: &nexus::Event) {
+        let joined = match ev.event_type.as_str() {
+            world::MEMBERSHIP_STARTED => true,
+            world::MEMBERSHIP_ENDED => false,
+            _ => return,
+        };
+        let parties = subjects_of(ev);
+        let [institution, individual] = parties.as_slice() else { return };
+        let written: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| a.entity_id() == *individual && may_see(ev, id, a))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in written {
+            if let Some(a) = self.agents.get_mut(&id) {
+                if joined {
+                    a.memberships.insert(institution.clone());
+                } else {
+                    a.memberships.remove(institution);
+                }
+            }
+            self.record_caused_event(&id, event::MEMBERSHIP_PROJECTED, institution, if joined { "STARTED" } else { "ENDED" }, vec![ev.event_id.clone()]);
+        }
+    }
+
+    /// Writes an actor's capabilities from the world's committed grants: `authority.granted` and
+    /// `authority.revoked`, which are what `core:grant_authority` and `core:revoke_authority` commit (addendum
+    /// A8: the capabilities that decide whether an action is allowed are the world's). The grant's subject is
+    /// the event's subject (for a revocation, which names the grant first, its last subject); the payload's
+    /// `action` is the capability. An `allow` adds it; a `deny`, and a revocation, remove it. The event must
+    /// say which action it is about: the kernel reads no grant record and does not guess. A grant to an
+    /// institution or an office is not the actor's; who inherits a grant is the world's rule (AN-A005).
+    fn project_capability(&mut self, ev: &nexus::Event) {
+        let subject = subject_of(ev);
+        let (subject, allowed, reason) = match ev.event_type.as_str() {
+            world::AUTHORITY_GRANTED => match ev.payload.get("effect").and_then(Value::as_str) {
+                Some("deny") => (subject, false, "DENY"),
+                _ => (subject, true, "ALLOW"),
+            },
+            world::AUTHORITY_REVOKED => (subjects_of(ev).pop().unwrap_or_default(), false, "REVOKED"),
+            _ => return,
+        };
+        let Some(action) = ev.payload.get("action").and_then(Value::as_str).map(str::to_string) else { return };
+        let written: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(id, a)| !subject.is_empty() && a.entity_id() == subject && may_see(ev, id, a))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in written {
+            if let Some(a) = self.agents.get_mut(&id) {
+                if allowed {
+                    a.capabilities.insert(action.clone());
+                } else {
+                    a.capabilities.remove(&action);
+                }
+            }
+            self.record_caused_event(&id, event::CAPABILITY_PROJECTED, &action, reason, vec![ev.event_id.clone()]);
+        }
+        // A grant to a registered collective is the scope it may delegate (A5.2: the world authority validates the
+        // issuer's rights). The grant's action is the scope.
+        if let Some(c) = self.collectives.get_mut(&subject) {
+            if allowed {
+                c.granted_scopes.insert(action.clone());
+            } else {
+                c.granted_scopes.remove(&action);
+            }
+            self.record_caused_event(&subject, event::CAPABILITY_PROJECTED, &action, reason, vec![ev.event_id.clone()]);
+        }
+    }
+
+    /// Writes an actor's belief from the world's committed record: `belief.updated`, which is what
+    /// `core:set_belief` commits (addendum A11: when the world owns a belief, the local projection is updated
+    /// from the committed record). The holder and what the belief is about are the subjects; the payload holds
+    /// `holder`, `subject`, `predicate`, `value` and `confidence`, and `sources` when the world says them. For
+    /// the actor that is the holder, and that may see the event, the belief is the world's: value, confidence,
+    /// sources (when given; else what the actor had), the tick, and not inferred. Nothing is estimated and
+    /// nothing is guessed: an event that does not say what the belief now is writes nothing, and another
+    /// holder's belief is not the actor's.
+    fn project_belief(&mut self, ev: &nexus::Event) {
+        // A batch (beliefs.updated) carries each committed belief under `beliefs`; each is projected as the single
+        // event's would be.
+        if ev.event_type == world::BELIEFS_UPDATED {
+            if let Some(entries) = ev.payload.get("beliefs").and_then(Value::as_list) {
+                for entry in entries {
+                    let mut payload = entry.as_map().cloned().unwrap_or_default();
+                    if let Some(h) = ev.payload.get("holder") {
+                        payload.insert("holder".into(), h.clone());
+                    }
+                    let one = nexus::Event { payload: Value::Map(payload), ..ev.clone() };
+                    self.project_one_belief(&one);
+                }
+            }
+            return;
+        }
+        if ev.event_type != world::BELIEF_UPDATED {
+            return;
+        }
+        self.project_one_belief(ev);
+    }
+
+    fn project_one_belief(&mut self, ev: &nexus::Event) {
+        let text = |k: &str| ev.payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let (holder, subject, predicate) = match (text("holder"), text("subject"), text("predicate")) {
+            (Some(h), Some(s), Some(p)) => (h, s, p),
+            _ => return,
+        };
+        let Some(value) = ev.payload.get("value").filter(|v| **v != Value::Null).cloned() else { return };
+        let Some(confidence) = ev.payload.get("confidence").and_then(Value::as_int) else { return };
+        let sources = ev.payload.get("sources").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<BTreeSet<_>>());
+        let (confidence, tick) = (confidence.clamp(0, 1000), ev.tick);
+        let fact_key = format!("{subject}.{predicate}");
+        let written: Vec<String> = self.agents.iter().filter(|(id, a)| a.entity_id() == holder && may_see(ev, id, a)).map(|(id, _)| id.clone()).collect();
+        for id in written {
+            let belief = Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources: sources.clone().unwrap_or_default(), updated_tick: tick, expiry_tick: None, inferred: false, evidence: Value::map([("event", ev.event_id.as_str().into())]) };
+            let changed = self.write_belief(&id, belief, sources.clone());
+            self.record_caused_event(&id, event::BELIEF_PROJECTED, &fact_key, if changed { "CHANGED" } else { "CONFIRMED" }, vec![ev.event_id.clone()]);
+        }
+    }
+
+    /// Writes one belief of `agent_id` as the world has it, and marks what rests on it: a changed value marks
+    /// the actor's plan for validation (spec 10.3), and any word from the world moves what the actor's utility
+    /// reads, so it is a decision event (spec 13). `sources`, when given, replace what the actor had; else they
+    /// are kept (a world whose event does not say them). Returns whether the value changed.
+    fn write_belief(&mut self, agent_id: &str, belief: Belief, sources: Option<BTreeSet<String>>) -> bool {
+        let fact_key = format!("{}.{}", belief.subject, belief.predicate);
+        let key = (belief.subject.clone(), belief.predicate.clone());
+        let mut changed = false;
+        if let Some(bs) = self.beliefs.get_mut(agent_id) {
+            match bs.beliefs.get_mut(&key) {
+                Some(b) => {
+                    changed = b.value != belief.value;
+                    b.value = belief.value;
+                    b.confidence = belief.confidence;
+                    if let Some(s) = sources {
+                        b.sources = s;
+                    }
+                    b.updated_tick = belief.updated_tick;
+                    b.inferred = false;
+                }
+                None => {
+                    bs.beliefs.insert(key, belief);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Some(plan) = self.plans.get_mut(agent_id) {
+                plan.notify_fact_changed(&fact_key);
+            }
+        }
+        if let Some(a) = self.agents.get_mut(agent_id) {
+            a.next_decision_tick = a.next_decision_tick.min(self.tick);
+        }
+        changed
+    }
+
+    /// Writes an actor's goal from the world's committed record (addendum A11: when the world owns a goal, the
+    /// local projection is updated from the committed record). The individual is the event's subject; the payload
+    /// holds `id`, `individual` and `name`. For the actor that is the individual, and that may see the event:
+    /// `goal.set` naming a goal the kernel has a definition for makes it the actor's current goal, from the
+    /// event's tick, with the plan marked for validation (spec 10.3) and the actor woken (spec 13). A name the
+    /// kernel has no definition for is not adopted, since it cannot plan a goal it has no definition for (spec
+    /// 9.2), and is logged as unknown. `goal.cancelled`, `goal.completed` and `goal.expired` for the actor's
+    /// current goal clear it, mark the plan for validation and wake the actor: the world's word is final for
+    /// whether the actor still pursues the goal. An end for a goal that is not the actor's current one, another
+    /// individual's goal, or one the actor may not see writes nothing.
+    fn project_goal(&mut self, ev: &nexus::Event) {
+        let status = if ev.event_type == world::GOAL_SET {
+            "SET"
+        } else if ev.event_type == world::GOAL_CANCELLED {
+            "CANCELLED"
+        } else if ev.event_type == world::GOAL_COMPLETED {
+            "COMPLETED"
+        } else if ev.event_type == world::GOAL_EXPIRED {
+            "EXPIRED"
+        } else {
+            return;
+        };
+        let text = |k: &str| ev.payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let (Some(individual), Some(name)) = (text("individual"), text("name")) else { return };
+        let Some((id, _)) = self.agents.iter().find(|(id, a)| a.entity_id() == individual && may_see(ev, id, a)) else { return };
+        let id = id.clone();
+        if status == "SET" {
+            // The kernel cannot plan a goal it has no definition for (spec 9.2), so it does not adopt the name: the
+            // world's record stands, and the actor's does not move.
+            if !self.goals.iter().any(|g| g.id == name) {
+                self.record_caused_event(&id, event::GOAL_UNKNOWN, &name, status, vec![ev.event_id.clone()]);
+                return;
+            }
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.current_goal = Some(name.clone());
+                a.goal_since_tick = ev.tick;
+                // Set afresh by the world: pursue-able again by the actor's own choice.
+                a.ended_goals.remove(&name);
+            }
+        } else {
+            // Ended by the world's word, current or not: the actor's own selection does not choose it again until
+            // the world sets it (NEXUS 7).
+            let is_current = self.agents.get(&id).and_then(|a| a.current_goal.as_deref()) == Some(name.as_str());
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.ended_goals.insert(name.clone());
+                if is_current {
+                    a.current_goal = None;
+                }
+            }
+            if !is_current {
+                self.record_caused_event(&id, event::GOAL_PROJECTED, &name, status, vec![ev.event_id.clone()]);
+                return;
+            }
+        }
+        // Marked for validation (spec 10.3): replanned at the next decision. A word from the world about the goal
+        // is a decision event (spec 13): an agent that decides only now and then is woken.
+        if let Some(plan) = self.plans.get_mut(&id) {
+            plan.valid = false;
+        }
+        if let Some(a) = self.agents.get_mut(&id) {
+            a.next_decision_tick = a.next_decision_tick.min(self.tick);
+        }
+        self.record_caused_event(&id, event::GOAL_PROJECTED, &name, status, vec![ev.event_id.clone()]);
+    }
+
+    /// Takes up where the world holds each of `agent_ids`: an actor with a world entity and no location of its
+    /// own asks the world its entity names (its `instance_id`) for the record's `place_id`, as
+    /// `SharedQuery::EntityAttr` (spec 6.3: a snapshot is taken up beside the stream; AUTH-005; spec 15: the
+    /// adapter keeps no copy of position). Done when a world is registered, when an actor is created while its
+    /// world is, and on a restore with it present. A location the actor already has is kept: the world said
+    /// nothing about a change, and an arrival will. An actor with no world entity is not asked (AN-V042).
+    /// Nothing is logged: this is where the stream starts, not a change the stream carries.
+    fn take_up_location(&mut self, agent_ids: Vec<String>) {
+        for agent_id in agent_ids {
+            let Some((pid, entity)) = self
+                .agents
+                .get(&agent_id)
+                .filter(|a| a.location.is_none() && a.world_entity.is_some())
+                .map(|a| (a.world_entity.as_ref().map(|r| r.instance_id.clone()).unwrap_or_default(), a.entity_id()))
+            else {
+                continue;
+            };
+            let Ok(answer) = self
+                .providers
+                .get(&pid)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {pid}")))
+                .and_then(|p| p.query(&nexus::SharedQuery::EntityAttr { entity_id: entity, key: world::PLACE_ATTR.to_string() }.to_value()))
+            else {
+                continue;
+            };
+            let items = match answer {
+                Value::Null => Vec::new(),
+                Value::List(items) => items,
+                item => vec![item],
+            };
+            let Some(place) = items.first().and_then(|i| i.get("value")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            if let Some(a) = self.agents.get_mut(&agent_id) {
+                a.location = Some(place);
+            }
+        }
+    }
+
+    /// Takes up the beliefs the world holds for each of `agent_ids`, from its answer to `SharedQuery::Beliefs`
+    /// (spec 6.3: a snapshot is taken up beside the event stream; addendum A11). Done when a world that owns
+    /// beliefs is registered, when an actor is created while one is registered, and on a restore with one
+    /// present. The world scopes its answer to the holder's belief policy: where the kernel's observer may not
+    /// read it, it is empty and nothing is written. A belief the actor holds that the world does not list stays:
+    /// the world said nothing about it. Nothing is put to the world, and nothing is logged: this is where the
+    /// stream starts, not a change the stream carries.
+    fn take_up_beliefs(&mut self, provider_id: &str, agent_ids: Vec<String>) {
+        if self.beliefs_provider() != Some(provider_id) {
+            return;
+        }
+        for agent_id in agent_ids {
+            let Some(entity) = self.agents.get(&agent_id).filter(|a| a.world_entity.is_some()).map(AgentRecord::entity_id) else { continue };
+            let Ok(answer) = self
+                .providers
+                .get(provider_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))
+                .and_then(|p| p.query(&nexus::SharedQuery::Beliefs { holder: entity, subject: None }.to_value()))
+            else {
+                continue;
+            };
+            let items = match answer {
+                Value::Null => Vec::new(),
+                Value::List(items) => items,
+                item => vec![item],
+            };
+            for item in items {
+                let text = |k: &str| item.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+                let (Some(subject), Some(predicate), Some(value), Some(confidence)) = (text("subject"), text("predicate"), item.get("value").cloned().filter(|v| *v != Value::Null), item.get("confidence").and_then(Value::as_int)) else { continue };
+                let sources: BTreeSet<String> = item.get("sources").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let evidence = item.get("id").and_then(Value::as_str).map(|id| Value::map([("record", id.into())])).unwrap_or(Value::Null);
+                self.write_belief(
+                    &agent_id,
+                    Belief { subject, predicate, value, confidence: confidence.clamp(0, 1000), sources: sources.clone(), updated_tick: self.tick, expiry_tick: None, inferred: false, evidence },
+                    Some(sources),
+                );
+            }
+        }
+    }
+
+    /// Takes up the goal the world holds for each of `agent_ids`, from its answer to `SharedQuery::Goals` (spec
+    /// 6.3: a snapshot is taken up beside the event stream; addendum A11). Done when a world that owns goals is
+    /// registered, when an actor is created while one is registered, and on a restore with one present. The first
+    /// goal the world lists as active, among those the kernel has a definition for, becomes the actor's current
+    /// goal when it has none (it cannot plan a goal it has no definition for, spec 9.2); a goal the actor already
+    /// holds is kept. Where the kernel's observer may not read the answer, it is empty and nothing is written.
+    /// Nothing is put to the world, and nothing is logged: this is where the stream starts, not a change the
+    /// stream carries.
+    fn take_up_goals(&mut self, provider_id: &str, agent_ids: Vec<String>) {
+        if self.goals_provider() != Some(provider_id) {
+            return;
+        }
+        for agent_id in agent_ids {
+            if self.agents.get(&agent_id).map_or(true, |a| a.world_entity.is_none() || a.current_goal.is_some()) {
+                continue;
+            }
+            let entity = self.agents[&agent_id].entity_id();
+            let Ok(answer) = self
+                .providers
+                .get(provider_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))
+                .and_then(|p| p.query(&nexus::SharedQuery::Goals { holder: entity, name: None }.to_value()))
+            else {
+                continue;
+            };
+            let items = match answer {
+                Value::Null => Vec::new(),
+                Value::List(items) => items,
+                item => vec![item],
+            };
+            let active = || items.iter().filter(|i| i.get("status").and_then(Value::as_str) == Some("active")).filter_map(|i| i.get("name").and_then(Value::as_str));
+            let Some(name) = active().find(|n| self.goals.iter().any(|g| &g.id == *n)).map(str::to_string) else { continue };
+            if let Some(a) = self.agents.get_mut(&agent_id) {
+                a.current_goal = Some(name);
+                a.goal_since_tick = self.tick;
+            }
+        }
+    }
+
+    /// What every request of the world has in common: observation mode issues nothing (V-003), the actor
+    /// (`agent_id`, when the request is an actor's) must exist, and so must the provider.
+    fn asking(&self, provider_id: &str, agent_id: Option<&str>, command_id: &str, what: &str) -> Result<()> {
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode issues no {what} for {command_id}")));
+        }
+        if let Some(agent_id) = agent_id {
+            self.agent(agent_id)?;
+        }
+        if !self.providers.contains_key(provider_id) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")));
+        }
+        Ok(())
+    }
+
+    fn ask_provider(&mut self, provider_id: &str) -> Result<&mut (dyn WorldProvider + 'static)> {
+        self.providers.get_mut(provider_id).map(|b| b.as_mut()).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))
+    }
+
+    /// Asks the world to set one dimension of the actor's relationship to `to` (addendum A8: the world owns
+    /// relationships, so the kernel submits a permitted update instead of mutating its copy). The summary
+    /// changes only when the world commits the change and the actor perceives it. Observation mode issues
+    /// nothing (V-003).
+    pub fn request_relationship_update(&mut self, provider_id: &str, agent_id: &str, to: &str, dimension: &str, value: i64, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "relationship update")?;
+        let from = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(
+            command_id,
+            world::SET_DIMENSION,
+            &Value::map([("from", from.as_str().into()), ("to", to.into()), ("dimension", dimension.into()), ("value", value.into())]),
+        )
+    }
+
+    /// Asks the world to make the actor a member of `institution` (addendum A3, A5.1: membership is the world's,
+    /// so the kernel submits the world's own `core:add_member`). The projection changes only when the world
+    /// commits the change and the actor perceives it. Observation mode issues nothing (V-003).
+    pub fn request_membership(&mut self, provider_id: &str, agent_id: &str, institution: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "membership request")?;
+        let individual = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(command_id, world::ADD_MEMBER, &Value::map([("institution", institution.into()), ("individual", individual.into())]))
+    }
+
+    /// Asks the world to end the actor's membership of `institution` (`core:remove_member`), as
+    /// `request_membership` asks for it to start.
+    pub fn request_membership_end(&mut self, provider_id: &str, agent_id: &str, institution: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "membership request")?;
+        let individual = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(command_id, world::REMOVE_MEMBER, &Value::map([("institution", institution.into()), ("individual", individual.into())]))
+    }
+
+    /// Asks the world to let the actor do `action` (addendum A8: the capabilities that decide whether an action
+    /// is allowed are the world's, so the kernel submits the world's own `core:grant_authority`: an `allow` to
+    /// the actor's world entity). The projection changes only when the world commits the grant and the actor
+    /// perceives it. Observation mode issues nothing (V-003).
+    pub fn request_capability_grant(&mut self, provider_id: &str, agent_id: &str, action: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "capability grant")?;
+        let subject = self.agent(agent_id)?.entity_id();
+        self.ask_provider(provider_id)?.submit(command_id, world::GRANT_AUTHORITY, &Value::map([("subject", subject.into()), ("action", action.into()), ("effect", "allow".into())]))
+    }
+
+    /// Asks the world to end a grant, by the id the world gave it (`core:revoke_authority`). The grant is the
+    /// world's record: the kernel names it and holds nothing of it.
+    pub fn request_capability_revoke(&mut self, provider_id: &str, grant: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, None, command_id, "capability revocation")?;
+        self.ask_provider(provider_id)?.submit(command_id, world::REVOKE_AUTHORITY, &Value::map([("grant", grant.into())]))
+    }
+
+    /// The world that owns persistent beliefs, when there is one: the first registered provider, in id order,
+    /// whose descriptor declares `nexus::ownership::family::BELIEFS` (NEXUS §7). `None` when the kernel runs
+    /// alone or beside a world of another kind: its own belief store is then the record (addendum A3).
+    fn beliefs_provider(&self) -> Option<&str> {
+        self.providers.iter().find(|(_, p)| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS)).map(|(id, _)| id.as_str())
+    }
+
+    /// Asks the world to record what the actor believes (NEXUS §7: persistent beliefs are the world's in the
+    /// integrated profile, so the kernel submits the world's own `core:set_belief` instead of keeping the only
+    /// copy; addendum A3, A11). `holder` is the actor's world entity and `proposition` is `{subject, predicate,
+    /// value}`; `source` and `channel` say where the actor learned it. The kernel's own store does not change: it
+    /// is rewritten when the world commits `belief.updated` and the actor perceives it. Observation mode issues
+    /// nothing (V-003).
+    pub fn request_belief_update(&mut self, provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "belief update")?;
+        let params = self.belief_parameters(agent_id, subject, predicate, value, confidence, source, channel)?;
+        self.ask_provider(provider_id)?.submit(command_id, world::SET_BELIEF, &params)
+    }
+
+    /// What a belief put carries: the holder (the actor's world entity), the proposition, the confidence and where
+    /// the actor learned it. Shared by the own-provider path and the composition path.
+    fn belief_parameters(&self, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str) -> Result<Value> {
+        let holder = self.agent(agent_id)?.entity_id();
+        Ok(Value::map([
+            ("holder", holder.as_str().into()),
+            ("proposition", Value::map([("subject", subject.into()), ("predicate", predicate.into()), ("value", value)])),
+            ("confidence", confidence.clamp(0, 1000).into()),
+            ("source", source.into()),
+            ("channel", channel.into()),
+        ]))
+    }
+
+    /// The intent a belief put becomes in the composition profile: submitted by the composition at B3 in the
+    /// kernel's name, under the actor, with the id a replay would resubmit (NEXUS §9).
+    fn offered_intent(&self, agent_id: &str, action_type: &str, parameters: Value, operation_id: &str) -> nexus::Intent {
+        nexus::Intent {
+            operation_id: operation_id.into(),
+            issuer_id: format!("animus:{}", self.cfg.instance_id),
+            actor_ref: Some(agent_id.into()),
+            action_type: action_type.into(),
+            schema_version: 1,
+            effective_tick: None,
+            expected_revisions: Default::default(),
+            execution_epoch: None,
+            parameters,
+        }
+    }
+
+    /// Whether the world the composition handed the kernel at B2 declares `family` (NEXUS §7): in the composition
+    /// profile that is how the kernel knows the world owns beliefs or goals.
+    fn contract_world_owns(&self, family: &str) -> bool {
+        self.contract_families.contains(family)
+    }
+
+    /// Records the world's answer to a put the kernel made through the composition, by the put's id.
+    fn remember_offer_receipt(&mut self, receipt: nexus::Receipt) {
+        let id = receipt.operation_id.clone();
+        let Some((agent, goal)) = self.offered_ids.remove(&id) else { return };
+        if id.contains(":belief:") || id.contains(":beliefs:") {
+            self.belief_receipt_order.push_back(id.clone());
+            while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
+                if let Some(old) = self.belief_receipt_order.pop_front() {
+                    self.belief_receipts.remove(&old);
+                }
+            }
+            self.belief_receipts.insert(id, receipt);
+        } else {
+            self.record_event(&agent, event::GOAL_PUT, goal.as_deref().unwrap_or(""), receipt.status.as_str());
+            self.goal_receipt_order.push_back(id.clone());
+            while self.goal_receipt_order.len() > MAX_GOAL_RECEIPTS {
+                if let Some(old) = self.goal_receipt_order.pop_front() {
+                    self.goal_receipts.remove(&old);
+                }
+            }
+            self.goal_receipts.insert(id, receipt);
+        }
+    }
+
+    /// The world that owns persistent goals, when there is one: the first registered provider, in id order, whose
+    /// descriptor declares `nexus::ownership::family::GOALS` (NEXUS §7). `None` when the kernel runs alone or beside
+    /// a world of another kind: its own goal record is then the record (addendum A3).
+    fn goals_provider(&self) -> Option<&str> {
+        self.providers.iter().find(|(_, p)| p.describe().authority_scopes.iter().any(|s| s == nexus::ownership::family::GOALS)).map(|(id, _)| id.as_str())
+    }
+
+    /// Asks the world to record what the actor pursues (NEXUS §7: persistent goals are the world's in the
+    /// integrated profile, so the kernel submits the world's own `core:set_goal` instead of keeping the only
+    /// copy; addendum A3, A11). `Some(name)` sets the goal for the actor's world entity; `None` cancels the
+    /// actor's current goal by name, and with no current goal there is nothing to cancel: refused locally, nothing
+    /// sent. The kernel's own record does not change: it is rewritten when the world commits `goal.set` or
+    /// `goal.cancelled` and the actor perceives it. Observation mode issues nothing (V-003).
+    pub fn request_goal_update(&mut self, provider_id: &str, agent_id: &str, goal: Option<&str>, command_id: &str) -> Result<nexus::Receipt> {
+        self.asking(provider_id, Some(agent_id), command_id, "goal update")?;
+        let params = self.goal_parameters(agent_id, goal, command_id)?;
+        self.ask_provider(provider_id)?.submit(command_id, world::SET_GOAL, &params)
+    }
+
+    /// What a goal put carries: the actor's world entity, the goal, and `cancelled` for one the actor leaves.
+    fn goal_parameters(&self, agent_id: &str, goal: Option<&str>, command_id: &str) -> Result<Value> {
+        let individual = self.agent(agent_id)?.entity_id();
+        Ok(match goal {
+            Some(name) => Value::map([("individual", individual.as_str().into()), ("name", name.into())]),
+            None => match self.agent(agent_id)?.current_goal.as_deref() {
+                Some(name) => Value::map([("individual", individual.as_str().into()), ("name", name.into()), ("status", "cancelled".into())]),
+                None => return Err(NexusError::new(ErrorCode::InvalidTransition, format!("agent {agent_id} has no goal to cancel for {command_id}"))),
+            },
+        })
+    }
+
+    /// Puts a goal the actor now pursues (`set`), or one it leaves (`cancel`), to the world that owns goals, as
+    /// the actor's own `core:set_goal` under the id a replay would resubmit (NEXUS §9), and records the world's
+    /// answer and logs it (`goal.put`, with the receipt's code). An actor with no world entity has no goals in
+    /// the world; a put already made this tick is not made again; in observation mode nothing is issued (V-003).
+    /// A refused or failed request leaves the local goal as it is.
+    fn offer_goal(&mut self, provider_id: &str, agent_id: &str, set: bool, name: &str, tick: Tick) {
+        if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
+            return;
+        }
+        let verb = if set { "set" } else { "cancel" };
+        let command_id = format!("{}:goal:{}:{}:{}:{}", self.cfg.instance_id, agent_id, name, verb, tick);
+        if self.goal_receipts.contains_key(&command_id) || self.offered_ids.contains_key(&command_id) {
+            return;
+        }
+        // In the composition profile the put is an intent the composition submits at B3 (NEXUS §11).
+        if provider_id == CONTRACT_WORLD {
+            if let Ok(parameters) = self.goal_parameters(agent_id, if set { Some(name) } else { None }, &command_id) {
+                self.offered.push(self.offered_intent(agent_id, world::SET_GOAL, parameters, &command_id));
+                self.offered_ids.insert(command_id.clone(), (agent_id.to_string(), Some(if set { name.to_string() } else { format!("{name} (cancelled)") })));
+            }
+            return;
+        }
+        let receipt = match self.request_goal_update(provider_id, agent_id, if set { Some(name) } else { None }, &command_id) {
+            Ok(r) => r,
+            Err(e) => nexus::Receipt::rejected(&command_id, &e),
+        };
+        self.record_event(agent_id, event::GOAL_PUT, name, receipt.status.as_str());
+        self.goal_receipt_order.push_back(command_id.clone());
+        while self.goal_receipt_order.len() > MAX_GOAL_RECEIPTS {
+            if let Some(old) = self.goal_receipt_order.pop_front() {
+                self.goal_receipts.remove(&old);
+            }
+        }
+        self.goal_receipts.insert(command_id, receipt);
+    }
+
+    /// Puts a belief the actor has just formed or confirmed to the world that owns beliefs, as the actor's own
+    /// `core:set_belief` under the id a replay would resubmit (NEXUS §9), and records the world's answer. An
+    /// actor with no world entity has no beliefs in the world; a belief already put this tick is not put again;
+    /// in observation mode nothing is issued (V-003). A refused or failed request leaves the local belief as it is.
+    fn offer_belief(&mut self, _provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, tick: Tick) {
+        if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
+            return;
+        }
+        let command_id = format!("{}:belief:{}:{}:{}:{}", self.cfg.instance_id, agent_id, subject, predicate, tick);
+        if self.belief_receipts.contains_key(&command_id) || self.belief_offer_ids.contains(&command_id) {
+            return;
+        }
+        // Held until the end of the step, then put with the actor's other beliefs of this step: one as
+        // `core:set_belief`, several as one `core:set_beliefs` (NEXUS 16). In the composition profile the put is
+        // an intent the composition submits at B3; the world's answer comes back through `apply_outcome`.
+        if let Ok(parameters) = self.belief_parameters(agent_id, subject, predicate, value, confidence, source, channel) {
+            self.belief_offer_ids.insert(command_id.clone());
+            self.belief_offers.entry(agent_id.to_string()).or_default().push((command_id, parameters));
+        }
+    }
+
+    /// Puts the beliefs each actor offered during this step: one belief goes as `core:set_belief` under its own
+    /// id; several go as one `core:set_beliefs` for the holder under `<instance>:beliefs:<agent>:<tick>`. The
+    /// world's receipt is recorded under the id it answers (NEXUS §9).
+    fn flush_belief_offers(&mut self, provider_id: &str, tick: Tick) {
+        let offers = std::mem::take(&mut self.belief_offers);
+        self.belief_offer_ids.clear();
+        for (agent_id, entries) in offers {
+            let (command_id, action, params) = match entries.len() {
+                1 => {
+                    let (id, params) = entries.into_iter().next().expect("one entry");
+                    (id, world::SET_BELIEF, params)
+                }
+                _ => {
+                    let beliefs = entries.iter().map(|(_, p)| {
+                        let mut m = p.as_map().cloned().unwrap_or_default();
+                        m.remove("holder");
+                        Value::Map(m)
+                    }).collect();
+                    let holder = self.agent(&agent_id).map(|a| a.entity_id()).unwrap_or_default();
+                    (format!("{}:beliefs:{}:{}", self.cfg.instance_id, agent_id, tick), world::SET_BELIEFS, Value::map([("holder", holder.into()), ("beliefs", Value::List(beliefs))]))
+                }
+            };
+            if provider_id == CONTRACT_WORLD {
+                self.offered.push(self.offered_intent(&agent_id, action, params, &command_id));
+                self.offered_ids.insert(command_id, (agent_id, None));
+                continue;
+            }
+            let receipt = match self.ask_provider(provider_id).and_then(|p| p.submit(&command_id, action, &params)) {
+                Ok(r) => r,
+                Err(e) => nexus::Receipt::rejected(&command_id, &e),
+            };
+            self.belief_receipt_order.push_back(command_id.clone());
+            while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
+                if let Some(old) = self.belief_receipt_order.pop_front() {
+                    self.belief_receipts.remove(&old);
+                }
+            }
+            self.belief_receipts.insert(command_id, receipt);
+        }
+    }
+
+    /// Resynchronizes the scope of provider `pid` after a gap in its event stream (spec 6.3: "On a gap, suspend
+    /// operations that depend on affected facts and request a replacement snapshot"; spec 18: "Provider event gap
+    /// | Resynchronize the affected scope"). Pre-gap events from `pid` still carried in `deferred_events` are
+    /// drained first (leaving other providers' carried events untouched, V-017) and perceived through the same
+    /// `nexus_view` that `perceive_deferred` applies on the composition path; a detected gap also hands the events
+    /// committed contiguously before it as `before`, and they are perceived as any others; a history the provider
+    /// says is gone (`HISTORY_GAP`, NEXUS §10, §20) hands none. The caller has set the cursor to `new_cursor` under
+    /// its own key; on the composition path the snapshot is the world's facts at its frontier and `pid` its instance
+    /// id, the name its events are perceived under. The snapshot's cursor is where the stream resumes, strictly
+    /// after it (the events after the gap in the same page are not perceived: the snapshot is the state they led
+    /// to). Each fact of the snapshot reaches, as an observation named after the snapshot, the actors that hold a
+    /// belief or a pending observation from the gapped provider about it (what it confirms stands, what it
+    /// contradicts is replaced — and a contradicted pending observation is removed before it is believed — a stale
+    /// belief, refreshed; spec 18) and teaches nobody else (V-005); a fact with arguments names no belief and is not
+    /// applied. The place the snapshot holds for an actor's individual is that actor's location, as the record's
+    /// is at a registration (AUTH-005). What the lost events changed cannot be known, so every plan resting on a
+    /// belief or pending observation whose source is the gapped provider is suspended and its actor wakes, as a
+    /// changed fact does today (spec 10.3, 13); a plan resting on nothing of that provider's stands (V-017: the
+    /// unaffected goes on). One kernel event records the resynchronization with the old and the new cursor (spec 19).
+    fn resynchronize(&mut self, pid: &str, old_cursor: u64, new_cursor: u64, before: &[nexus::Event], snap: &WorldSnapshot, now: Tick) {
+        // Pre-gap events from `pid` still carried in `deferred_events` belong to the stream before this gap:
+        // perceive them now (applying `nexus_view` on composition events, matching `perceive_deferred`) so their
+        // facts are reconciled with the snapshot and cannot replay stale pre-gap values on a later tick, leaving
+        // other providers' carried events untouched (V-017).
+        if !self.deferred_events.is_empty() {
+            let mut kept = VecDeque::with_capacity(self.deferred_events.len());
+            let mut pre_gap = Vec::new();
+            for d in self.deferred_events.drain(..) {
+                if d.source.as_deref().unwrap_or(&d.event.source) == pid {
+                    pre_gap.push(d);
+                } else {
+                    kept.push_back(d);
+                }
+            }
+            self.deferred_events = kept;
+            let mut bindings: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
+            for d in &pre_gap {
+                let composition = d.source.is_none();
+                if composition && bindings.is_none() {
+                    bindings = Some(self.actor_bindings());
+                }
+                let view = composition.then(|| self.nexus_view(&d.event, bindings.as_ref().expect("built above")));
+                let ev = view.as_ref().unwrap_or(&d.event);
+                self.perceive_event(pid, ev, now);
+            }
+        }
+        for ev in before {
+            self.perceive_event(pid, ev, now);
+        }
+        // The snapshot's word goes only to an actor this world told of the fact before — through a stored belief or
+        // a pending observation in `observation_queue` / `deferred_observations` whose source is the world, its
+        // snapshot or a query to it: the world's facts reach an actor through what it may perceive (spec 8; V-005),
+        // and a gap does not widen that. An actor that believes the same thing from elsewhere is told nothing.
+        for fact in &snap.facts {
+            if fact.arguments.is_empty() {
+                let key = (fact.subject.clone(), fact.predicate.clone());
+                let mut holders: BTreeSet<String> = self
+                    .beliefs
+                    .iter()
+                    .filter(|(_, bs)| bs.beliefs.get(&key).is_some_and(|b| belief_from_provider(b, pid)))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for obs in self.observation_queue.iter().chain(self.deferred_observations.iter()) {
+                    if obs.subject == fact.subject && obs.predicate == fact.predicate && source_matches_provider(&obs.source, pid) {
+                        holders.insert(obs.recipient.clone());
+                    }
+                }
+                // A queued observation from `pid` that the snapshot contradicts is removed before it is believed
+                // (never written to the belief store, episodes or a beliefs-owning world).
+                let contradicted = |obs: &Observation| {
+                    obs.subject == fact.subject
+                        && obs.predicate == fact.predicate
+                        && obs.value != fact.value
+                        && source_matches_provider(&obs.source, pid)
+                };
+                self.observation_queue.retain(|obs| !contradicted(obs));
+                self.deferred_observations.retain(|obs| !contradicted(obs));
+                for recipient in holders {
+                    self.carry_observation(Observation {
+                        recipient,
+                        subject: fact.subject.clone(),
+                        predicate: fact.predicate.clone(),
+                        value: fact.value.clone(),
+                        tick: now,
+                        source: format!("snapshot:{pid}"),
+                        confidence: 1000,
+                        expiry_tick: None,
+                        evidence: Value::map([("revision", snap.revision.as_str().into()), ("authority", fact.authority.as_str().into())]),
+                    });
+                }
+            }
+            if fact.predicate == world::PLACE_ATTR {
+                if let Some(place) = fact.value.as_str().filter(|s| !s.is_empty()) {
+                    for a in self.agents.values_mut().filter(|a| a.entity_id() == fact.subject) {
+                        a.location = Some(place.to_string());
+                    }
+                }
+            }
+        }
+        let mut woken: Vec<String> = Vec::new();
+        for (agent_id, plan) in self.plans.iter_mut() {
+            let rests_on_provider = plan.dependencies.iter().any(|key| {
+                let Some((s, p)) = crate::content::split_fact(key) else { return false };
+                let in_beliefs = self
+                    .beliefs
+                    .get(agent_id)
+                    .and_then(|bs| bs.beliefs.get(&(s.to_string(), p.to_string())))
+                    .is_some_and(|b| belief_from_provider(b, pid));
+                let in_pending = self.observation_queue.iter().chain(self.deferred_observations.iter()).any(|obs| {
+                    obs.recipient == *agent_id && obs.subject == s && obs.predicate == p && source_matches_provider(&obs.source, pid)
+                });
+                in_beliefs || in_pending
+            });
+            if rests_on_provider {
+                plan.valid = false;
+                woken.push(agent_id.clone());
+            }
+        }
+        // The operations that depend on affected facts are suspended (spec 6.3): an intent of a woken actor that is still
+        // the kernel's own (dispatched and not yet handed to an executor) is cancelled, its reservations released, and
+        // the actor plans again from the reconciled beliefs; one an executor already has is the executor's, and its
+        // owner validates it at commit (spec 11.3).
+        let suspended: Vec<String> = self.intents.values().filter(|i| i.status == IntentStatus::Dispatched && woken.contains(&i.agent_id) && !negotiation::is_message(&i.action_type)).map(|i| i.intent_id.clone()).collect();
+        for id in suspended {
+            let agent = self.intents[&id].agent_id.clone();
+            let _ = self.apply_outcome_unchecked(ActionOutcome { intent_id: id.clone(), outcome_id: format!("{id}:resynchronized"), status: IntentStatus::Cancelled, completion_tick: now, effects: Value::Null, event_refs: vec![], reason_code: ErrorCode::HistoryGap.as_str().into() });
+            self.record_event(&agent, event::INTENT_CANCELLED, &id, ErrorCode::HistoryGap.as_str());
+        }
+        for id in woken {
+            if let Some(a) = self.agents.get_mut(&id) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+        }
+        self.record_event(pid, event::PROVIDER_RESYNCHRONIZED, &format!("{old_cursor}->{new_cursor}"), ErrorCode::HistoryGap.as_str());
+        self.resync_count += 1;
+    }
+
+    /// Resynchronizes from a world behind the NEXUS contract at `frontier`: its facts there, as the kernel's observer
+    /// may read them, are the replacement snapshot (spec 6.3), `resynchronize` drains and reconciles only this
+    /// world's carried `deferred_events` while leaving other providers' carried events untouched (V-017), and the
+    /// journal is read on from the frontier's cursor.
+    fn resynchronize_with(&mut self, world: &dyn nexus::Provider, observer: &nexus::Observer, frontier: &nexus::Frontier, tick: Tick) -> Result<()> {
+        let page = world.query_at(Some(frontier), &nexus::SharedQuery::Facts { subject: None, predicate: None }.to_value(), observer)?;
+        let snapshot = WorldSnapshot {
+            revision: frontier.revision.0.clone(),
+            cursor: frontier.cursor,
+            watermark: frontier.tick,
+            facts: page.items.iter().filter_map(|i| nexus::Fact::from_value(i).ok()).collect(),
+        };
+        let source = world.describe().instance_id;
+        let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
+        self.provider_cursors.insert("nexus".into(), snapshot.cursor);
+        self.resynchronize(&source, cursor, snapshot.cursor, &[], &snapshot, tick);
+        Ok(())
+    }
+
+    /// Contracts actors into one aggregate cohort (spec 12.2: "When aggregation removes individual detail, preserve
+    /// identities and committed obligations in a ledger ... Conserve declared quantities during expansion and
+    /// contraction"; addendum A10). `holdings` gives, for each member, the declared quantities the cohort conserves
+    /// (the host's or the world's figures: the kernel holds no inventory of its own). The ledger keeps each member's
+    /// identity, the assignments it is committed to, the policy, and for each `protected` member its quantities and
+    /// its needs, preferences and location; each member moves to the `Aggregate` profile under a new lease held by
+    /// `executor`, with one `fidelity.changed` event (reason `contracted`).
+    ///
+    /// Refused with nothing changed: an existing cohort id, no members, an unknown actor, one already aggregate or in
+    /// another cohort, one pinned or inside its minimum residence, one with an open intent (A10: "Do not force
+    /// aggregation of an unconvertible action"), or totals that do not fit (BA-CAR-001 AN-10.T1, AN-10.T2).
+    pub fn contract_cohort(&mut self, cohort_id: &str, holdings: &BTreeMap<String, BTreeMap<String, i64>>, policy: AggregationPolicy, protected: BTreeSet<String>, executor: &str) -> Result<()> {
+        let refuse = |why: String| Err(NexusError::new(ErrorCode::PreconditionFailed, format!("cohort {cohort_id}: {why}")));
+        if self.fidelity.cohorts.contains_key(cohort_id) {
+            return refuse("already exists".into());
+        }
+        if holdings.is_empty() {
+            return refuse("has no members".into());
+        }
+        if let Some(p) = protected.iter().find(|p| !holdings.contains_key(*p)) {
+            return refuse(format!("{p} is protected and not a member"));
+        }
+        let now = self.tick;
+        let mut members = Vec::new();
+        let mut attributes = BTreeMap::new();
+        for (id, quantities) in holdings {
+            let a = self.agent(id)?;
+            if a.fidelity == FidelityProfile::Aggregate || self.fidelity.cohorts.values().any(|c| c.member_ids.contains(id)) {
+                return refuse(format!("{id} is already aggregate"));
+            }
+            if a.fidelity_pinned || now - a.fidelity_since_tick < self.fidelity.min_residence_ticks {
+                return refuse(format!("{id} may not change profile now"));
+            }
+            if self.open_intents_of(id) > 0 {
+                return refuse(format!("{id} has an action under way"));
+            }
+            let obligations: Vec<String> = self.assignments.values().filter(|x| &x.recipient_id == id && x.status == AssignmentStatus::Active).map(|x| x.assignment_id.clone()).collect();
+            if protected.contains(id) {
+                let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+                attributes.insert(
+                    id.clone(),
+                    BTreeMap::from([
+                        ("needs".to_string(), ints(&a.needs)),
+                        ("preferences".to_string(), ints(&a.preferences)),
+                        ("location".to_string(), a.location.as_deref().map_or(Value::Null, Value::from)),
+                    ]),
+                );
+            }
+            members.push((id.clone(), quantities.clone(), obligations));
+        }
+        let mut cohort = AggregateCohort::contract_with_protected(cohort_id, &members, policy, protected, attributes)?;
+        cohort.check().map_err(|e| NexusError::new(ErrorCode::InvalidSchema, e))?;
+        // What a revert gives back if the conversion fails (spec 12.2): each member's profile and executor now.
+        for id in holdings.keys() {
+            let executor = self.fidelity.leases.current(id).map_or_else(|| crate::life::DEFAULT_EXECUTOR.to_string(), |l| l.holder.clone());
+            cohort.previous.insert(id.clone(), (self.agents[id].fidelity, executor));
+        }
+        for id in holdings.keys() {
+            let agent = self.agents.get_mut(id).expect("checked above");
+            self.fidelity.transition(agent, FidelityProfile::Aggregate, executor, now, 0, None, Vec::new(), false)?;
+            self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "contracted");
+        }
+        self.fidelity.cohorts.insert(cohort_id.into(), cohort);
+        Ok(())
+    }
+
+    /// Expands a cohort back into its members (spec 12.2: "Use a seeded allocation rule for reproducible
+    /// reconstruction"): each member gets its quantities as the cohort's policy gives them back (exactly, or a seeded
+    /// share of what is not protected under `StatisticalRedistribution`) and its obligations, returns to the
+    /// `Individual` profile under a new lease held by `executor` with one `fidelity.changed` event (reason
+    /// `expanded`), and the ledger is closed. The allocations are returned, by member, for the world or host that
+    /// holds the quantities. Refused with nothing changed: an unknown cohort, a member pinned or inside its minimum
+    /// residence, or a ledger that cannot be expanded within an `i64`.
+    pub fn expand_cohort(&mut self, cohort_id: &str, seed: u64, executor: &str) -> Result<Vec<(String, BTreeMap<String, i64>, Vec<String>)>> {
+        let cohort = self.fidelity.cohorts.get(cohort_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown cohort {cohort_id}")))?;
+        let now = self.tick;
+        for id in &cohort.member_ids {
+            let a = self.agent(id)?;
+            if a.fidelity_pinned || now - a.fidelity_since_tick < self.fidelity.min_residence_ticks {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("cohort {cohort_id}: {id} may not change profile now")));
+            }
+        }
+        let allocations = cohort.expand(seed)?;
+        let members = cohort.member_ids.clone();
+        for id in &members {
+            let agent = self.agents.get_mut(id).expect("checked above");
+            self.fidelity.transition(agent, FidelityProfile::Individual, executor, now, 0, None, Vec::new(), false)?;
+            self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "expanded");
+        }
+        self.fidelity.cohorts.remove(cohort_id);
+        Ok(allocations)
+    }
+
+    /// Undoes a contraction whose conversion failed (spec 12.2: "If conversion fails, preserve the checkpoint and restore
+    /// the previous profile with a new lease or suspend the operation"; BA-CAR-001 SYS-06, GEN-05): the world that holds
+    /// the quantities did not move them into the cohort's account, so nothing is allocated. Each member goes back to the
+    /// profile it had before `contract_cohort`, carried out by the executor it had then, under a new lease at a later
+    /// epoch, with one `fidelity.changed` event (reason `reverted`); the ledger is closed and the members, in order, are
+    /// returned. A revert is the failure path of a conversion, not a change of profile chosen for its own sake: it is
+    /// done inside the minimum residence and for a pinned member, which an expansion is not.
+    ///
+    /// Refused with nothing changed: an unknown cohort (`UnknownReference`), or a ledger naming a member that is not an
+    /// actor or is not at the aggregate profile (`PreconditionFailed`).
+    pub fn revert_contraction(&mut self, cohort_id: &str) -> Result<Vec<String>> {
+        let cohort = self.fidelity.cohorts.get(cohort_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown cohort {cohort_id}")))?;
+        for id in &cohort.member_ids {
+            let a = self.agent(id)?;
+            if a.fidelity != FidelityProfile::Aggregate {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("cohort {cohort_id}: {id} is not aggregate, so there is no contraction of it to undo")));
+            }
+        }
+        let cohort = self.fidelity.cohorts.remove(cohort_id).expect("checked above");
+        let now = self.tick;
+        for id in &cohort.member_ids {
+            let (profile, executor) = cohort.previous.get(id).cloned().unwrap_or_else(|| (FidelityProfile::Individual, crate::life::DEFAULT_EXECUTOR.to_string()));
+            let agent = self.agents.get_mut(id).expect("checked above");
+            self.fidelity.transition(agent, profile, &executor, now, 0, None, Vec::new(), true)?;
+            self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "reverted");
+        }
+        Ok(cohort.member_ids)
+    }
+
+    /// Asks the world serving `provider_id` about a place on the actor's behalf (spec 14.3: an agent discovers
+    /// what a location exposes through authorized queries) and tells the actor what came back: one observation
+    /// per field the answer holds (`offers`, `capacity`, `access`, `hazard`, `within`), under the predicates
+    /// `vocabulary::place` names. What the world did not say stays unknown. The query goes out under the actor's own observer. The answer is returned as
+    /// the world gave it; `Null` when it knows no such place.
+    pub fn ask_location(&mut self, provider_id: &str, agent_id: &str, location: &str) -> Result<Value> {
+        let query = Value::map([("kind", "location".into()), ("location", location.into())]);
+        let answer = self.ask_world(provider_id, agent_id, &query)?;
+        if let Some(fields) = answer.as_map() {
+            for (field, predicate) in [("affordances", place::OFFERS), ("capacity", place::CAPACITY), ("access", place::ACCESS), ("hazards", place::HAZARD), ("within", place::WITHIN)] {
+                if let Some(value) = fields.get(field) {
+                    self.tell(agent_id, location, predicate, value.clone(), provider_id, &query);
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Asks the world for the route from `from` to `to` for the actor (spec 6.4: estimation and validation as a
+    /// service; the ids are opaque to the kernel) and tells the actor what came back as `{to}.route`: the
+    /// estimate as the world returned it, with its duration, risk and traversal restriction. `Null` when there
+    /// is no route.
+    pub fn ask_route(&mut self, provider_id: &str, agent_id: &str, from: &str, to: &str) -> Result<Value> {
+        let who = self.agent(agent_id)?.entity_id();
+        let query = Value::map([("kind", "route".into()), ("from", from.into()), ("to", to.into()), ("who", who.into())]);
+        let answer = self.ask_world(provider_id, agent_id, &query)?;
+        if answer != Value::Null {
+            self.tell(agent_id, to, place::ROUTE, answer.clone(), provider_id, &query);
+        }
+        Ok(answer)
+    }
+
+    fn agent(&self, agent_id: &str) -> Result<&AgentRecord> {
+        self.agents.get(agent_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))
+    }
+
+    /// Puts `query` to the world `provider_id` as the actor, which must exist: under the actor's own observer (its
+    /// entity and `policies_of`, I-06), so an answer holds only what the actor may read, never what the kernel's
+    /// registered observer could (spec 14.3: "authorized queries"; BA-CAR-001 AN-02.T3: grounding does not expose
+    /// hidden facts).
+    fn ask_world(&self, provider_id: &str, agent_id: &str, query: &Value) -> Result<Value> {
+        let agent = self.agent(agent_id)?;
+        let policies = policies_of(agent);
+        let held: Vec<&str> = policies.iter().map(String::as_str).collect();
+        let observer = nexus::Observer::scoped(&agent.entity_id(), &held);
+        self.providers
+            .get(provider_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?
+            .query_as(query, &observer)
+    }
+
+    /// Tells an actor something the world answered on its behalf: an observation of full confidence from
+    /// `query:<provider>`, carrying the query as its evidence. An observation that does not fit the queue is
+    /// carried, never dropped (`carry_observation`); `push_observation` is the form that refuses at the bound
+    /// (V-021), for what a host pours in.
+    fn tell(&mut self, agent_id: &str, subject: &str, predicate: &str, value: Value, provider_id: &str, query: &Value) {
+        self.carry_observation(Observation {
+            recipient: agent_id.into(),
+            subject: subject.into(),
+            predicate: predicate.into(),
+            value,
+            tick: self.tick,
+            source: format!("query:{provider_id}"),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::map([("provider", provider_id.into()), ("query", query.clone())]),
+        });
+    }
+
+    /// One tick of the update cycle (spec 5.3). What the tick read of its own worlds' revisions served its decisions
+    /// and is forgotten after it: the next tick reads them again.
+    fn step_one_tick(&mut self, decision_budget: &mut usize) -> Result<()> {
+        let result = self.step_one_tick_inner(decision_budget);
+        let own: Vec<String> = self.providers.keys().cloned().collect();
+        for w in own {
+            self.provider_revisions.remove(&w);
+            self.pending_revisions.remove(&w);
+        }
+        result
+    }
+
+    fn step_one_tick_inner(&mut self, decision_budget: &mut usize) -> Result<()> {
+        let now = self.tick;
+        self.prune_journal();
+
+        // What did not fit the observation queue last tick is perceived first, in order, before anything newer
+        // (spec 13: deferred work is carried forward).
+        if !self.deferred_events.is_empty() {
+            let deferred: VecDeque<DeferredEvent> = self.deferred_events.drain(..).collect();
+            self.perceive_deferred(deferred, now);
+        }
+        // 1-2. Poll provider events (or snapshot-poll providers without subscribe), detect gaps (V-016),
+        // enforce bounded staleness (spec §6.1, §6.3, tw 412), and isolate failed providers (V-017).
         let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
         for pid in provider_ids {
-            let cursor = self.provider_cursors.get(&pid).copied().unwrap_or(0);
-            let polled = self.providers.get(&pid).unwrap().poll_events(cursor, 256);
-            match polled {
-                Ok(events) => {
-                    self.failed_providers.remove(&pid);
-                    let mut expected_next = cursor + 1;
-                    let mut gap_detected = false;
-                    for ev in &events {
-                        if ev.sequence > expected_next {
-                            gap_detected = true;
-                            break;
-                        }
-                        expected_next = ev.sequence + 1;
-                    }
-                    if gap_detected {
-                        // V-016: Gap triggers resynchronization via replacement snapshot.
-                        if let Ok(snap) = self.providers.get(&pid).unwrap().snapshot() {
-                            self.provider_cursors.insert(pid.clone(), snap.cursor);
-                            self.resync_count += 1;
-                        }
-                    } else if let Some(last) = events.last() {
-                        self.provider_cursors.insert(pid.clone(), last.sequence);
-                        // 3. Deliver permitted observations to eligible agents (V-005).
-                        for ev in events {
-                            let recipients: Vec<String> = match &ev.visible_to {
-                                Some(set) => set.iter().cloned().collect(),
-                                None => self.agents.keys().cloned().collect(),
-                            };
-                            for r in recipients {
-                                if let Some(open) = ev.payload.get("open") {
-                                    let _ = self.push_observation(Observation {
-                                        recipient: r,
-                                        subject: ev.subject.clone(),
-                                        predicate: "open".into(),
-                                        value: open.clone(),
-                                        tick: now,
-                                        source: pid.clone(),
-                                        confidence: 1000,
-                                        expiry_tick: None,
-                                    });
+            if !self.providers[&pid].supports_subscribe() {
+                match self.providers[&pid].snapshot() {
+                    Ok(snap) => {
+                        self.failed_providers.remove(&pid);
+                        self.provider_cursors.insert(pid.clone(), snap.cursor);
+                        self.provider_revisions.insert(pid.clone(), snap.revision.clone());
+                        let active_ids: Vec<String> = self
+                            .agents
+                            .iter()
+                            .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for fact in &snap.facts {
+                            if !fact.arguments.is_empty() {
+                                continue;
+                            }
+                            let age = now.saturating_sub(fact.effective_tick).max(0);
+                            let stale = self.staleness_bound_for(&fact.predicate).map_or(false, |b| age > b);
+                            let evidence = Value::map([
+                                ("freshness", "snapshot_polled".into()),
+                                ("polled_tick", now.into()),
+                                ("effective_tick", fact.effective_tick.into()),
+                                ("age_ticks", age.into()),
+                                ("stale", stale.into()),
+                                ("revision", snap.revision.as_str().into()),
+                                ("authority", fact.authority.as_str().into()),
+                            ]);
+                            let fact_key = format!("{}.{}", fact.subject, fact.predicate);
+                            for aid in &active_ids {
+                                self.carry_observation(Observation {
+                                    recipient: aid.clone(),
+                                    subject: fact.subject.clone(),
+                                    predicate: fact.predicate.clone(),
+                                    value: fact.value.clone(),
+                                    tick: now,
+                                    source: format!("snapshot:{pid}"),
+                                    confidence: 1000,
+                                    expiry_tick: None,
+                                    evidence: evidence.clone(),
+                                });
+                                if stale {
+                                    self.record_event(aid, event::OBSERVATION_STALE, &fact_key, "STALE_FACT");
+                                    if let Some(plan) = self.plans.get_mut(aid) {
+                                        plan.notify_fact_changed(&fact_key);
+                                    }
                                 }
                             }
                         }
                     }
+                    Err(_) => {
+                        self.failed_providers.insert(pid.clone());
+                    }
+                }
+                continue;
+            }
+            let cursor = self.provider_cursors.get(&pid).copied().unwrap_or(0);
+            // At the limit on carried events nothing more is read: the world keeps the events, the cursor stays.
+            let Some(room) = self.carry_room(&pid) else { continue };
+            let polled = self.providers.get(&pid).unwrap().poll_page(cursor, room.min(256));
+            match polled {
+                // A provider that keeps the cursor contract (NEXUS §10): the kernel resumes after the page's own next
+                // cursor and reads no gap into a sequence the observer may not read (I-16); the provider says itself
+                // when its history is gone.
+                Ok((events, Some(next_cursor))) => {
+                    self.failed_providers.remove(&pid);
+                    self.provider_cursors.insert(pid.clone(), next_cursor);
+                    self.perceive_bounded(events, now, Some(&pid));
+                }
+                // A feed under its own sequence numbers, with no page cursor: a missing sequence is the gap (spec 6.3).
+                Ok((events, None)) => {
+                    self.failed_providers.remove(&pid);
+                    let mut expected_next = cursor + 1;
+                    let mut contiguous = 0usize;
+                    for ev in &events {
+                        if ev.sequence > expected_next {
+                            break;
+                        }
+                        expected_next = ev.sequence + 1;
+                        contiguous += 1;
+                    }
+                    if contiguous < events.len() {
+                        // V-016: a gap resynchronizes the scope from a replacement snapshot (spec 6.3, 18). One the
+                        // provider cannot give leaves the cursor: the page is polled again next tick, as before.
+                        if let Ok(snap) = self.providers.get(&pid).unwrap().snapshot() {
+                            self.provider_cursors.insert(pid.clone(), snap.cursor);
+                            self.resynchronize(&pid, cursor, snap.cursor, &events[..contiguous], &snap, now);
+                        }
+                    } else if let Some(last) = events.last() {
+                        self.provider_cursors.insert(pid.clone(), last.sequence);
+                        // 3. Deliver permitted observations to eligible agents (V-005), as many as the queue holds
+                        // room for; the rest is carried to the next tick, in order (spec 13).
+                        self.perceive_bounded(events, now, Some(&pid));
+                    }
+                }
+                Err(e) if e.code == ErrorCode::HistoryGap => {
+                    // The provider says its history after the cursor is gone (NEXUS §10, §20): the same resynchronization
+                    // from its snapshot. It answered, so it is not a failed provider (V-017 is for one that cannot).
+                    self.failed_providers.remove(&pid);
+                    if let Ok(snap) = self.providers.get(&pid).unwrap().snapshot() {
+                        self.provider_cursors.insert(pid.clone(), snap.cursor);
+                        self.resynchronize(&pid, cursor, snap.cursor, &[], &snap, now);
+                    }
                 }
                 Err(_) => {
                     // V-017: Provider failure isolated; independent agents/providers continue.
-                    self.failed_providers.insert(pid);
+                    self.failed_providers.insert(pid.clone());
+                }
+            }
+            if !self.failed_providers.contains(&pid) {
+                let read_to = self.provider_cursors.get(&pid).copied().unwrap_or(0);
+                let head = self.providers.get(&pid).and_then(|p| p.head());
+                self.note_revision(&pid, read_to, head);
+            }
+        }
+
+        // Spec 14.3: an actor discovers what its place offers through authorized queries. With `discover_locations`, an
+        // actor that believes nothing of what its present place offers asks each working world that serves locations,
+        // as itself, and what comes back is perceived with this tick's observations (BA-CAR-001 AN-09.T3).
+        if self.cfg.discover_locations {
+            let worlds: Vec<String> = self
+                .providers
+                .iter()
+                .filter(|(id, p)| !self.failed_providers.contains(*id) && p.topology().iter().any(|t| t == crate::world_provider::topology::LOCATIONS))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let asks: Vec<(String, String)> = self
+                .agents
+                .values()
+                .filter_map(|a| a.location.clone().map(|l| (a.agent_id.clone(), l)))
+                .filter(|(id, l)| self.beliefs.get(id).map_or(true, |b| *b.get(l, place::OFFERS) == Value::Unknown))
+                .collect();
+            for (agent_id, location) in asks {
+                for world in &worlds {
+                    // A world that cannot answer leaves the actor not knowing; it is asked again at the next tick.
+                    let _ = self.ask_location(world, &agent_id, &location);
                 }
             }
         }
 
         // 3-4. Drain queued observations into agent belief stores, invalidate dependent plans, apply inferences.
-        while let Some(obs) = self.observation_queue.pop_front() {
+        // Persistent beliefs are the world's when a world declares the beliefs family (NEXUS §7; addendum A3, A11):
+        // an observation that forms or confirms an actor's belief is put to that world as the actor's own
+        // `core:set_belief`, and so is each belief an inference rule forms or changes. The local store keeps the
+        // belief either way: it is the projection, rewritten when the world commits (`project_belief`). Standalone,
+        // the store is the record and nothing is put anywhere.
+        // The own provider's id, or the marker of the world the composition hands the kernel (which declares the
+        // family in its descriptor).
+        let beliefs_world = self.beliefs_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::BELIEFS).then(|| CONTRACT_WORLD.to_string()));
+        let goals_world = self.goals_provider().map(str::to_string).or_else(|| self.contract_world_owns(&nexus::ownership::family::GOALS).then(|| CONTRACT_WORLD.to_string()));
+        loop {
+            // Carried observations go back into the queue as it empties, behind what was already there; then the
+            // host's lane (spec 13: a fair queue).
+            if self.observation_queue.is_empty() {
+                self.admit_deferred();
+            }
+            if self.observation_queue.is_empty() {
+                if let Some(obs) = self.host_inbox.pop_front() {
+                    self.observation_queue.push_back(obs);
+                }
+            }
+            let Some(obs) = self.observation_queue.pop_front() else { break };
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
+            let key = (obs.subject.clone(), obs.predicate.clone());
+            let mut formed_or_confirmed = false;
+            if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
+                self.beliefs.insert(obs.recipient.clone(), BeliefStore::new(64));
+            }
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
+                let before = bs.beliefs.get(&key).cloned();
                 bs.observe(obs.clone());
+                formed_or_confirmed = before != bs.beliefs.get(&key).cloned();
             }
             if let Some(plan) = self.plans.get_mut(&obs.recipient) {
                 plan.notify_fact_changed(&fact_key);
+            }
+            // Observation delivery is a decision event (spec 13): an agent that decides only now and then is woken.
+            if let Some(a) = self.agents.get_mut(&obs.recipient) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            if formed_or_confirmed {
+                if let Some(pid) = &beliefs_world {
+                    self.offer_belief(pid, &obs.recipient, &obs.subject, &obs.predicate, obs.value.clone(), obs.confidence, &obs.source, &channel_of(&obs), obs.tick);
+                }
             }
         }
         let agent_ids: Vec<String> = self
@@ -743,15 +5221,42 @@ impl AnimusKernel {
             .map(|(id, _)| id.clone())
             .collect();
         for aid in &agent_ids {
+            let archetype = self.agents.get(aid).map(|a| a.archetype.clone()).unwrap_or_default();
+            let mut inferred: Vec<(String, String, String)> = Vec::new();
             if let Some(bs) = self.beliefs.get_mut(aid) {
-                bs.decay_and_expire(now, 0);
-                bs.apply_inferences(now, &self.inference_rules);
+                // Fading is the kernel's own working state (spec 8) and is not put to the world: the world's record
+                // keeps the last confidence committed for the belief.
+                let gone = bs.fade(now, &archetype, &self.belief_decay);
+                inferred = bs
+                    .apply_inferences(now, &self.inference_rules)
+                    .into_iter()
+                    .map(|r| (r.id.clone(), r.output_subject.clone(), r.output_predicate.clone()))
+                    .collect();
+                if let Some(plan) = self.plans.get_mut(aid) {
+                    for key in &gone {
+                        plan.notify_fact_changed(key);
+                    }
+                }
+            }
+            if let Some(pid) = &beliefs_world {
+                // What a rule formed or changed goes to the world as the actor's belief, with the rule as its source
+                // (addendum A6.2: inference proposes belief updates with provenance).
+                for (rule, subject, predicate) in &inferred {
+                    let formed = self.beliefs.get(aid).and_then(|bs| bs.beliefs.get(&(subject.clone(), predicate.clone()))).map(|b| (b.value.clone(), b.confidence));
+                    if let Some((value, confidence)) = formed {
+                        self.offer_belief(pid, aid, subject, predicate, value, confidence, rule, "inference", now);
+                    }
+                }
             }
             if let Some(a) = self.agents.get_mut(aid) {
                 for rule in &self.need_rules {
                     rule.apply(a, 1);
                 }
             }
+        }
+        // The beliefs offered during this step go to the world that owns them now, each actor's as one command.
+        if let Some(pid) = beliefs_world.as_deref() {
+            self.flush_belief_offers(pid, now);
         }
 
         // 5. Execute due scheduled events (skipping cancelled tokens) and attached kernel modules.
@@ -772,6 +5277,15 @@ impl AnimusKernel {
             m.on_tick(now)?;
         }
 
+        // 4b. Under SyncMode::BoundedStaleness, enforce configured per-fact-class maximum age on beliefs
+        // (spec §6.3, §18; tw 412).
+        if matches!(self.cfg.sync_mode, SyncMode::BoundedStaleness(_)) {
+            self.enforce_bounded_staleness(now);
+        }
+
+        // 5a. Expire overdue reservations and stop conflicting execution / invalidate plans (spec §11.3, §18; tw 401).
+        self.sweep_expired_reservations(now);
+
         // 5b. Process due recurring routines (Addendum 01 A4.4, AN-V025).
         self.process_due_routines(now)?;
 
@@ -780,99 +5294,1153 @@ impl AnimusKernel {
             return Ok(());
         }
 
+        // Spec 11.2: a dispatched intent whose deadline has passed enters reconciliation; it is never re-sent blind.
+        let overdue: Vec<String> = self
+            .intents
+            .values()
+            .filter(|i| matches!(i.status, IntentStatus::Dispatched | IntentStatus::Running) && i.deadline_tick.map_or(false, |d| now > d))
+            .map(|i| i.intent_id.clone())
+            .collect();
+        for id in overdue {
+            let agent = {
+                let i = self.intents.get_mut(&id).expect("listed above");
+                i.status = IntentStatus::Reconciling;
+                i.agent_id.clone()
+            };
+            self.record_event(&agent, event::INTENT_TIMEOUT, &id, "DEADLINE");
+        }
+
+        // Groups hand out work, expire overdue proposals, and choose each agent's level of detail before anyone decides.
+        self.run_negotiations();
+        self.run_collectives();
+        self.run_autonomous_collectives();
+        // Expire any remaining overdue assignments (e.g., manually proposed from a passive collective, A5.2).
+        let overdue_assignments: Vec<String> = self
+            .assignments
+            .values()
+            .filter(|a| !a.status.is_terminal() && a.deadline_tick.map_or(false, |d| now >= d))
+            .map(|a| a.assignment_id.clone())
+            .collect();
+        for aid in overdue_assignments {
+            let _ = self.set_assignment_status(&aid, AssignmentStatus::Expired, "DEADLINE");
+        }
+        self.apply_fidelity();
+
         // 7-9. Evaluate due agents, select goals, plan from beliefs, and dispatch (or propose in Observation mode).
-        for aid in agent_ids {
-            let due = self.agents.get(&aid).map_or(false, |a| now >= a.next_decision_tick);
-            if !due || self.goals.is_empty() {
+        // With room, keep the stable id order. Under overload use oldest due tick first and rotate ties in
+        // stable id order. Leave an unserved actor's existing due tick intact: wakes coalesce via min(), and
+        // the existing agent record carries owed work across checkpoint and provisional abort.
+        let mut due: Vec<_> = agent_ids.into_iter().filter(|id| self.decision_due(id, now)).collect();
+        if due.len() > *decision_budget {
+            let rotating_first = (now.saturating_sub(1) as usize) % due.len();
+            let mut ordered: Vec<_> = due.into_iter().enumerate().collect();
+            let count = ordered.len();
+            ordered.sort_by_key(|(index, id)| (self.agents[id].next_decision_tick, (index + count - rotating_first) % count));
+            due = ordered.into_iter().map(|(_, id)| id).collect();
+            for id in due.drain(*decision_budget..) {
+                let due_tick = self.agents[&id].next_decision_tick;
+                self.record_event(&id, event::DECISION_DEFERRED, &id, "BUDGET_EXHAUSTED");
+                self.detail_last_event(Value::map([("due_tick", due_tick.into())]));
+            }
+        }
+        *decision_budget -= due.len();
+        self.decision_work_spent += due.len();
+        for aid in due {
+            // The next decision is one interval on (spec 12.1 decision frequency); an outcome or a new observation
+            // brings it forward.
+            let interval = self.decision_interval(&aid);
+            if let Some(a) = self.agents.get_mut(&aid) {
+                a.next_decision_tick = now.saturating_add(interval);
+            }
+            // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
+            // an unknown outcome it issues no other; it never sends the same plan step twice.
+            let mut awaiting_outcome = self.intents.values().any(|i| i.agent_id == aid && !i.status.is_terminal());
+            let (mut goals, actions) = self.profile_for(&aid);
+            // A goal the world ended for this actor, or whose goal retry_policy is cooling/exhausted (spec §9.2, tw 408),
+            // is not its candidate again until permitted.
+            goals.retain(|g| !self.agents[&aid].ended_goals.contains(&g.id) && !self.goal_retry_blocked(&aid, &g.id, now));
+            // Clear retry state on any goal that has already met its completion predicate.
+            {
+                let empty = BeliefStore::default();
+                let bs = self.beliefs.get(&aid).unwrap_or(&empty);
+                let done_ids: Vec<String> = goals.iter().filter(|g| self.goal_is_complete(g, bs)).map(|g| g.id.clone()).collect();
+                for gid in done_ids {
+                    self.goal_retry_state.remove(&(aid.clone(), gid));
+                }
+            }
+            // The goal that holds the actor until its boundary, when its current current goal may not be interrupted (spec 9.2;
+            // evaluates separate `completion_predicate` when configured, tw 408).
+            let held: Option<GoalDef> = {
+                let empty = BeliefStore::default();
+                held_goal_with_completion(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, &self.goal_completion_predicates).cloned()
+            };
+            // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
+            // took is its intent this turn. It goes on choosing its own goal and revising its own plan below. While a
+            // goal holds the actor, the work waits for the goal's boundary (spec 9.2: "An uninterruptible operation must
+            // finish or reach a declared safe boundary before the next conflicting action begins"; A5.2: "The kernel
+            // must not bypass a recipient's execution constraints").
+            if !awaiting_outcome && held.is_none() && self.work_assignment(&aid) {
+                awaiting_outcome = true;
+            }
+            if goals.is_empty() {
                 continue;
             }
-            let chosen_goal = {
-                let a = &self.agents[&aid];
-                select_goal(a, &self.goals, now, self.cfg.goal_hysteresis).cloned()
+            // The decision profile the subject resolves to (addendum A6.1): with none it decides as it always did;
+            // two that match it alike, and it does not decide, one event saying why (A6.1: "Reject ambiguous overrides").
+            let profile = match self.decision_profile_for(&aid) {
+                Ok(profile) => profile,
+                Err(_) => {
+                    self.record_event(&aid, event::GOAL_REJECTED, "", "AMBIGUOUS_PROFILE");
+                    continue;
+                }
             };
-            let Some(goal) = chosen_goal else { continue };
-            if let Some(a) = self.agents.get_mut(&aid) {
-                if a.current_goal.as_deref() != Some(goal.id.as_str()) {
+            // A profile whose provider the host has not registered, or whose version is not approved for a stage,
+            // gives a defined result with nothing changed (addendum A6.1).
+            if let Some(profile) = profile.as_ref() {
+                if !self.check_profile_providers(&aid, profile) {
+                    continue;
+                }
+            }
+            // The goal stage (addendum A6.2 "Goal selection"): the candidates in the reference utility order, put to
+            // the profile's provider when the subject resolves to one and else to the kernel's own; then the decision
+            // point (D1: it stays in front of both stages).
+            let (goal_provider, goal_budget) = profile.as_ref().and_then(|p| p.goal.as_ref()).map_or((REFERENCE_PROVIDER, u64::MAX), |s| (s.provider.as_str(), s.budget));
+            let mut goal_reason = "UTILITY";
+            let chosen_goal: Option<GoalDef> = if let Some(goal) = held.clone() {
+                // A held goal is the goal, and no stage is put the choice of another (addendum A6.4: "Give applicable
+                // hard constraints and interruption rules precedence over scores"): `goal.held` names the goal that the
+                // scores would have taken instead, when there is one.
+                let empty = BeliefStore::default();
+                let instead = select_goal_by_score(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, now, self.cfg.goal_hysteresis).filter(|g| g.id != goal.id).map(|g| g.id.clone());
+                if let Some(instead) = instead {
+                    self.record_event(&aid, event::GOAL_HELD, &goal.id, "UNINTERRUPTIBLE");
+                    self.detail_last_event(Value::map([("instead_of", instead.as_str().into())]));
+                }
+                Some(goal)
+            } else {
+                let a = &self.agents[&aid];
+                let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
+                let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(a, &bs)).collect();
+                let reference = select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+                let current_goal = a.current_goal.clone();
+                self.goal_choices.insert(aid.clone(), breakdowns.clone());
+                let request = crate::decision::GoalRequest {
+                    agent_id: aid.clone(),
+                    tick: now,
+                    budget: goal_budget,
+                    current_goal: current_goal.clone(),
+                    candidates: goal_candidates(&goals, &breakdowns, reference.as_ref(), &bs),
+                    relationships: bs.relationships.clone(),
+                    beliefs: bs,
+                };
+                let mut first: Option<GoalDef> = match self.goal_stage(profile.as_ref(), &request) {
+                    Ok(GoalResult::Selected(id)) => match goals.iter().find(|g| g.id == id) {
+                        Some(g) => Some(g.clone()),
+                        // A result naming a goal the subject was not offered is refused, not taken (A6.3: "Reject incompatible or stale results").
+                        None => {
+                            self.reject_goal(&aid, profile.as_ref(), "INVALID_RESULT");
+                            goal_reason = "REJECTED";
+                            None
+                        }
+                    },
+                    // A provider other than the kernel's own that names no goal says so in an event (spec 19: "goal
+                    // selection"); the subject keeps the goal and plan it has.
+                    Ok(GoalResult::None) => {
+                        if goal_provider != REFERENCE_PROVIDER {
+                            self.reject_goal(&aid, profile.as_ref(), "NO_GOAL");
+                            goal_reason = "REJECTED";
+                        }
+                        None
+                    }
+                    Ok(GoalResult::BudgetExhausted) => {
+                        self.reject_goal(&aid, profile.as_ref(), "BUDGET_EXHAUSTED");
+                        goal_reason = "REJECTED";
+                        None
+                    }
+                    Err(e) => {
+                        let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                        self.reject_goal(&aid, profile.as_ref(), reason);
+                        goal_reason = "REJECTED";
+                        None
+                    }
+                };
+                if goal_reason == "REJECTED" {
+                    None
+                } else {
+                    if goal_provider != REFERENCE_PROVIDER {
+                        goal_reason = "PROVIDER";
+                    }
+                    // Candidates in the reference order: what the stage chose, then the other eligible goals by utility. Each
+                    // carries the beliefs it rests on, what the actor remembers behind them, and the actor's summaries of
+                    // its dealings (spec 8).
+                    let candidates = goal_candidates(&goals, &breakdowns, first.as_ref(), &request.beliefs);
+                    match self.decision_point.as_mut() {
+                        None => first,
+                        Some(point) => {
+                            goal_reason = "HOST";
+                            let point_request = crate::decision::DecisionRequest::SelectGoal {
+                                agent_id: aid.clone(),
+                                tick: now,
+                                current_goal,
+                                candidates,
+                                relationships: request.relationships.clone(),
+                            };
+                            first = match point.decide(&point_request) {
+                                crate::decision::DecisionAnswer::Choose(i) => match &point_request {
+                                    crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id).cloned()),
+                                    _ => None,
+                                },
+                                crate::decision::DecisionAnswer::Decline => None,
+                            };
+                            if first.is_none() {
+                                goal_reason = "HOST_DECLINED";
+                            }
+                            first
+                        }
+                    }
+                }
+            };
+            let Some(goal) = chosen_goal else {
+                if goal_reason == "HOST_DECLINED" {
+                    self.record_event(&aid, event::GOAL_SELECTED, "", goal_reason);
+                }
+                continue;
+            };
+            // Persistent goals are the world's when a world declares the goals family (NEXUS §7; addendum A3, A11):
+            // the goal the actor takes up is put to that world as its own `core:set_goal`, and the one it leaves is
+            // cancelled first. Standalone, the kernel's own record is the goal and nothing is put anywhere.
+            let previous = self.agents.get(&aid).and_then(|a| a.current_goal.clone());
+            if previous.as_deref() != Some(goal.id.as_str()) {
+                // A goal taken up has not failed (yet).
+                if let Some(a) = self.agents.get_mut(&aid) {
+                    a.failed_goal = None;
+                }
+                if let Some(pid) = goals_world.as_deref() {
+                    if let Some(old) = previous.as_deref().filter(|old| *old != goal.id.as_str()) {
+                        self.offer_goal(pid, &aid, false, old, now);
+                    }
+                    self.offer_goal(pid, &aid, true, &goal.id, now);
+                }
+                if let Some(a) = self.agents.get_mut(&aid) {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
-                    self.record_event(&aid, "goal.selected", &goal.id, "UTILITY");
+                    self.record_stage_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason, profile.as_ref().map(|_| goal_provider), None);
+                    let mut goal_causes = Vec::new();
+                    if let Some(b) = self.goal_choices.get(&aid).and_then(|all| all.iter().find(|b| b.goal_id == goal.id)) {
+                        collect_cited_belief_events(&b.beliefs, &mut goal_causes);
+                    }
+                    if let Some(bs) = self.beliefs.get(&aid) {
+                        collect_belief_key_events(bs, goal.eligibility.keys().map(String::as_str), &mut goal_causes);
+                    }
+                    self.attach_causes_to_last_event(goal_causes);
+                    let detail = self.goal_choices.get(&aid).and_then(|all| all.iter().find(|b| b.goal_id == goal.id)).map(|b| {
+                        Value::map([
+                            ("utility", b.utility.into()),
+                            ("terms", Value::List(b.terms.iter().map(|(label, c)| Value::map([("term", label.as_str().into()), ("contribution", c.map_or(Value::Unknown, Value::from))])).collect())),
+                            ("inputs", Value::List(b.beliefs.clone())),
+                        ])
+                    });
+                    if let Some(detail) = detail {
+                        self.detail_last_event(detail);
+                    }
                 }
             }
             let needs_plan = self
                 .plans
                 .get(&aid)
                 .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
-            if needs_plan && !self.actions.is_empty() {
-                let a = &self.agents[&aid];
-                let bs = &self.beliefs[&aid];
-                if let Ok(Ok(plan)) = plan_for_agent(a, bs, &goal, &self.actions, self.cfg.max_planning_expansions) {
+            if needs_plan && !actions.is_empty() {
+                let mut cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
+                // Steps whose action retry_policy max_retries is exhausted stay excluded (spec §10.1, tw 407).
+                for ((ag, step), &count) in &self.action_retry_counts {
+                    if ag == &aid {
+                        let action_id = crate::motivation::split_grounded(step).0;
+                        if let Some(rp) = self.action_retry_policies.get(&action_id) {
+                            if count >= rp.max_retries {
+                                cooling.insert(step.clone());
+                            }
+                        }
+                    }
+                }
+                // The plan stage (spec 10.2): by the profile's provider when the subject resolves to one, and else the
+                // kernel's own search. A limit the search reached is reported, never dropped in silence (spec 10.2; spec
+                // 19): an action whose candidate set was cut, and a plan the search could not make, each in its own event.
+                let temporal = self.temporal_constraint_for(&aid, &goal.id);
+                let (plan_provider, plan_budget) = profile.as_ref().and_then(|p| p.plan.as_ref()).map_or((REFERENCE_PROVIDER, self.cfg.max_planning_expansions), |s| (s.provider.as_str(), s.budget));
+                let request = crate::decision::PlanRequest {
+                    agent_id: aid.clone(),
+                    tick: now,
+                    budget: plan_budget,
+                    agent: self.agents[&aid].clone(),
+                    beliefs: self.beliefs[&aid].clone(),
+                    goal: goal.clone(),
+                    actions: actions.clone(),
+                    excluded: cooling,
+                    temporal,
+                };
+                let expected_rev = request.revision();
+                let named = profile.as_ref().map(|_| plan_provider);
+                // Spec §10.3 ("Reuse the valid suffix when possible", tw 406): when an existing plan for this goal was
+                // invalidated by a fact change, try reusing its valid suffix before full scratch replanning.
+                let reused_suffix = self
+                    .plans
+                    .get(&aid)
+                    .filter(|p| !p.valid && p.goal_id == goal.id && !p.is_complete())
+                    .cloned()
+                    .and_then(|old| self.try_reuse_valid_suffix(profile.as_ref(), &request, &old));
+                if let Some(plan) = reused_suffix {
+                    let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
+                    let mut causes = Vec::new();
+                    if let Some(goal_ev) = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id) {
+                        causes.push(goal_ev);
+                    }
+                    if let Some(bs) = self.beliefs.get(&aid) {
+                        collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
+                    }
                     self.plans.insert(aid.clone(), plan);
-                    self.record_event(&aid, "plan.generated", &goal.id, "GOAP");
+                    self.plan_input_revisions.insert(aid.clone(), expected_rev);
+                    self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, "SUFFIX_REUSED", named, None);
+                    self.attach_causes_to_last_event(causes);
+                    self.note_goal_failure(&aid, &goal, Some("PLANNED"));
+                } else {
+                match self.plan_stage(profile.as_ref(), &request) {
+                    Ok((outcome, returned_rev)) => {
+                        let work = profile.as_ref().map(|_| outcome.work).flatten();
+                        if returned_rev != expected_rev {
+                            let causes: Vec<String> = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id).into_iter().collect();
+                            self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "STALE_REVISION", named, work);
+                            self.attach_causes_to_last_event(causes);
+                        } else {
+                        for action in &outcome.cut {
+                            self.record_stage_event(&aid, event::PLAN_GROUNDED, action, "BUDGET_EXHAUSTED", named, None);
+                        }
+                        match outcome.result {
+                            Ok(plan) => {
+                                // A plan another provider gave is checked before it is taken (addendum A6.3: "Before a
+                                // result enters arbitration, validate its schema ... Reject incompatible or stale
+                                // results"): its goal, each step against the subject's profile, capabilities, beliefs and
+                                // cooldowns, the preconditions in order, the goal reached, and the work it spent within the
+                                // stage's budget (A9: "Define per-profile budgets for decision work").
+                                let invalid: Option<&str> = if plan.goal_id != goal.id {
+                                    Some("INVALID_RESULT")
+                                } else if plan_provider == REFERENCE_PROVIDER {
+                                    None
+                                } else if outcome.work.map_or(false, |w| w > plan_budget) {
+                                    Some("BUDGET_EXCEEDED")
+                                } else {
+                                    crate::motivation::check_plan(&request.agent, &request.beliefs, &goal, &actions, &request.excluded, &plan.steps).err()
+                                };
+                                let temporally_feasible = temporal.map_or(true, |tc| tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions)));
+                                match invalid {
+                                    None if temporally_feasible => {
+                                        let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
+                                        let mut causes = Vec::new();
+                                        if let Some(goal_ev) = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id) {
+                                            causes.push(goal_ev);
+                                        }
+                                        if let Some(bs) = self.beliefs.get(&aid) {
+                                            collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
+                                        }
+                                        self.plans.insert(aid.clone(), plan);
+                                        self.plan_input_revisions.insert(aid.clone(), returned_rev);
+                                        let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
+                                        self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
+                                        self.attach_causes_to_last_event(causes);
+                                        self.note_goal_failure(&aid, &goal, Some("PLANNED"));
+                                    }
+                                    None => {
+                                        let causes: Vec<String> = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id).into_iter().collect();
+                                        self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "DEADLINE_EXCEEDED", named, work);
+                                        self.attach_causes_to_last_event(causes);
+                                        self.note_goal_failure(&aid, &goal, Some("DEADLINE_EXCEEDED"));
+                                    }
+                                    Some(reason) => {
+                                        let causes: Vec<String> = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id).into_iter().collect();
+                                        self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work);
+                                        self.attach_causes_to_last_event(causes);
+                                    }
+                                }
+                            }
+                            // The actor keeps the plan it has (spec 18: defer); the verdict says why there is no new one.
+                            Err(outcome) => {
+                                let verdict = crate::motivation::PlanVerdict::of(&Ok(Err(outcome)));
+                                let reason = if temporal.is_some() && verdict == crate::motivation::PlanVerdict::ProvenInfeasible {
+                                    "INFEASIBLE_TEMPORAL"
+                                } else {
+                                    verdict.reason_code()
+                                };
+                                self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work);
+                                self.note_goal_failure(&aid, &goal, Some(reason));
+                            }
+                        }
+                        }
+                    }
+                    Err(e) => {
+                        let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
+                        self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, None);
+                    }
+                }
                 }
             }
-            if let Some(action_id) = self.plans.get(&aid).and_then(|p| if p.valid { p.current_action().map(str::to_string) } else { None }) {
-                let epoch = self.fidelity.leases.get(&aid).map_or(1, |l| l.epoch);
-                let seq = self.next_intent_seq;
-                self.next_intent_seq += 1;
-                let intent = ActionIntent {
-                    intent_id: format!("intent.{seq}"),
-                    agent_id: aid.clone(),
-                    action_type: action_id,
-                    parameters: Value::Map(BTreeMap::new()),
-                    requested_tick: now,
-                    deadline_tick: Some(now + 100),
-                    expected_revisions: BTreeMap::new(),
-                    idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
-                    execution_epoch: epoch,
-                    status: IntentStatus::Proposed,
-                    executor_id: self.fidelity.leases.get(&aid).map_or("executor:default".into(), |l| l.executor_id.clone()),
-                    progress: 0,
-                    reservations: Vec::new(),
-                };
-                if self.cfg.deployment_mode == DeploymentMode::Observation {
-                    // V-003: Observation mode emits proposals only, never dispatches mutations.
-                    self.observation_proposals.push(intent);
-                } else if self.intents.len() < self.cfg.max_outstanding_requests {
-                    let mut dispatched = intent;
-                    dispatched.status = IntentStatus::Dispatched;
-                    self.intents.insert(dispatched.intent_id.clone(), dispatched);
+            if awaiting_outcome {
+                continue;
+            }
+            // The action choice: the plan's remaining steps in order, put to the decision point when one holds it.
+            let offered: Option<String> = match self.decision_point.as_mut() {
+                None => self.plans.get(&aid).and_then(|p| if p.valid && p.goal_id == goal.id { p.current_action().map(str::to_string) } else { None }),
+                Some(point) => {
+                    // Each step goes with what the actor believes and remembers of the entities it names (spec 8,
+                    // 14.3: a hazard, an access rule or a route it has learned is among them).
+                    let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
+                    let candidates: Vec<crate::decision::ActionCandidate> = self
+                        .plans
+                        .get(&aid)
+                        .filter(|p| p.valid && p.goal_id == goal.id)
+                        .map(|p| p.steps[p.next_step.min(p.steps.len())..].iter().map(|step| candidate_for(&bs, step)).collect())
+                        .unwrap_or_default();
+                    let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.clone(), tick: now, goal_id: goal.id.clone(), candidates, relationships: bs.relationships.clone() };
+                    match point.decide(&request) {
+                        crate::decision::DecisionAnswer::Choose(i) => {
+                            match self.plans.get_mut(&aid).filter(|p| p.valid && p.goal_id == goal.id) {
+                                None => None,
+                                Some(plan) => {
+                                    let at = plan.next_step + i;
+                                    if at < plan.steps.len() {
+                                        plan.next_step = at;
+                                        Some(plan.steps[at].clone())
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                        crate::decision::DecisionAnswer::Decline => None,
+                    }
                 }
+            };
+            if let Some(step) = offered {
+                self.dispatch_step(&aid, &step, &actions, &goal.id);
             }
         }
         Ok(())
     }
 
+    /// What the plan stage said of `goal` for `subject` (an actor or a collective) bears on whether the goal holds it
+    /// (`motivation::held_goal`): an uninterruptible goal the search proved no plan reaches (`PROVEN_INFEASIBLE`, and
+    /// within its window `INFEASIBLE_TEMPORAL` or `DEADLINE_EXCEEDED`) has failed, and holds the subject no longer; a
+    /// plan made for it (`PLANNED`) clears that. A search that ran out of budget proves nothing (spec 10.2: "Do not
+    /// report that a goal is impossible unless the search proves that result"), nor does a provider's rejected result.
+    fn note_goal_failure(&mut self, subject: &str, goal: &GoalDef, verdict: Option<&str>) {
+        if matches!(verdict, Some("PROVEN_INFEASIBLE" | "INFEASIBLE_TEMPORAL" | "DEADLINE_EXCEEDED")) {
+            if let Some(rp) = self.goal_retry_policies.get(&goal.id).cloned() {
+                let key = (subject.to_string(), goal.id.clone());
+                let (prev, _) = self.goal_retry_state.get(&key).copied().unwrap_or((0, 0));
+                let attempts = prev.saturating_add(1);
+                let until = self.tick.saturating_add(rp.backoff_ticks);
+                self.goal_retry_state.insert(key, (attempts, until));
+                if attempts >= rp.max_retries {
+                    self.record_event(subject, event::GOAL_REJECTED, &goal.id, "RETRY_EXHAUSTED");
+                }
+            }
+        }
+        let failed = match verdict {
+            Some("PROVEN_INFEASIBLE" | "INFEASIBLE_TEMPORAL" | "DEADLINE_EXCEEDED") => !goal.interruptible,
+            Some("PLANNED") => false,
+            _ => return,
+        };
+        let slot = match self.agents.get_mut(subject) {
+            Some(a) => &mut a.failed_goal,
+            None => match self.collectives.get_mut(subject) {
+                Some(c) => &mut c.failed_goal,
+                None => return,
+            },
+        };
+        if failed {
+            *slot = Some(goal.id.clone());
+        } else if slot.as_deref() == Some(goal.id.as_str()) {
+            *slot = None;
+        }
+    }
+
+    /// Issues the intent for a step an actor is to do now (spec 11.1): its own plan's, or the step of a shared plan
+    /// it accepted an assignment for. Either way the actor's execution constraints hold (A5.2: "The kernel must not
+    /// bypass a recipient's execution constraints"): the reservations the action requires are acquired first, the
+    /// intent goes out under the actor's lease, an Observation deployment proposes and does not dispatch, and the
+    /// limit on outstanding requests applies. Returns the id of the intent it dispatched.
+    fn dispatch_step(&mut self, aid: &str, step: &str, actions: &[AgentActionDef], goal_id: &str) -> Option<String> {
+        let now = self.tick;
+        // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
+        let (action_id, parameters) = crate::motivation::split_grounded(step);
+        // The binding is checked again before anything is reserved or sent (spec 3: "Re-read the necessary facts.
+        // Revalidate the action"; BA-CAR-001 AN-02.T3, AN-09.T2): a step whose target the actor no longer believes is
+        // what it was bound for, or whose capability the actor no longer holds, goes nowhere. The actor's plan is
+        // marked for replanning and the actor decides again now.
+        let checked = match (self.agents.get(aid), self.beliefs.get(aid)) {
+            (Some(agent), Some(bs)) => crate::motivation::check_step(agent, bs, actions, step),
+            (Some(agent), None) => crate::motivation::check_step(agent, &BeliefStore::default(), actions, step),
+            (None, _) => Err("UNKNOWN_ACTION"),
+        };
+        if let Err(reason) = checked {
+            self.record_event(aid, event::PLAN_REJECTED, goal_id, reason);
+            self.detail_last_event(Value::map([("step", step.into())]));
+            if let Some(plan) = self.plans.get_mut(aid).filter(|p| p.goal_id == goal_id) {
+                plan.valid = false;
+            }
+            if let Some(a) = self.agents.get_mut(aid) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            return None;
+        }
+        let executor_id = self.fidelity.leases.current(aid).map_or("executor:default".to_string(), |l| l.holder.clone());
+        if !self.action_allows_executor(&action_id, &executor_id) {
+            self.record_event(aid, event::PLAN_REJECTED, goal_id, "UNSUPPORTED_EXECUTOR");
+            self.detail_last_event(Value::map([("step", step.into()), ("executor", executor_id.as_str().into())]));
+            return None;
+        }
+        let action_def = actions.iter().find(|a| a.id == action_id).cloned();
+        let temporal = self.temporal_constraint_for(aid, goal_id);
+        // Nothing goes out before the window opens (AN-06.T1: "an execution window"): the step waits, and the actor
+        // decides again when the window opens.
+        if let Some(earliest) = temporal.and_then(|t| t.earliest_tick).filter(|e| *e > now) {
+            if let Some(a) = self.agents.get_mut(aid) {
+                a.next_decision_tick = a.next_decision_tick.min(earliest);
+            }
+            return None;
+        }
+        // A goal whose activity is suspended is not worked on until the activity resumes (A4.5: "Distinguish a goal
+        // that remains valid from an activity that can execute now").
+        if self.activities.values().any(|a| a.subject_id == aid && a.goal_refs.iter().any(|g| g == goal_id) && matches!(a.status, ActivityStatus::Suspending | ActivityStatus::Suspended)) {
+            return None;
+        }
+        // The revisions of the worlds the step's facts came from, as the kernel last read them (spec 4.3, 11.1): the
+        // world refuses the step if it has moved since, and the actor re-reads and revalidates (BA-CAR-001 AN-02.T3).
+        // While events the kernel read from such a world are still carried, the actor's beliefs are behind them: the
+        // step waits for them, as it waits for its window, and the actor decides again at the next tick.
+        let expected_revisions = match self.expected_revisions_for(aid, actions, step) {
+            Ok(expected) => expected,
+            Err(_) => {
+                if let Some(a) = self.agents.get_mut(aid) {
+                    a.next_decision_tick = a.next_decision_tick.min(now + 1);
+                }
+                return None;
+            }
+        };
+        let epoch = self.fidelity.leases.current(aid).map_or(1, |l| l.epoch);
+        // The limit on outstanding requests holds new work back before anything is reserved for it (spec 18).
+        if self.cfg.deployment_mode != DeploymentMode::Observation && self.outstanding() >= self.cfg.max_outstanding_requests {
+            return None;
+        }
+        let seq = self.next_intent_seq;
+        let intent_id = format!("intent.{seq}");
+        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
+        // Spec 2.3, V-003: Observation mode emits uncommitted proposals only and acquires no reservations.
+        // Spec 10.1, 11.3, AN-06.T3: otherwise acquire required reservations in stable order before dispatching.
+        let reservations = if self.cfg.deployment_mode == DeploymentMode::Observation {
+            Vec::new()
+        } else if let Some(req_res) = action_def.as_ref().map(|a| &a.required_reservations).filter(|r| !r.is_empty()) {
+            match self.acquire_reservations(&intent_id, aid, req_res, &parameters, deadline_tick) {
+                Ok(ids) => ids,
+                Err(_) => {
+                    self.record_event(aid, event::RESERVATION_CONFLICT, &action_id, "RESOURCE_BUSY");
+                    return None;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        self.next_intent_seq += 1;
+        let intent = ActionIntent {
+            intent_id: intent_id.clone(),
+            agent_id: aid.to_string(),
+            action_type: action_id,
+            parameters,
+            requested_tick: now,
+            deadline_tick,
+            expected_revisions,
+            idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
+            execution_epoch: epoch,
+            status: IntentStatus::Proposed,
+            executor_id: self.fidelity.leases.current(aid).map_or("executor:default".into(), |l| l.holder.clone()),
+            progress: 0,
+            reservations,
+        };
+        if self.cfg.deployment_mode == DeploymentMode::Observation {
+            // V-003: Observation mode emits proposals only, never dispatches mutations.
+            self.observation_proposals.push(intent);
+            return None;
+        }
+        let mut dispatched = intent;
+        dispatched.status = IntentStatus::Dispatched;
+        let basis = self.basis_of(aid, step);
+        self.intent_basis.insert(dispatched.intent_id.clone(), basis);
+        self.intent_steps.insert(dispatched.intent_id.clone(), step.to_string());
+        self.intent_basis_order.push_back(dispatched.intent_id.clone());
+        while self.intent_basis_order.len() > MAX_INTENT_BASIS {
+            if let Some(old) = self.intent_basis_order.pop_front() {
+                self.intent_basis.remove(&old);
+            }
+        }
+        // The intent and its reservations are the actor's active activity's for this goal (A4.2: `active_intent_ids`,
+        // `reservation_refs`): its outcome is the activity's progress.
+        for activity in self.activities.values_mut().filter(|a| a.subject_id == aid && a.status == ActivityStatus::Active && a.goal_refs.iter().any(|g| g == goal_id)) {
+            activity.active_intent_ids.push(dispatched.intent_id.clone());
+            activity.reservation_refs.extend(dispatched.reservations.iter().cloned());
+            activity.revision += 1;
+        }
+        self.intents.insert(dispatched.intent_id.clone(), dispatched);
+        Some(intent_id)
+    }
+
+    /// How many of an actor's intents have no terminal outcome yet.
+    /// Whether the subject decides as an individual (spec 12.1: the aggregate profile's decision representation is
+    /// "Cohort or group"): every active profile but `Aggregate`. A subject at the aggregate profile selects no goal,
+    /// plans nothing, sends no intent, answers no assignment or proposal and is offered no work, until a profile
+    /// change (an expansion, a revert, a host's request) makes it individual again. Its beliefs, needs and
+    /// obligations stay as they are for that moment. A subject that is not an actor record (a collective) is not at
+    /// a profile and is not held back here.
+    pub fn decides_individually(&self, agent_id: &str) -> bool {
+        !self.agents.get(agent_id).map_or(false, |a| a.fidelity == FidelityProfile::Aggregate)
+    }
+
+    /// The cohort whose ledger holds the subject, if any.
+    pub fn cohort_of(&self, agent_id: &str) -> Option<&str> {
+        self.fidelity.cohorts.iter().find(|(_, c)| c.member_ids.iter().any(|m| m == agent_id)).map(|(id, _)| id.as_str())
+    }
+
+    pub(crate) fn open_intents_of(&self, agent_id: &str) -> usize {
+        self.intents.values().filter(|i| i.agent_id == agent_id && !i.status.is_terminal()).count()
+    }
+
+    /// The step of a shared plan `agent_id` has accepted and not yet issued an intent for (A5.3: "shared plans with
+    /// subject-specific tasks"): the issuing collective, the assignment, the step and the collective's goal. The
+    /// earliest assignment first.
+    fn assigned_step(&self, agent_id: &str) -> Option<(String, String, String, String)> {
+        self.assignments.values().filter(|a| a.recipient_id == agent_id && a.status == AssignmentStatus::Active).find_map(|a| {
+            let col = self.collectives.get(&a.issuer_id)?;
+            let task = col.shared_plan.iter().find(|t| t.assignment_id.as_deref() == Some(a.assignment_id.as_str()) && t.intent_id.is_none() && t.status == AssignmentStatus::Active)?;
+            Some((a.issuer_id.clone(), a.assignment_id.clone(), task.action_step.clone(), col.active_goal.clone().unwrap_or_default()))
+        })
+    }
+
+    /// An actor's turn at the work it accepted (A5.2, A5.3): the assigned step is put to the decision point as the
+    /// actor's next action when a point is installed, and is then the actor's own intent, recorded against the
+    /// step so the intent's outcome is the assignment's. Returns whether an intent went out.
+    fn work_assignment(&mut self, aid: &str) -> bool {
+        let Some((collective_id, assignment_id, step, goal_id)) = self.assigned_step(aid) else { return false };
+        let now = self.tick;
+        if let Some(point) = self.decision_point.as_mut() {
+            let empty = BeliefStore::default();
+            let bs = self.beliefs.get(aid).unwrap_or(&empty);
+            let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.to_string(), tick: now, goal_id: goal_id.clone(), candidates: vec![candidate_for(bs, &step)], relationships: bs.relationships.clone() };
+            if point.decide(&request) != crate::decision::DecisionAnswer::Choose(0) {
+                return false;
+            }
+        }
+        // The recipient does the step as one of its own actions: its profile's, not every action loaded (A5.2).
+        let actions = self.profile_for(aid).1;
+        let Some(intent_id) = self.dispatch_step(aid, &step, &actions, &goal_id) else { return false };
+        if let Some(task) = self.collectives.get_mut(&collective_id).and_then(|c| c.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id.as_str()))) {
+            task.intent_id = Some(intent_id);
+        }
+        true
+    }
+
+    /// The assignment whose step `intent_id` carries out, if it is still active.
+    fn assignment_of_intent(&self, intent_id: &str) -> Option<String> {
+        self.collectives
+            .values()
+            .flat_map(|c| c.shared_plan.iter())
+            .find(|t| t.intent_id.as_deref() == Some(intent_id))
+            .and_then(|t| t.assignment_id.clone())
+            .filter(|id| self.assignments.get(id).map_or(false, |a| a.status == AssignmentStatus::Active))
+    }
+
+    /// The basis of a grounded plan step for an agent: the goal, its terms, and the cited beliefs that the
+    /// step's target and preconditions rest on.
+    /// The facts a grounded step rests on (spec 10.2, 10.3): for each bound parameter its target's believed fact and
+    /// the binding's other conditions, and the action's preconditions with the binding put in.
+    fn step_fact_keys(actions: &[AgentActionDef], step: &str) -> Vec<String> {
+        let (action_id, params) = crate::motivation::split_grounded(step);
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(def) = actions.iter().find(|a| a.id == action_id) {
+            let subst = |text: &str| {
+                params.as_map().map_or(text.to_string(), |m| m.iter().fold(text.to_string(), |acc, (n, v)| acc.replace(&format!("{{{n}}}"), v.as_str().unwrap_or(""))))
+            };
+            for p in &def.parameters {
+                if let Some(target) = params.get(&p.name).and_then(Value::as_str) {
+                    keys.push(format!("{target}.{}", p.believed));
+                    keys.extend(p.also.iter().map(|(predicate, _)| format!("{target}.{predicate}")));
+                }
+            }
+            keys.extend(def.preconditions.keys().map(|k| subst(k)));
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Records, for this step, the revision `head` names for `world` when the read reached that head (`read_to`) and
+    /// the kernel perceived all of it, so its actors' beliefs from that world are what the world held at that
+    /// revision. A read that stopped short of the head, or events of that world still carried for want of room, leave it
+    /// pending: its actors' beliefs are behind it, and a step resting on its facts waits for the next read.
+    fn note_revision(&mut self, world: &str, read_to: u64, head: Option<(u64, String)>) {
+        let Some((head_cursor, revision)) = head else { return };
+        if read_to >= head_cursor && self.deferred_events.iter().all(|d| d.source.as_deref().unwrap_or(&d.event.source) != world) {
+            self.pending_revisions.remove(world);
+            self.provider_revisions.insert(world.to_string(), revision);
+        } else {
+            self.provider_revisions.remove(world);
+            self.pending_revisions.insert(world.to_string(), revision);
+        }
+    }
+
+    /// The revisions a step's intent expects (spec 4.3: "Include expected revisions in commands"; 11.1
+    /// `expected_revisions`): for each world a fact the step rests on came from (a belief's source: the world, its
+    /// snapshot or a query to it), the revision the kernel last read that world at, keyed by the world's instance id
+    /// as `nexus::Intent` keys it. A step that rests on nothing a world said expects nothing. `Err` names a world the
+    /// step rests on whose read events are still carried (`pending_revisions`): the actor's beliefs are behind what
+    /// the kernel read, and no revision it could name is the one they hold.
+    fn expected_revisions_for(&self, agent_id: &str, actions: &[AgentActionDef], step: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+        let mut expected = BTreeMap::new();
+        let Some(bs) = self.beliefs.get(agent_id) else { return Ok(expected) };
+        for key in Self::step_fact_keys(actions, step) {
+            let Some((subject, predicate)) = crate::content::split_fact(&key) else { continue };
+            let Some(belief) = bs.beliefs.get(&(subject.to_string(), predicate.to_string())) else { continue };
+            for source in &belief.sources {
+                let world = source_provider(source);
+                if self.pending_revisions.contains_key(world) {
+                    return Err(world.to_string());
+                }
+                if let Some(revision) = self.provider_revisions.get(world) {
+                    expected.insert(world.to_string(), revision.clone());
+                }
+            }
+        }
+        Ok(expected)
+    }
+
+    fn basis_of(&self, agent_id: &str, step: &str) -> Value {
+        let empty = BeliefStore::default();
+        let bs = self.beliefs.get(agent_id).unwrap_or(&empty);
+        let (action_id, params) = crate::motivation::split_grounded(step);
+        let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
+        let choice = self.goal_choices.get(agent_id).and_then(|c| c.iter().find(|b| b.goal_id == goal_id));
+        let keys = Self::step_fact_keys(&self.actions, step);
+        Value::map([
+            ("agent", agent_id.into()),
+            ("action", action_id.as_str().into()),
+            ("parameters", params.clone()),
+            ("goal", goal_id.as_str().into()),
+            ("utility", choice.map_or(Value::Null, |c| c.utility.into())),
+            ("terms", choice.map_or(Value::List(vec![]), |c| Value::List(c.terms.iter().map(|(n, v)| Value::map([("term", n.as_str().into()), ("value", v.map_or(Value::Unknown, Value::Int))])).collect()))),
+            ("goal_beliefs", choice.map_or(Value::List(vec![]), |c| Value::List(c.beliefs.clone()))),
+            ("action_beliefs", Value::List(keys.iter().map(|k| bs.cite(k)).collect())),
+        ])
+    }
+
+    /// The decision profile a subject resolves to (addendum A6.1): the most specific whose binding matches it,
+    /// `None` when none does (the subject decides as the kernel always did), and an error naming both when two
+    /// match it alike. Read again from the agent's record after a restore: nothing of it is saved.
+    pub fn decision_profile_for(&self, agent_id: &str) -> std::result::Result<Option<DecisionProfile>, AmbiguousProfile> {
+        let Some(a) = self.agents.get(agent_id) else {
+            // A collective resolves as a subject of its own, by its id or the archetype `collective` (A5.1: "decision
+            // profile"); it holds no memberships and decides at the individual fidelity.
+            if self.collectives.contains_key(agent_id) {
+                return DecisionProfile::resolve(self.decision_profiles.values(), agent_id, "collective", &BTreeSet::new(), FidelityProfile::Individual.as_str()).map(|p| p.cloned());
+            }
+            return Ok(None);
+        };
+        DecisionProfile::resolve(self.decision_profiles.values(), agent_id, &a.archetype, &a.memberships, a.fidelity.as_str()).map(|p| p.cloned())
+    }
+
+    /// The goals and actions a subject uses: its override profile, else its archetype's (for an individual agent,
+    /// its declared archetype; for a registered collective, `"collective"`, matching `decision_profile_for`, addendum
+    /// A5 and A6.1), else everything registered.
+    ///
+    /// An override that names a profile the kernel has not loaded gives the subject nothing to choose from: it fails
+    /// closed (addendum A6.1; BA-CAR-001 AN-04.T1, AN-11.T3), and a restore refuses a snapshot whose override names one.
+    pub fn profile_for(&self, agent_id: &str) -> (Vec<GoalDef>, Vec<AgentActionDef>) {
+        if self.profile_overrides.get(agent_id).map_or(false, |pid| !self.profiles.contains_key(pid)) {
+            return (Vec::new(), Vec::new());
+        }
+        let profile = self
+            .profile_overrides
+            .get(agent_id)
+            .map(String::as_str)
+            .or_else(|| self.agents.get(agent_id).map(|a| a.archetype.as_str()))
+            .or_else(|| self.collectives.contains_key(agent_id).then_some("collective"))
+            .and_then(|pid| self.profiles.get(pid));
+        match profile {
+            None => (self.goals.clone(), self.actions.clone()),
+            Some(p) => (
+                self.goals.iter().filter(|g| p.goals.is_empty() || p.goals.contains(&g.id)).cloned().collect(),
+                self.actions.iter().filter(|a| p.actions.is_empty() || p.actions.contains(&a.id)).cloned().collect(),
+            ),
+        }
+    }
+
+    /// Hands newly dispatched intents to their executor (spec 11.2 Dispatched -> Running; spec 16 `al_poll` returns
+    /// executor intents). Each intent is handed over once, in intent-id order; the executor reports its terminal
+    /// result through `apply_outcome`, or the kernel reconciles it after its deadline.
+    pub fn take_dispatched(&mut self) -> Vec<ActionIntent> {
+        let mut out = Vec::new();
+        // A negotiation message is the kernel's own to carry out, in its tick (AN-07): no executor is handed one.
+        for i in self.intents.values_mut().filter(|i| i.status == IntentStatus::Dispatched && !negotiation::is_message(&i.action_type)) {
+            i.status = IntentStatus::Running;
+            out.push(i.clone());
+        }
+        out
+    }
+
+    /// The cancellations the kernel asks of executors (A4.5 step 2), by intent id with the reason, oldest id first;
+    /// taken, they are the host's to carry out. An intent that ends before they are taken needs none.
+    pub fn take_cancellations(&mut self) -> Vec<(String, String)> {
+        let open: Vec<(String, String)> = std::mem::take(&mut self.cancel_requests).into_iter().filter(|(i, _)| self.intents.get(i).map_or(false, |x| !x.status.is_terminal())).collect();
+        open
+    }
+
+    /// Ends an intent nobody has taken (`Dispatched`) as cancelled, with its reservations, and asks the executor of one
+    /// already under way to stop it (`cancel_requests`); `intent.cancelled` says which and why.
+    fn withdraw_intent(&mut self, intent_id: &str, reason: &str) {
+        let Some(intent) = self.intents.get(intent_id) else { return };
+        let agent = intent.agent_id.clone();
+        match intent.status {
+            IntentStatus::Dispatched => {
+                let outcome = ActionOutcome { intent_id: intent_id.into(), outcome_id: format!("{intent_id}:{}", reason.to_lowercase()), status: IntentStatus::Cancelled, completion_tick: self.tick, effects: Value::Null, event_refs: vec![], reason_code: reason.into() };
+                if self.apply_outcome_unchecked(outcome).is_ok() {
+                    self.record_event(&agent, event::INTENT_CANCELLED, intent_id, reason);
+                }
+            }
+            s if !s.is_terminal() => {
+                self.cancel_requests.insert(intent_id.into(), reason.into());
+                self.record_event(&agent, event::INTENT_CANCELLED, intent_id, &format!("{reason}_REQUESTED"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Intents whose outcome is not yet known, for an executor or adapter to reconcile after a restore.
+    pub fn outstanding_intents(&self) -> Vec<&ActionIntent> {
+        self.intents.values().filter(|i| !i.status.is_terminal()).collect()
+    }
+
     /// Submits a manual or adapter-driven intent through the durable operation journal.
-    /// Rejects world-changing submissions in Observation mode (V-003) and validates execution epoch (V-012).
+    /// Rejects world-changing submissions in Observation mode (V-003), allows idempotent replay of an identical
+    /// existing intent (`agent_id`, `action_type`, `parameters`, `idempotency_key`), refuses reuse of an existing
+    /// intent or operation id with different content (`DuplicateConflict`, spec 7.2, NEXUS §9, GEN-05), validates
+    /// execution epoch (V-012), and lifts `next_intent_seq` past any numeric `intent.<n>` suffix so live and
+    /// restored counters agree (spec 7.2).
     pub fn submit_intent(&mut self, mut intent: ActionIntent) -> Result<String> {
+        self.reject_if_not_accepting_work("submit_intent")?;
+        if !self.action_allows_executor(&intent.action_type, &intent.executor_id) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("executor {} is not permitted for action {}", intent.executor_id, intent.action_type),
+            ));
+        }
         if self.cfg.deployment_mode == DeploymentMode::Observation {
             intent.status = IntentStatus::Proposed;
             let id = intent.intent_id.clone();
             self.observation_proposals.push(intent);
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observation mode forbids mutating intent {id}")));
         }
+        // An intent already in the journal is accepted again only when its semantic content matches (spec 7.2:
+        // "Do not reuse an identifier within a simulation instance"; NEXUS §9: "Return the original receipt on
+        // identical duplicate submission. Reject the same ID with a different payload").
+        if let Some(existing) = self.intents.get(&intent.intent_id) {
+            if existing.agent_id == intent.agent_id
+                && existing.action_type == intent.action_type
+                && existing.parameters == intent.parameters
+                && existing.idempotency_key == intent.idempotency_key
+            {
+                return Ok(intent.intent_id);
+            }
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("intent {} already exists with different content", intent.intent_id),
+            ));
+        }
+        if self.nexus_receipts.contains_key(&intent.intent_id) {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("operation id {} already used", intent.intent_id),
+            ));
+        }
+        if self.retired_ids.contains(&intent.agent_id) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "a retired actor cannot submit an intent"));
+        }
         self.fidelity.validate_epoch(&intent.agent_id, &intent.executor_id, intent.execution_epoch)?;
         let id = intent.intent_id.clone();
+        if let Some(n) = id.strip_prefix("intent.").and_then(|s| s.parse::<u64>().ok()) {
+            self.next_intent_seq = self.next_intent_seq.max(n.saturating_add(1));
+        }
         intent.status = IntentStatus::Dispatched;
         self.intents.insert(id.clone(), intent);
         Ok(id)
     }
 
-    /// Applies an authoritative terminal outcome idempotently (V-009).
-    /// Returns `Ok(true)` if applied, `Ok(false)` if already applied (duplicate delivery ignored).
+    /// Applies a terminal outcome an executor reports without naming itself (the outcome of spec 11.2), idempotently
+    /// (V-009). Returns `Ok(true)` if applied, `Ok(false)` if already applied (duplicate delivery ignored).
+    ///
+    /// An outcome that names nobody is taken as the word of the executor the intent went to, and is fenced as that
+    /// executor's report would be. After a hand-over moved the intent to a new lease it could be the fenced executor's
+    /// as well as the new one's, so it is refused with `NotAuthorised`, one `outcome.rejected` event
+    /// (`REPORTER_REQUIRED`) and no other change; the executor that holds the actor reports under its own name and
+    /// epoch (`apply_outcome_from`) (spec 12.2: "Reject stale executor commands with an old epoch"; I-14: "Revoked
+    /// epoch cannot commit effects"; BA-CAR-001 AN-10.T3). A world's receipt through the contract is the authority's
+    /// word, not an executor's, and is applied by `DecisionCollector::apply_outcome`.
+    /// Checks whether `outcome.outcome_id` was already applied (spec 11.2, NEXUS §9, I-12; BA-CAR-002 INT-02.T2).
+    /// Returns `Ok(Some(false))` for an identical duplicate (or a legacy snapshot entry with no recorded hash),
+    /// `Err(DuplicateConflict)` for a conflicting payload under the same `outcome_id` with zero mutation, and
+    /// `Ok(None)` when this `outcome_id` has not yet been applied.
+    fn check_applied_outcome(&self, outcome: &ActionOutcome) -> Result<Option<bool>> {
+        if let Some(prev_hash) = self.applied_outcomes.get(&outcome.outcome_id) {
+            if let Some(prev) = prev_hash {
+                if prev != &outcome.payload_hash() {
+                    return Err(NexusError::new(
+                        ErrorCode::DuplicateConflict,
+                        format!("outcome {} already applied with a different payload", outcome.outcome_id),
+                    ));
+                }
+            }
+            return Ok(Some(false));
+        }
+        Ok(None)
+    }
+
+    /// Authoritative consumed resources recorded on the terminal outcome of `intent_id` (spec §11.2, tw 409).
+    pub fn consumed_resources_for(&self, intent_id: &str) -> Option<&BTreeMap<String, i64>> {
+        self.outcome_consumed_resources.get(intent_id)
+    }
+
     pub fn apply_outcome(&mut self, outcome: ActionOutcome) -> Result<bool> {
-        if !self.applied_outcomes.insert(outcome.outcome_id.clone()) {
-            return Ok(false);
+        if let Some(dup) = self.check_applied_outcome(&outcome)? {
+            return Ok(dup);
+        }
+        if self.handed_over.contains(&outcome.intent_id) {
+            let agent_id = self.intents.get(&outcome.intent_id).map(|i| i.agent_id.clone()).unwrap_or_default();
+            self.record_event(&agent_id, event::OUTCOME_REJECTED, &outcome.intent_id, "REPORTER_REQUIRED");
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("intent {} was handed over: its outcome must name the executor that reports it and its epoch", outcome.intent_id),
+            ));
+        }
+        self.apply_outcome_of_record(outcome)
+    }
+
+    /// Applies an outcome as the word of the intent's executor of record: the authority's answer (a world's receipt
+    /// through the contract, a provider's status at reconciliation) or an unnamed executor report `apply_outcome`
+    /// admitted.
+    fn apply_outcome_of_record(&mut self, outcome: ActionOutcome) -> Result<bool> {
+        let Some(intent) = self.intents.get(&outcome.intent_id) else { return self.apply_outcome_unchecked(outcome) };
+        let (executor_id, execution_epoch) = (intent.executor_id.clone(), intent.execution_epoch);
+        self.apply_outcome_from(outcome, &executor_id, execution_epoch)
+    }
+
+    /// Records confirmed progress (`0..=1000`) on an open intent from the executor holding the actor's current lease
+    /// at `execution_epoch` (spec 12.2, NEXUS §13, I-14; BA-CAR-002 INT-02.T1). A late or wrong-epoch report is
+    /// refused with `NotAuthorised`, one `outcome.rejected` (`STALE_EPOCH`) event, and zero state mutation; a
+    /// non-monotonic regression or out-of-range value is refused without mutation.
+    pub fn report_intent_progress_from(&mut self, intent_id: &str, progress: i64, executor_id: &str, execution_epoch: u64) -> Result<i64> {
+        let (agent_id, current_executor, current_epoch, status, current_progress) = {
+            let intent = self
+                .intents
+                .get(intent_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {intent_id}")))?;
+            (intent.agent_id.clone(), intent.executor_id.clone(), intent.execution_epoch, intent.status, intent.progress)
+        };
+        let lease_fenced = self.fidelity.leases.current(&agent_id).is_some()
+            && self.fidelity.validate_epoch(&agent_id, executor_id, execution_epoch).is_err();
+        if lease_fenced || current_executor != executor_id || current_epoch != execution_epoch {
+            self.record_event(&agent_id, event::OUTCOME_REJECTED, intent_id, "STALE_EPOCH");
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("stale executor progress report for intent {intent_id} (executor {executor_id} epoch {execution_epoch})"),
+            ));
+        }
+        if status.is_terminal() {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("intent {intent_id} is already {}", status.as_str())));
+        }
+        if !(0..=1000).contains(&progress) {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("intent progress {progress} must be in 0..=1000")));
+        }
+        if progress < current_progress {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("intent {intent_id} progress {progress} cannot regress below confirmed progress {current_progress}"),
+            ));
+        }
+        let intent = self.intents.get_mut(intent_id).expect("checked above");
+        intent.progress = progress;
+        Ok(intent.progress)
+    }
+
+    /// Records confirmed progress units on an active (or suspending) `ActivityInstance` from the executor holding
+    /// the subject's current lease at `execution_epoch` (addendum A4.1, A4.2, A10; NEXUS §13, I-14; BA-CAR-002
+    /// INT-02.T1). A late or wrong-epoch report is refused with `NotAuthorised`, one `outcome.rejected`
+    /// (`STALE_EPOCH`) event, and zero state mutation.
+    pub fn report_activity_progress_from(&mut self, activity_id: &str, units: i64, executor_id: &str, execution_epoch: u64) -> Result<i64> {
+        let (subject_id, act_executor, act_epoch, status) = {
+            let act = self
+                .activities
+                .get(activity_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown activity {activity_id}")))?;
+            (act.subject_id.clone(), act.executor_id.clone(), act.execution_epoch, act.status)
+        };
+        let lease_fenced = self.fidelity.leases.current(&subject_id).is_some()
+            && self.fidelity.validate_epoch(&subject_id, executor_id, execution_epoch).is_err();
+        let act_fenced = act_executor.as_deref().is_some_and(|e| e != executor_id)
+            || act_epoch.is_some_and(|ep| ep != execution_epoch);
+        if lease_fenced || act_fenced {
+            self.record_event(&subject_id, event::OUTCOME_REJECTED, activity_id, "STALE_EPOCH");
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("stale executor progress report for activity {activity_id} (executor {executor_id} epoch {execution_epoch})"),
+            ));
+        }
+        if !matches!(status, ActivityStatus::Active | ActivityStatus::Suspending) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("activity {activity_id} is {} and cannot record progress", status.as_str()),
+            ));
+        }
+        let act = self.activities.get_mut(activity_id).expect("checked above");
+        act.record_confirmed_progress(units)?;
+        if act.status == ActivityStatus::Suspending && act.confirmed_units >= act.required_units {
+            act.transition(ActivityStatus::Completed)?;
+        }
+        Ok(act.confirmed_units)
+    }
+
+    /// Applies an outcome an executor reports under its own name and the epoch of the lease it acted under (an
+    /// outcome message that names `executor_id` and `execution_epoch`, read by `ActionOutcome::reporter_of`). It is
+    /// taken only from the executor that holds the actor's lease at that epoch: a report from one a transition or a
+    /// hand-over fenced is refused with `NotAuthorised`, one `outcome.rejected` event (`STALE_EPOCH`) and no other
+    /// change (spec 12.2, "Reject stale executor commands with an old epoch"; I-14; BA-CAR-001 AN-10.T3).
+    pub fn apply_outcome_from(&mut self, outcome: ActionOutcome, executor_id: &str, execution_epoch: u64) -> Result<bool> {
+        if let Some(dup) = self.check_applied_outcome(&outcome)? {
+            return Ok(dup);
+        }
+        if let Some(intent) = self.intents.get(&outcome.intent_id) {
+            if self.fidelity.leases.current(&intent.agent_id).is_some() && self.fidelity.validate_epoch(&intent.agent_id, executor_id, execution_epoch).is_err() {
+                let agent_id = intent.agent_id.clone();
+                self.record_event(&agent_id, event::OUTCOME_REJECTED, &outcome.intent_id, "STALE_EPOCH");
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("stale executor outcome for intent {} (executor {executor_id} epoch {execution_epoch})", outcome.intent_id),
+                ));
+            }
+        }
+        self.apply_outcome_unchecked(outcome)
+    }
+
+    fn apply_outcome_unchecked(&mut self, outcome: ActionOutcome) -> Result<bool> {
+        if let Some(dup) = self.check_applied_outcome(&outcome)? {
+            return Ok(dup);
+        }
+        // Validate explicit consumed_resources before mutating any state (spec §11.2, tw 409).
+        let consumed = outcome.consumed_resources()?;
+        // An outcome for an intent the journal does not hold (one never issued, or one closed and removed under
+        // the retention rule) is refused, and leaves no record of itself behind.
+        if !self.intents.contains_key(&outcome.intent_id) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)));
+        }
+        self.applied_outcomes.insert(outcome.outcome_id.clone(), Some(outcome.payload_hash()));
+        if !consumed.is_empty() {
+            self.outcome_consumed_resources.insert(outcome.intent_id.clone(), consumed);
         }
         let intent = self
             .intents
             .get_mut(&outcome.intent_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown intent {}", outcome.intent_id)))?;
         intent.status = outcome.status;
+        if outcome.status.is_terminal() && self.cfg.journal_retention_ticks.is_some() {
+            self.journal_closed.insert(outcome.intent_id.clone(), (self.tick, outcome.outcome_id.clone()));
+        }
         let agent_id = intent.agent_id.clone();
+        let intent_parameters = intent.parameters.clone();
+        let intent_action = intent.action_type.clone();
+        let intent_reservations = intent.reservations.clone();
+        // An intent that carries out a step of a shared plan reports to the collective, not to the actor's own
+        // plan (A5.3: "Propagate outcomes upward only through permitted reports"): committed, the assignment is
+        // fulfilled; ended any other way, it failed and the collective's configured response follows.
+        let assigned = if outcome.status.is_terminal() { self.assignment_of_intent(&outcome.intent_id) } else { None };
+        // A negotiation message, and the world action a proposal's commitment is, are not steps of the actor's own
+        // plan either: the first is closed here, the second settles its proposal.
+        let settles = self.negotiations.proposals.values().any(|p| p.commit_intent_id.as_deref() == Some(outcome.intent_id.as_str()));
+        // A message the actor sent as a step of its own plan (an opening offer) is that plan's step.
+        let own_step = assigned.is_none() && !settles && (!negotiation::is_message(&intent_action) || self.intent_steps.contains_key(&outcome.intent_id));
+        if settles && outcome.status.is_terminal() {
+            self.settle_from_outcome(&outcome);
+        }
+        if let Some(assignment_id) = assigned.as_deref() {
+            let reason = if outcome.reason_code.is_empty() { outcome.status.as_str() } else { outcome.reason_code.as_str() };
+            self.report_assignment_outcome(assignment_id, outcome.status == IntentStatus::Committed, reason)?;
+        }
+        if outcome.status.is_terminal() {
+            self.release_reservations_for(&outcome.intent_id);
+            // Action completion is a decision event (spec 13).
+            let now = self.tick;
+            if let Some(a) = self.agents.get_mut(&agent_id) {
+                a.next_decision_tick = a.next_decision_tick.min(now);
+            }
+            if matches!(outcome.status, IntentStatus::Committed | IntentStatus::Failed) {
+                self.report_to_collectives(&agent_id, &intent_parameters, outcome.status == IntentStatus::Committed, &outcome.reason_code);
+            }
+        }
+        let step = if outcome.status.is_terminal() { self.intent_steps.remove(&outcome.intent_id) } else { None };
+        // A failed outcome, and a refusal at admission (spec 11.2: `Validating --> Rejected`, as a receipt `rejected`
+        // says it), are a failed outcome for the step (spec 10.3: replan after an invalid action; spec 13: action
+        // completion is a decision event): the step cools down, so the plan is made again without it and the actor
+        // tries something else instead of sending what the owner refused on every tick.
+        // A refusal because the world moved since the step was grounded (`REVISION_CONFLICT`) is not a refusal of the
+        // step: the actor re-reads the facts and revalidates the step before it goes out again, and replans only
+        // when the step no longer holds (spec 4.3: "On a conflict ... Re-read the necessary facts. Revalidate the
+        // action. Replan only when necessary"; 18: "Revision conflict | Refresh facts and revalidate"). It does not
+        // cool down, and the plan stands; `dispatch_step` checks the binding against what the actor then believes.
+        let revision_conflict = outcome.reason_code == ErrorCode::RevisionConflict.as_str();
+        if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) && !revision_conflict {
+            let action_id = crate::motivation::split_grounded(step.as_deref().unwrap_or(&intent_action)).0;
+            let step_key = step.clone().unwrap_or_else(|| intent_action.clone());
+            if let Some(rp) = self.action_retry_policies.get(&action_id).cloned() {
+                let rk = (agent_id.clone(), step_key.clone());
+                let count = self.action_retry_counts.get(&rk).copied().unwrap_or(0).saturating_add(1);
+                self.action_retry_counts.insert(rk, count);
+                if count >= rp.max_retries {
+                    self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, &step_key, "RETRY_EXHAUSTED", outcome.event_refs.clone());
+                } else if rp.backoff_ticks > 0 {
+                    let until = self.tick.saturating_add(rp.backoff_ticks);
+                    self.failure_cooldowns.insert((agent_id.clone(), step_key.clone()), until);
+                    let reason = if outcome.status == IntentStatus::Failed { "FAILED" } else { "REJECTED" };
+                    self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, &step_key, reason, outcome.event_refs.clone());
+                }
+            } else {
+                let ticks = self.action_failure_cooldowns.get(&action_id).copied().unwrap_or(self.cfg.failure_cooldown_ticks);
+                if let Some(step_s) = step.as_ref().filter(|_| ticks > 0) {
+                    let until = self.tick + ticks;
+                    self.failure_cooldowns.insert((agent_id.clone(), step_s.clone()), until);
+                    let reason = if outcome.status == IntentStatus::Failed { "FAILED" } else { "REJECTED" };
+                    self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, step_s, reason, outcome.event_refs.clone());
+                }
+            }
+        }
         if outcome.status == IntentStatus::Committed {
-            if let Some(plan) = self.plans.get_mut(&agent_id) {
+            if let Some(step_key) = step.as_deref() {
+                self.action_retry_counts.remove(&(agent_id.clone(), step_key.to_string()));
+            }
+            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
                 plan.advance();
+            }
+            // A committed outcome of an intent an activity holds (A4.2: `active_intent_ids`) is a committed effect of
+            // the activity, and counts as one confirmed unit of its progress, in its definition's units; a failed
+            // outcome is none (addendum A4.1: "Use the intent and outcome protocol in base §11. Progress must
+            // distinguish estimated progress, confirmed progress, and committed effects").
+            for activity in self.activities.values_mut().filter(|a| a.active_intent_ids.contains(&outcome.intent_id)) {
+                activity.record_confirmed_progress(1)?;
+                // A suspension pending this outcome that the outcome completes is a completion (A4.3).
+                if activity.status == ActivityStatus::Suspending && activity.confirmed_units >= activity.required_units {
+                    activity.transition(ActivityStatus::Completed)?;
+                }
             }
             // Apply any need satisfaction reported in committed outcome effects
             if let Some(sat) = outcome.effects.get("satisfy_need").and_then(Value::as_str) {
@@ -887,9 +6455,26 @@ impl AnimusKernel {
                     a.location = Some(loc.into());
                 }
             }
-        } else if outcome.status == IntentStatus::Failed {
-            if let Some(plan) = self.plans.get_mut(&agent_id) {
+        } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) && !revision_conflict {
+            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
                 plan.valid = false;
+            }
+        }
+        // An activity's intent that has an outcome is no longer outstanding, nor are its reservations; a suspension
+        // that waited for it is complete (A4.3: "Use a pending state while an action outcome is unknown").
+        if outcome.status.is_terminal() {
+            let mut suspended: Vec<(String, String, String)> = Vec::new();
+            for activity in self.activities.values_mut().filter(|a| a.active_intent_ids.contains(&outcome.intent_id)) {
+                activity.active_intent_ids.retain(|i| i != &outcome.intent_id);
+                activity.reservation_refs.retain(|r| !intent_reservations.contains(r));
+                activity.revision += 1;
+                if activity.status == ActivityStatus::Suspending && activity.active_intent_ids.is_empty() {
+                    activity.transition(ActivityStatus::Suspended)?;
+                    suspended.push((activity.subject_id.clone(), activity.activity_id.clone(), activity.interruption_cause.clone().unwrap_or_default()));
+                }
+            }
+            for (subject, id, cause) in suspended {
+                self.record_caused_event(&subject, event::ACTIVITY_SUSPENDED, &id, &cause, outcome.event_refs.clone());
             }
         }
         Ok(true)
@@ -918,11 +6503,11 @@ impl AnimusKernel {
             _ => IntentStatus::Reconciling,
         };
         if final_status.is_terminal() {
-            self.apply_outcome(ActionOutcome {
+            self.apply_outcome_of_record(ActionOutcome {
                 intent_id: intent_id.into(),
                 outcome_id: format!("reconciled:{idemp}"),
                 status: final_status,
-                completion_tick: self.tick,
+                completion_tick: 0,
                 effects: Value::Null,
                 event_refs: receipt.event_refs,
                 reason_code: "RECONCILED".into(),
@@ -933,6 +6518,60 @@ impl AnimusKernel {
 
     /// Canonical state value for deterministic hashing and replay comparison (V-014).
     pub fn canonical_state(&self) -> Value {
+        let mut v = self.canonical_base();
+        // Written only when there are any, so a kernel without them keeps its hash: the assignment ledger, the
+        // collectives with their delegated scopes (A5), and the adaptation estimates with their applied keys (A8).
+        if let Value::Map(m) = &mut v {
+            if !self.assignments.is_empty() {
+                m.insert("assignments".into(), self.assignments_value());
+            }
+            if !self.collectives.is_empty() {
+                m.insert("collectives".into(), Value::Map(self.collectives.iter().map(|(id, c)| (id.clone(), c.to_value())).collect()));
+            }
+            if !self.negotiations.is_empty() {
+                m.insert("negotiations".into(), self.negotiations.to_value());
+            }
+            // Spec 17: "A kernel snapshot must contain ... reservations". What is held, the limits the kernel was
+            // given and the counter its reservation ids come from; and the temporal constraints plans are checked
+            // against (AN-06).
+            if !self.active_reservations.is_empty() || !self.resource_capacities.is_empty() || !self.scope_capacities.is_empty() || self.next_reservation_seq != 1 {
+                let capacities = |c: &BTreeMap<String, usize>| Value::Map(c.iter().map(|(k, n)| (k.clone(), Value::Int(*n as i64))).collect());
+                m.insert(
+                    "reservations".into(),
+                    Value::map([
+                        ("held", Value::List(self.active_reservations.values().map(HeldReservation::to_value).collect())),
+                        ("resource_capacities", capacities(&self.resource_capacities)),
+                        ("scope_capacities", capacities(&self.scope_capacities)),
+                        ("next_seq", (self.next_reservation_seq as i64).into()),
+                    ]),
+                );
+            }
+            if !self.goal_temporal_constraints.is_empty() || !self.agent_goal_temporal_constraints.is_empty() {
+                m.insert(
+                    "temporal".into(),
+                    Value::map([
+                        ("goals", Value::Map(self.goal_temporal_constraints.iter().map(|(g, c)| (g.clone(), c.to_value())).collect())),
+                        (
+                            "agents",
+                            Value::List(self.agent_goal_temporal_constraints.iter().map(|((a, g), c)| Value::map([("agent", a.as_str().into()), ("goal", g.as_str().into()), ("constraint", c.to_value())])).collect()),
+                        ),
+                    ]),
+                );
+            }
+            if !self.adaptation.estimates.is_empty() || !self.adaptation.applied_keys.is_empty() {
+                m.insert(
+                    "adaptation".into(),
+                    Value::map([
+                        ("estimates", Value::List(self.adaptation.estimates.iter().map(|((s, f), e)| Value::map([("subject", s.as_str().into()), ("field", f.as_str().into()), ("estimate", (*e).into())])).collect())),
+                        ("applied_keys", Value::List(self.adaptation.applied_keys.iter().map(|k| k.as_str().into()).collect())),
+                    ]),
+                );
+            }
+        }
+        v
+    }
+
+    fn canonical_base(&self) -> Value {
         Value::map([
             ("instance_id", self.cfg.instance_id.as_str().into()),
             ("seed", (self.cfg.seed as i64).into()),
@@ -948,64 +6587,730 @@ impl AnimusKernel {
         ])
     }
 
+    /// The hash of everything a snapshot keeps that bears on what the kernel does next (spec 22 V-014: "identical
+    /// canonical state hashes"; BA-CAR-001 AN-11.T4): the hashed state, and beside it the journal's applied outcomes
+    /// and closing record, the plan step behind each open intent, the cooldowns, the scheduler, the queues and carried
+    /// work, the counters, the receipts, the transaction in progress, the authority map, the overrides, the host's
+    /// fidelity requests and demand, and the identity of the content and configuration. Left out ([`UNHASHED`]):
+    /// `intent_basis`, the explanation of each intent (spec 19 diagnostics), and the decision journal, the record of
+    /// what the kernel did and why, which a refusal that changes nothing still writes to. Both are saved and
+    /// restored; the journal is compared by reading it (`read_events`).
     pub fn state_hash(&self) -> String {
-        json::hash(&self.canonical_state())
+        let mut body = self.snapshot_body();
+        strip_unhashed(&mut body);
+        json::hash(&body)
     }
 
     /// Exports a checksummed kernel snapshot (spec 17, V-015).
     pub fn export_snapshot(&self) -> Value {
-        let body = Value::map([
-            ("schema_version", 1.into()),
-            ("state", self.canonical_state()),
-            ("applied_outcomes", Value::List(self.applied_outcomes.iter().map(|s| s.as_str().into()).collect())),
-            ("next_intent_seq", (self.next_intent_seq as i64).into()),
-        ]);
+        let body = self.snapshot_body();
         let checksum = json::hash(&body);
         Value::map([("body", body), ("checksum", checksum.as_str().into())])
     }
 
+    /// A kernel with this one's configuration, content identity and profiles, and no state: what a snapshot body is
+    /// read into to see what it gives back, and what the state before a prepared transaction is written from.
+    fn scratch(&self) -> AnimusKernel {
+        let mut k = AnimusKernel::new(self.cfg.clone());
+        k.content = self.content.clone();
+        k.decision_profiles = self.decision_profiles.clone();
+        k.profiles = self.profiles.clone();
+        k
+    }
+
+    fn snapshot_body(&self) -> Value {
+        let mut body = Value::map([
+            ("schema_version", SCHEMA_VERSION.into()),
+            ("state", self.canonical_state()),
+            ("applied_outcomes", Value::List(self.applied_outcomes.keys().map(|s| s.as_str().into()).collect())),
+            ("next_intent_seq", (self.next_intent_seq as i64).into()),
+            // Behaviour that must survive a save: refusals cooling down, and the plan step behind each open intent.
+            // The intent basis travels too, so an explanation reads the same after a load.
+            (
+                "failure_cooldowns",
+                Value::List(
+                    self.failure_cooldowns
+                        .iter()
+                        .map(|((agent, step), until)| Value::map([("agent", agent.as_str().into()), ("step", step.as_str().into()), ("until", (*until).into())]))
+                        .collect(),
+                ),
+            ),
+            ("intent_steps", Value::Map(self.intent_steps.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect())),
+            ("intent_basis", Value::List(self.intent_basis_order.iter().filter_map(|id| self.intent_basis.get(id).map(|b| Value::map([("intent", id.as_str().into()), ("basis", b.clone())]))).collect())),
+            // The transaction the kernel is in (addendum A11, A12: provisional transaction status). The decision state
+            // itself is the kernel's own and is saved as it stands.
+            ("provisional_tx", Value::Map(self.provisional_tx.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            // When each closed intent was closed, and by which outcome: what the retention rule goes by (spec 18).
+            (
+                "journal_closed",
+                Value::List(self.journal_closed.iter().map(|(id, (tick, outcome))| Value::map([("intent", id.as_str().into()), ("tick", (*tick).into()), ("outcome", outcome.as_str().into())])).collect()),
+            ),
+            // What the update cycle has pending (spec 17; V-015): the scheduler's queue with its cancellation tokens and
+            // its next token, the observations perceived and not yet delivered (in the composition profile, those the
+            // kernel perceived at B4 of the saved tick), and the activity id counter. Kept beside the hashed state, so
+            // a save made before them still loads, with nothing pending.
+            (
+                "scheduled_events",
+                Value::List(
+                    self.scheduled_events
+                        .values()
+                        .map(|ev| {
+                            Value::map([
+                                ("token", (ev.token as i64).into()),
+                                ("due_tick", (ev.due_tick as i64).into()),
+                                ("priority", ev.priority.into()),
+                                ("kind", ev.kind.as_str().into()),
+                                ("target", ev.target.as_str().into()),
+                                ("cancelled", ev.cancelled.into()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("cancelled_tokens", Value::List(self.cancelled_tokens.iter().map(|t| (*t as i64).into()).collect())),
+            ("next_sched_token", (self.next_sched_token as i64).into()),
+            ("next_activity_seq", (self.next_activity_seq as i64).into()),
+            ("observation_queue", Value::List(self.observation_queue.iter().map(Observation::to_value).collect())),
+            // Carried work (spec 13): the events not yet perceived, with the name each one's observations take, and
+            // the observations not yet delivered.
+            ("deferred_events", Value::List(self.deferred_events.iter().map(|d| nexus::Event::to_value(&d.event)).collect())),
+            ("deferred_sources", Value::List(self.deferred_events.iter().map(|d| d.source.as_deref().map_or(Value::Null, Value::from)).collect())),
+            ("deferred_observations", Value::List(self.deferred_observations.iter().map(Observation::to_value).collect())),
+            ("host_inbox", Value::List(self.host_inbox.iter().map(Observation::to_value).collect())),
+            // What the kernel answered through the contract (NEXUS §9; spec 17: the durable operation journal): a replayed
+            // operation id is answered from its receipt, and nothing is dispatched twice.
+            (
+                "nexus_receipts",
+                Value::Map(self.nexus_receipts.iter().map(|(id, (hash, r))| (id.clone(), Value::map([("payload_hash", hash.as_str().into()), ("receipt", r.to_value())]))).collect()),
+            ),
+            // Schema 2 (spec 17: "the configuration hash ... the authority map"; A12: "decision profiles ... Save
+            // content and provider hashes"; A6.1: per-agent profile overrides): what the host and the world set, kept
+            // beside the hashed state; and the content the kernel was instantiated from, when it was.
+            ("configuration_hash", self.configuration_hash().as_str().into()),
+            ("authority_map", Value::Map(self.authority_map.iter().map(|(s, o)| (s.clone(), o.as_str().into())).collect())),
+            ("profile_overrides", Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect())),
+            ("content", self.content.as_ref().map_or(Value::Null, |c| Value::map([("package_id", c.package_id.as_str().into()), ("version", c.version.as_str().into()), ("hash", c.hash.as_str().into())]))),
+            // Schema 3: the decision journal the kernel serves on the contract (NEXUS §8, §10, `read_events` and
+            // `get_frontier` of `nexus::journal::DECISION`): its head, the sequence the last event took, and the events
+            // the bound still keeps. A restored kernel numbers on from the head and answers a reader's cursor from
+            // before the save as the saved kernel would (NEXUS §10: "Do not rewrite prior events"; §18: "A provider
+            // checkpoint shall contain the history consumed by each dependent engine"; BA-CAR-001 AN-11: "sequence
+            // counters").
+            ("journal", Value::map([("head", (self.journal_seq as i64).into()), ("events", Value::List(self.event_log.iter().map(KernelEvent::to_value).collect()))])),
+            // Schema 3: the accepted result ledger (addendum A12: "Extend the base checkpoint with ... accepted result
+            // ledger"): each call a host's decision provider answered, oldest first, as `decision_records` keeps them; the
+            // bound drops the oldest from it (`decision.record_dropped`) and a host takes them (`take_decision_records`).
+            ("decision_records", Value::List(self.decision_records.iter().map(DecisionRecord::to_value).collect())),
+            // Schema 3: the world's answers to the belief and goal puts the kernel made, by put id and in the order the
+            // retention bound drops them: a put already answered is not made again (spec 17: "the durable operation
+            // journal"; BA-CAR-001 AN-11: "idempotency records").
+            (
+                "put_receipts",
+                Value::map([
+                    ("beliefs", receipts_value(&self.belief_receipts, &self.belief_receipt_order)),
+                    ("goals", receipts_value(&self.goal_receipts, &self.goal_receipt_order)),
+                ]),
+            ),
+            // Schema 3: what each actor's last goal evaluation weighed, which the explanation of the intents it sends
+            // later cites (spec 19; A12: "rejected alternatives"); kept out of the state hash with the explanations.
+            ("goal_choices", Value::Map(self.goal_choices.iter().map(|(a, c)| (a.clone(), Value::List(c.iter().map(UtilityBreakdown::to_value).collect()))).collect())),
+        ]);
+        if !self.decision_profiles.is_empty() {
+            if let Value::Map(m) = &mut body {
+                m.insert(
+                    "decision_profiles".into(),
+                    Value::Map(self.decision_profiles.iter().map(|(id, p)| (id.clone(), (p.version as i64).into())).collect()),
+                );
+            }
+        }
+        if let (life @ Value::Map(_), Value::Map(m)) = (self.life_snapshot(), &mut body) {
+            m.insert("life".into(), life);
+        }
+        if let Value::Map(m) = &mut body {
+            // Canonical payload hashes of applied outcomes (NEXUS §9, I-12; BA-CAR-002 INT-02.T2): written when any
+            // applied outcome holds a hash, so snapshots from before keep their hash and still restore cleanly.
+            let outcome_hashes: BTreeMap<String, Value> = self
+                .applied_outcomes
+                .iter()
+                .filter_map(|(id, h)| h.as_ref().map(|h| (id.clone(), h.as_str().into())))
+                .collect();
+            if !outcome_hashes.is_empty() {
+                m.insert("applied_outcome_hashes".into(), Value::Map(outcome_hashes));
+            }
+            if !self.outcome_consumed_resources.is_empty() {
+                m.insert(
+                    "outcome_consumed_resources".into(),
+                    Value::Map(
+                        self.outcome_consumed_resources
+                            .iter()
+                            .map(|(id, res)| (id.clone(), Value::Map(res.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())))
+                            .collect(),
+                    ),
+                );
+            }
+            if !self.plan_input_revisions.is_empty() {
+                m.insert(
+                    "plan_input_revisions".into(),
+                    Value::Map(self.plan_input_revisions.iter().map(|(a, r)| (a.clone(), r.as_str().into())).collect()),
+                );
+            }
+            if !self.action_retry_counts.is_empty() {
+                m.insert(
+                    "action_retry_counts".into(),
+                    Value::List(
+                        self.action_retry_counts
+                            .iter()
+                            .map(|((agent, step), count)| Value::map([("agent", agent.as_str().into()), ("step", step.as_str().into()), ("count", (*count as i64).into())]))
+                            .collect(),
+                    ),
+                );
+            }
+            if !self.goal_retry_state.is_empty() {
+                m.insert(
+                    "goal_retry_state".into(),
+                    Value::List(
+                        self.goal_retry_state
+                            .iter()
+                            .map(|((agent, goal), (attempts, until))| {
+                                Value::map([("agent", agent.as_str().into()), ("goal", goal.as_str().into()), ("attempts", (*attempts as i64).into()), ("until", (*until).into())])
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            // Proposals an Observation deployment emitted and the host has not taken (V-003): written when there are any.
+            if !self.observation_proposals.is_empty() {
+                m.insert("observation_proposals".into(), Value::List(self.observation_proposals.iter().map(ActionIntent::to_value).collect()));
+            }
+            // The open intents a hand-over moved to a new lease, whose outcome must name its reporter: written when there
+            // are any.
+            if !self.handed_over.is_empty() {
+                m.insert("handed_over".into(), Value::List(self.handed_over.iter().map(|s| s.as_str().into()).collect()));
+            }
+            // The revision each world was read at: written when there are any.
+            // Cancellations asked of executors and not yet taken: written when there are any.
+            if !self.cancel_requests.is_empty() {
+                m.insert("cancel_requests".into(), Value::List(self.cancel_requests.iter().map(|(i, r)| Value::map([("intent_id", i.as_str().into()), ("reason", r.as_str().into())])).collect()));
+            }
+            // The state a prepared transaction goes back to when the world aborts it (addendum A11; A12: "provisional
+            // transaction status"): the snapshot of the kernel as the cycle found it.
+            if let Some((tx, backup)) = &self.provisional_backup {
+                let before = match backup {
+                    Backup::Snapshot(before) => before.clone(),
+                    Backup::Cycle(state) => {
+                        let mut k = self.scratch();
+                        k.authority_map = self.authority_map.clone();
+                        k.profile_overrides = self.profile_overrides.clone();
+                        k.retired_ids = self.retired_ids.clone();
+                        k.nexus_receipts = self.nexus_receipts.clone();
+                        k.observation_demand = self.observation_demand.clone();
+                        k.fidelity_requests = self.fidelity_requests.clone();
+                        (**state).clone().restore(&mut k);
+                        k.snapshot_body()
+                    }
+                };
+                m.insert(
+                    "provisional_before".into(),
+                    Value::map([("tx", tx.as_str().into()), ("body", before), ("offered", Value::List(self.host_offered_in_tx.iter().map(Observation::to_value).collect()))]),
+                );
+            }
+        }
+        body
+    }
+
     /// Restores kernel state from a checksummed snapshot, applying schema migrations when needed (spec 17, V-015).
+    /// The snapshot is read in full before any of it replaces the kernel's state: a damaged record, wherever it
+    /// sits, is refused with the kernel exactly as it was (spec 17: "Reject incompatible state without changing the
+    /// source snapshot").
     pub fn restore_snapshot(&mut self, snap: &Value) -> Result<()> {
-        let mut body = req(snap, "body")?.clone();
+        let body = req(snap, "body")?.clone();
         let checksum = req_str(snap, "checksum")?;
         if json::hash(&body) != checksum {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "animus snapshot checksum mismatch"));
         }
         let ver = req_int(&body, "schema_version")?;
-        if ver > 1 || ver < 0 {
+        if ver > SCHEMA_VERSION || ver < 0 {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("unsupported snapshot schema_version {ver}")));
         }
-        // Schema migration v0 -> v1
-        if ver == 0 {
-            if let Value::Map(m) = &mut body {
+        let body = migrate_snapshot(body, ver)?;
+        self.check_dependencies(&body)?;
+        // Read into a kernel of the same configuration, a sound snapshot gives back what it holds: a record dropped or
+        // defaulted on the way in (a damaged one) shows as a difference, and the snapshot is refused with this kernel as
+        // it was (spec 17: "Reject incompatible state without changing the source snapshot"; BA-CAR-001 AN-11.T3).
+        let mut scratch = self.scratch();
+        Restored::read(&body)?.apply(&mut scratch);
+        given_back(&body, &scratch.snapshot_body(), "")?;
+        Restored::read(&body)?.apply(self);
+        // A world that owns beliefs or goals, present at the restore, holds what the actors believe or pursue beyond
+        // the snapshot: it is taken up beside the stream (spec 6.3; addendum A11).
+        if let Some(pid) = self.beliefs_provider().map(str::to_string) {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_beliefs(&pid, agents);
+        }
+        if let Some(pid) = self.goals_provider().map(str::to_string) {
+            let agents: Vec<String> = self.agents.keys().cloned().collect();
+            self.take_up_goals(&pid, agents);
+        }
+        // An actor that had no location of its own when saved starts where its world holds its individual now.
+        let here: Vec<String> = self.agents.iter().filter(|(_, a)| a.location.is_none() && a.world_entity.is_some()).map(|(id, _)| id.clone()).collect();
+        self.take_up_location(here);
+        Ok(())
+    }
+
+    /// The immutable dependencies a snapshot was taken under, validated against this kernel's before anything is read
+    /// (BA-CAR-001 AN-11.T4, AN-04.T3; addendum A12: "Save content and provider hashes"; spec 17: "the configuration
+    /// hash"): the configuration hash, the content package (id, version and hash) when the snapshot names one, the
+    /// version of each decision profile it records, and every profile a per-agent override names. A mismatch is
+    /// `IncompatibleVersion`, with the kernel unchanged: the host loads the content and configuration the snapshot was
+    /// taken under, then restores.
+    fn check_dependencies(&self, body: &Value) -> Result<()> {
+        let refuse = |what: String| Err(NexusError::new(ErrorCode::IncompatibleVersion, what));
+        if let Some(saved) = body.get("configuration_hash").and_then(Value::as_str) {
+            if saved != self.configuration_hash() {
+                return refuse(format!("the snapshot was taken under configuration {saved}, this kernel runs {}", self.configuration_hash()));
+            }
+        }
+        if let Some(saved) = body.get("content").filter(|c| **c != Value::Null) {
+            let text = |k: &str| saved.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let (id, version, hash) = (text("package_id"), text("version"), text("hash"));
+            match &self.content {
+                Some(c) if c.package_id == id && c.version == version && c.hash == hash => {}
+                Some(c) => return refuse(format!("the snapshot was taken with content {id} {version} ({hash}), this kernel loaded {} {} ({})", c.package_id, c.version, c.hash)),
+                None => return refuse(format!("the snapshot was taken with content {id} {version}, this kernel loaded none")),
+            }
+        }
+        let saved_profiles = body.get("decision_profiles").and_then(Value::as_map);
+        for (id, p) in &self.decision_profiles {
+            let saved = saved_profiles.and_then(|m| m.get(id)).and_then(Value::as_int);
+            if saved != Some(p.version as i64) {
+                return refuse(format!("decision profile {id} is version {} here and {saved:?} in the snapshot", p.version));
+            }
+        }
+        if let Some(gone) = saved_profiles.into_iter().flatten().map(|(id, _)| id).find(|id| !self.decision_profiles.contains_key(*id)) {
+            return refuse(format!("decision profile {gone} was loaded when the snapshot was taken and is not here"));
+        }
+        for (agent, profile) in body.get("profile_overrides").and_then(Value::as_map).into_iter().flatten() {
+            if !profile.as_str().map_or(false, |p| self.profiles.contains_key(p)) {
+                return refuse(format!("{agent}'s profile override names {profile:?}, which this kernel has not loaded"));
+            }
+        }
+        Ok(())
+    }
+
+    fn decision_due(&self, id: &str, now: Tick) -> bool {
+        !self.goals.is_empty() && self.agents.get(id).is_some_and(|a| a.lifecycle == AgentLifecycle::Active && a.next_decision_tick <= now) && self.decides_individually(id)
+    }
+
+    /// Read-only inspection snapshot (spec 19).
+    pub fn inspect(&self) -> KernelInspector {
+        let mut oldest_due_decision_tick = None;
+        let mut missed_decision_windows = 0;
+        if self.state == InstanceState::Running {
+            for (id, agent) in &self.agents {
+                if self.decision_due(id, self.tick) {
+                    let due = agent.next_decision_tick;
+                    oldest_due_decision_tick = Some(oldest_due_decision_tick.map_or(due, |old: Tick| old.min(due)));
+                    missed_decision_windows += 1;
+                }
+            }
+        }
+        KernelInspector {
+            instance_id: self.cfg.instance_id.clone(),
+            state: self.state,
+            tick: self.tick,
+            active_agents: self.agents.values().filter(|a| a.lifecycle == AgentLifecycle::Active).count(),
+            retired_agents: self.retired_ids.len(),
+            outstanding_intents: self.intents.values().filter(|i| !i.status.is_terminal()).count(),
+            committed_outcomes: self.applied_outcomes.len(),
+            resync_count: self.resync_count,
+            backpressure_rejections: self.backpressure_rejections,
+            deferred_events: self.deferred_events.len(),
+            deferred_observations: self.deferred_observations.len(),
+            oldest_deferred_age: self.oldest_deferred_age(),
+            decision_work_spent: self.decision_work_spent,
+            oldest_due_decision_tick,
+            missed_decision_windows,
+            decision_starvation_risk: missed_decision_windows != 0,
+            failed_providers: self.failed_providers.iter().cloned().collect(),
+            state_hash: self.state_hash(),
+        }
+    }
+}
+
+/// The most recorded provider calls a kernel keeps before the oldest goes (spec 19: bounded retention).
+pub const MAX_DECISION_RECORDS: usize = 4096;
+
+/// The counters a restore lifts past every id the snapshot holds (spec 7.2: "Do not reuse an identifier"): given
+/// back at or above what the snapshot wrote.
+const LIFTED_COUNTERS: &[&str] = &[
+    "/next_intent_seq",
+    "/next_sched_token",
+    "/next_activity_seq",
+    "/life/next_assignment_seq",
+    "/state/reservations/next_seq",
+    "/state/negotiations/next_proposal_seq",
+    "/state/negotiations/next_commitment_seq",
+];
+/// What a restore checks against the kernel rather than reads (`check_dependencies`), and the schema version.
+const NOT_READ: &[&str] = &["/schema_version", "/configuration_hash", "/content", "/decision_profiles", "/state/instance_id", "/state/seed"];
+
+/// Whether `back` gives back every record of `saved`: each key of a map with its value, each list whole and in order.
+/// `back` may say more (a field the snapshot left out is read as its default and written).
+fn given_back(saved: &Value, back: &Value, path: &str) -> Result<()> {
+    if NOT_READ.contains(&path) {
+        return Ok(());
+    }
+    let lost = || Err(NexusError::new(ErrorCode::InvalidSchema, format!("the snapshot's record at {} is damaged: it does not read back as written", if path.is_empty() { "/" } else { path })));
+    if LIFTED_COUNTERS.contains(&path) {
+        return match (saved.as_int(), back.as_int()) {
+            (Some(a), Some(b)) if b >= a => Ok(()),
+            _ => lost(),
+        };
+    }
+    match (saved, back) {
+        (Value::Map(a), Value::Map(b)) => {
+            for (k, v) in a {
+                let at = format!("{path}/{k}");
+                match b.get(k) {
+                    Some(w) => given_back(v, w, &at)?,
+                    None if *v == Value::Null || NOT_READ.contains(&at.as_str()) => {}
+                    None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("the snapshot's record at {at} is damaged: it does not read back"))),
+                }
+            }
+            Ok(())
+        }
+        (Value::List(a), Value::List(b)) if a.len() == b.len() => {
+            for (i, (v, w)) in a.iter().zip(b).enumerate() {
+                given_back(v, w, &format!("{path}/{i}"))?;
+            }
+            Ok(())
+        }
+        (a, b) if a == b => Ok(()),
+        _ => lost(),
+    }
+}
+
+/// Receipts as a snapshot writes them: the order the retention bound drops them in, and each receipt by its put id.
+fn receipts_value(receipts: &BTreeMap<String, nexus::Receipt>, order: &VecDeque<String>) -> Value {
+    Value::map([
+        ("order", Value::List(order.iter().map(|id| id.as_str().into()).collect())),
+        ("receipts", Value::Map(receipts.iter().map(|(id, r)| (id.clone(), r.to_value())).collect())),
+    ])
+}
+
+/// Reads receipts written by [`receipts_value`]; none when the snapshot has none (schema 2 or before).
+fn receipts_from(v: Option<&Value>) -> Result<(BTreeMap<String, nexus::Receipt>, VecDeque<String>)> {
+    let Some(v) = v else { return Ok(Default::default()) };
+    let bad = || NexusError::new(ErrorCode::InvalidSchema, "the put receipts do not read");
+    let order = v.get("order").and_then(Value::as_list).ok_or_else(bad)?.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<VecDeque<_>>>()?;
+    let receipts = v.get("receipts").and_then(Value::as_map).ok_or_else(bad)?.iter().map(|(id, r)| Ok((id.clone(), nexus::Receipt::from_value(r)?))).collect::<Result<BTreeMap<_, _>>>()?;
+    Ok((receipts, order))
+}
+
+/// An intent as a snapshot writes it (spec 11.1, 17).
+fn intent_from_value(id: &str, iv: &Value) -> Result<ActionIntent> {
+                // Each intent comes back in the state it was saved in. A name the kernel does not know is refused, not read
+                // as dispatched: a running or refused intent used to come back queued, and the restored kernel's state
+                // hash was not the saved one's.
+                let status = IntentStatus::parse(iv.get("status").and_then(Value::as_str).unwrap_or("dispatched"))
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("intent {id} has an unknown status")))?;
+    Ok(ActionIntent {
+                        intent_id: id.to_string(),
+                        agent_id: req_str(iv, "agent_id")?,
+                        action_type: req_str(iv, "action_type")?,
+                        parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
+                        requested_tick: req_int(iv, "requested_tick")?,
+                        deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
+                        // The revisions each authority is expected at, and the reservations (spec 11.1, 17): written
+                        // when the intent holds any, so a snapshot from before holds none.
+                        expected_revisions: iv.get("expected_revisions").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default(),
+                        idempotency_key: req_str(iv, "idempotency_key")?,
+                        execution_epoch: req_int(iv, "execution_epoch")? as u64,
+                        status,
+                        executor_id: req_str(iv, "executor_id")?,
+                        progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
+                        reservations: iv.get("reservations").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+    })
+}
+
+/// The parts of a snapshot body the state hash leaves out (`AnimusKernel::state_hash`): the explanations of intents,
+/// the goal evaluations they cite, and the decision journal. Saved and restored with the rest.
+pub const UNHASHED: &[&str] = &["intent_basis", "journal", "goal_choices"];
+
+/// Removes from a snapshot body what the state hash leaves out ([`UNHASHED`]), and from the body of the state a
+/// prepared transaction goes back to, which a snapshot carries whole (`provisional_before`).
+pub fn strip_unhashed(body: &mut Value) {
+    if let Value::Map(m) = body {
+        for key in UNHASHED {
+            m.remove(*key);
+        }
+        if let Some(Value::Map(before)) = m.get_mut("provisional_before") {
+            if let Some(inner) = before.get_mut("body") {
+                strip_unhashed(inner);
+            }
+        }
+    }
+}
+
+/// The snapshot schema this kernel writes (spec 17: "schema versions"). Schema 3 adds the decision journal (its head
+/// and the events the bound keeps), the accepted result ledger (`decision_records`), the receipts of the belief and
+/// goal puts (`put_receipts`) and the goal evaluations (`goal_choices`); a snapshot of schema 2 or before has none of
+/// them and restores them empty, except that a kernel restored from one keeps the journal head it had and starts an
+/// empty journal there, so no sequence is issued twice. Schema 2 carries what 1 did not: the
+/// cohort ledgers, the collectives, the adaptation estimates and applied keys, the authority map, the profile
+/// overrides, an intent's expected revisions and reservations, an activity's goal, commitment, intent and
+/// reservation references and its interruption cause, the content block and the configuration hash. Every one of
+/// them is optional in the body (a snapshot from before loads with it empty), and the transition count left the
+/// hashed state.
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// Brings a snapshot body from the version it was written at up to `SCHEMA_VERSION`, one step per version in
+/// order (spec 17: "Support schema migration functions. Apply migrations in version order."). A step adds only
+/// what its version writes, so a snapshot from before loads with that part empty.
+fn migrate_snapshot(mut body: Value, ver: i64) -> Result<Value> {
+    for v in ver..SCHEMA_VERSION {
+        let Value::Map(m) = &mut body else { return Err(NexusError::new(ErrorCode::InvalidSchema, "a snapshot body is a map")) };
+        match v {
+            // Schema 0 wrote neither the applied outcomes nor the intent counter.
+            0 => {
                 m.insert("schema_version".into(), 1.into());
                 m.entry("applied_outcomes".into()).or_insert_with(|| Value::List(vec![]));
                 m.entry("next_intent_seq".into()).or_insert_with(|| 1.into());
             }
-        }
-        let st = req(&body, "state")?;
-        self.tick = req_int(st, "tick")?;
-        self.next_intent_seq = req_int(&body, "next_intent_seq")? as u64;
-        self.applied_outcomes = body
-            .get("applied_outcomes")
-            .and_then(Value::as_list)
-            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        if let Some(cursors) = st.get("provider_cursors").and_then(Value::as_map) {
-            self.provider_cursors.clear();
-            for (k, v) in cursors {
-                if let Some(n) = v.as_int() {
-                    self.provider_cursors.insert(k.clone(), n as u64);
+            // Schema 1 wrote none of what 2 adds; each of them is read as empty when absent, so there is nothing
+            // to put in, and the version alone says which fields a kernel of that schema could have written.
+            // Schema 1 also hashed the fidelity block's transition count, which is history and not state (spec 12.2
+            // step 9 publishes each transition as an event): it is not carried.
+            1 => {
+                m.insert("schema_version".into(), 2.into());
+                if let Some(Value::Map(fidelity)) = m.get_mut("state").and_then(|st| if let Value::Map(st) = st { st.get_mut("fidelity") } else { None }) {
+                    fidelity.remove("transition_count");
                 }
             }
+            // Schema 2 wrote no decision journal: it is read as absent (`Restored::journal` is `None`).
+            2 => {
+                m.insert("schema_version".into(), 3.into());
+            }
+            other => unreachable!("no migration from schema {other}"),
         }
+    }
+    Ok(body)
+}
+
+/// A snapshot read in full and not yet applied: every part of the kernel's state that a restore replaces. All of
+/// it is read before any of it is written (`read` touches nothing), so a damaged record, wherever it sits, is
+/// refused with the kernel as it was.
+struct Restored {
+    tick: Tick,
+    agents: BTreeMap<String, AgentRecord>,
+    /// The retired agents of the snapshot, and only they: the tombstones of the state being replaced go with it.
+    retired_ids: BTreeSet<String>,
+    beliefs: BTreeMap<String, BeliefStore>,
+    plans: BTreeMap<String, ActivePlan>,
+    activities: BTreeMap<String, ActivityInstance>,
+    routines: BTreeMap<String, RoutineDef>,
+    /// The leases as the snapshot writes them; `None` when it writes none (a snapshot from before they were saved).
+    leases: Option<Vec<Lease>>,
+    /// The cohort ledgers; `None` when the snapshot writes none (a snapshot from before them).
+    cohorts: Option<BTreeMap<String, AggregateCohort>>,
+    /// The collectives with their delegated scopes (A5).
+    collectives: BTreeMap<String, CollectiveAgent>,
+    /// The negotiation ledger (AN-07).
+    negotiations: crate::agency::NegotiationLedger,
+    /// What the kernel holds reserved, its capacities and its reservation counter (spec 17).
+    reservations: (BTreeMap<String, HeldReservation>, BTreeMap<String, usize>, BTreeMap<String, usize>, u64),
+    /// The temporal constraints, per goal and per agent and goal (AN-06).
+    temporal: (BTreeMap<String, crate::motivation::TemporalConstraint>, BTreeMap<(String, String), crate::motivation::TemporalConstraint>),
+    /// The adaptation estimates and applied keys (A8); the rules are content and stay the kernel's own.
+    adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>),
+    /// The authority map (spec 17): scope -> owner.
+    authority_map: BTreeMap<String, String>,
+    /// `None` when the snapshot writes no overrides: the content's own stand (A6.1).
+    profile_overrides: Option<BTreeMap<String, String>>,
+    intents: BTreeMap<String, ActionIntent>,
+    /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
+    provider_cursors: Option<BTreeMap<String, u64>>,
+    applied_outcomes: BTreeMap<String, Option<String>>,
+    outcome_consumed_resources: BTreeMap<String, BTreeMap<String, i64>>,
+    handed_over: BTreeSet<String>,
+    journal_closed: BTreeMap<String, (Tick, String)>,
+    provisional_tx: BTreeMap<String, Tick>,
+    plan_input_revisions: BTreeMap<String, String>,
+    failure_cooldowns: BTreeMap<(String, String), Tick>,
+    action_retry_counts: BTreeMap<(String, String), u32>,
+    goal_retry_state: BTreeMap<(String, String), (u32, Tick)>,
+    intent_steps: BTreeMap<String, String>,
+    intent_basis: BTreeMap<String, Value>,
+    intent_basis_order: VecDeque<String>,
+    next_intent_seq: u64,
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
+    cancelled_tokens: BTreeSet<u64>,
+    next_sched_token: u64,
+    next_activity_seq: u64,
+    observation_queue: VecDeque<Observation>,
+    deferred_events: VecDeque<DeferredEvent>,
+    deferred_observations: VecDeque<Observation>,
+    host_inbox: VecDeque<Observation>,
+    host_offered_in_tx: Vec<Observation>,
+    life: crate::life::ParsedLife,
+    nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
+    observation_proposals: Vec<ActionIntent>,
+    cancel_requests: BTreeMap<String, String>,
+    /// The prepared transaction's id and the snapshot body of the state it goes back to on abort.
+    provisional_before: Option<(String, Value)>,
+    /// The decision journal's head and kept events; `None` when the snapshot has no journal (schema 2 or before).
+    journal: Option<(u64, VecDeque<KernelEvent>)>,
+    /// The accepted result ledger (A12).
+    decision_records: Vec<DecisionRecord>,
+    /// The receipts of the belief puts and the goal puts, each with the order the bound drops them in.
+    belief_receipts: (BTreeMap<String, nexus::Receipt>, VecDeque<String>),
+    goal_receipts: (BTreeMap<String, nexus::Receipt>, VecDeque<String>),
+    /// What each actor's last goal evaluation weighed.
+    goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
+}
+
+impl Restored {
+    /// Reads a snapshot body at `SCHEMA_VERSION`. Touches nothing until it has read all of it.
+    fn read(body: &Value) -> Result<Self> {
+        let st = req(body, "state")?;
+        let tick = req_int(st, "tick")?;
+        // Additions to schema 1; a snapshot without them restores them empty.
+        let journal_closed = list_of(body, "journal_closed")
+            .iter()
+            .filter_map(|c| Some((c.get("intent")?.as_str()?.to_string(), (c.get("tick")?.as_int()?, c.get("outcome")?.as_str()?.to_string()))))
+            .collect();
+        let provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
+        let mut plan_input_revisions = BTreeMap::new();
+        if let Some(pir) = body.get("plan_input_revisions") {
+            let map = pir.as_map().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "plan_input_revisions must be a map"))?;
+            for (agent, rev_v) in map {
+                let rev = rev_v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("plan_input_revisions[{agent}] must be non-empty text")))?;
+                plan_input_revisions.insert(agent.clone(), rev.to_string());
+            }
+        }
+        let mut action_retry_counts = BTreeMap::new();
+        if let Some(arc) = body.get("action_retry_counts") {
+            let list = arc.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "action_retry_counts must be a list"))?;
+            for entry in list {
+                let agent = req_str(entry, "agent")?;
+                let step = req_str(entry, "step")?;
+                let count = u32::try_from(req_int(entry, "count")?)
+                    .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "action_retry_counts.count must be non-negative"))?;
+                action_retry_counts.insert((agent, step), count);
+            }
+        }
+        let mut goal_retry_state = BTreeMap::new();
+        if let Some(grs) = body.get("goal_retry_state") {
+            let list = grs.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "goal_retry_state must be a list"))?;
+            for entry in list {
+                let agent = req_str(entry, "agent")?;
+                let goal = req_str(entry, "goal")?;
+                let attempts = u32::try_from(req_int(entry, "attempts")?)
+                    .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "goal_retry_state.attempts must be non-negative"))?;
+                let until = req_int(entry, "until")?;
+                goal_retry_state.insert((agent, goal), (attempts, until));
+            }
+        }
+        let failure_cooldowns = list_of(body, "failure_cooldowns")
+            .iter()
+            .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
+            .collect();
+        let intent_steps = body.get("intent_steps").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default();
+        let mut intent_basis = BTreeMap::new();
+        let mut intent_basis_order = VecDeque::new();
+        for b in list_of(body, "intent_basis") {
+            if let (Some(id), Some(basis)) = (b.get("intent").and_then(Value::as_str), b.get("basis")) {
+                intent_basis.insert(id.to_string(), basis.clone());
+                intent_basis_order.push_back(id.to_string());
+            }
+        }
+        let mut next_intent_seq = req_int(body, "next_intent_seq")? as u64;
+        // What the update cycle had pending (spec 17; V-015): the queue, the observations perceived and not yet
+        // delivered, the carried work, and the counters. A snapshot from before holds none.
+        let mut scheduled_events = BTreeMap::new();
+        for ev in list_of(body, "scheduled_events") {
+            let token = ev.get("token").and_then(Value::as_int).unwrap_or(0) as u64;
+            let due_tick = ev.get("due_tick").and_then(Value::as_int).unwrap_or(0) as Tick;
+            let priority = ev.get("priority").and_then(Value::as_int).unwrap_or(0);
+            let event = ScheduledEvent {
+                token,
+                due_tick,
+                priority,
+                kind: ev.get("kind").and_then(Value::as_str).unwrap_or_default().to_string(),
+                target: ev.get("target").and_then(Value::as_str).unwrap_or_default().to_string(),
+                cancelled: ev.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+            };
+            scheduled_events.insert((due_tick, priority, token), event);
+        }
+        let cancelled_tokens: BTreeSet<u64> = list_of(body, "cancelled_tokens").iter().filter_map(|t| t.as_int().map(|t| t as u64)).collect();
+        // The counter is never below a token the queue still holds, whatever a damaged snapshot says (a token is never reused).
+        let next_sched_token = body
+            .get("next_sched_token")
+            .and_then(Value::as_int)
+            .map(|t| t as u64)
+            .unwrap_or(1)
+            .max(scheduled_events.keys().map(|(_, _, t)| t.saturating_add(1)).max().unwrap_or(1));
+
+        let observation_queue: VecDeque<Observation> = list_of(body, "observation_queue").iter().filter_map(Observation::from_value).collect();
+        let sources = list_of(body, "deferred_sources");
+        let mut deferred_events = VecDeque::new();
+        for (i, e) in list_of(body, "deferred_events").iter().enumerate() {
+            if let Ok(ev) = nexus::Event::from_value(e) {
+                deferred_events.push_back(DeferredEvent { source: sources.get(i).and_then(Value::as_str).map(str::to_string), event: ev });
+            }
+        }
+        let deferred_observations: VecDeque<Observation> = list_of(body, "deferred_observations").iter().filter_map(Observation::from_value).collect();
+        let host_inbox: VecDeque<Observation> = list_of(body, "host_inbox").iter().filter_map(Observation::from_value).collect();
+        let host_offered_in_tx: Vec<Observation> = body.get("provisional_before").map(|p| list_of(p, "offered").iter().filter_map(Observation::from_value).collect()).unwrap_or_default();
+        let mut applied_outcomes: BTreeMap<String, Option<String>> = list_of(body, "applied_outcomes")
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| (s.to_string(), None)))
+            .collect();
+        if let Some(hashes) = body.get("applied_outcome_hashes") {
+            let map = hashes
+                .as_map()
+                .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "applied_outcome_hashes must be a map"))?;
+            for (id, hv) in map {
+                let hash = hv
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("applied_outcome_hashes[{id}] must be non-empty text")))?;
+                let slot = applied_outcomes.get_mut(id).ok_or_else(|| {
+                    NexusError::new(ErrorCode::InvalidSchema, format!("applied_outcome_hashes names unknown applied outcome {id}"))
+                })?;
+                *slot = Some(hash.to_string());
+            }
+        }
+        let mut outcome_consumed_resources = BTreeMap::new();
+        if let Some(cr_map) = body.get("outcome_consumed_resources") {
+            let map = cr_map
+                .as_map()
+                .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "outcome_consumed_resources must be a map"))?;
+            for (intent_id, res_v) in map {
+                outcome_consumed_resources.insert(intent_id.clone(), crate::types::parse_consumed_resources(res_v)?);
+            }
+        }
+        let provider_cursors = st
+            .get("provider_cursors")
+            .and_then(Value::as_map)
+            .map(|cursors| cursors.iter().filter_map(|(k, v)| v.as_int().map(|n| (k.clone(), n as u64))).collect());
+        let life = AnimusKernel::parse_life(body.get("life").unwrap_or(&Value::Null));
+        // Schema 2: the authority map and the profile overrides, kept beside the hashed state.
+        let authority_map: BTreeMap<String, String> = body.get("authority_map").and_then(Value::as_map).map(|m| m.iter().filter_map(|(s, o)| o.as_str().map(|o| (s.clone(), o.to_string()))).collect()).unwrap_or_default();
+        let profile_overrides = body.get("profile_overrides").and_then(Value::as_map).map(|m| m.iter().filter_map(|(a, p)| p.as_str().map(|p| (a.clone(), p.to_string()))).collect());
+        let mut agents = BTreeMap::new();
+        let mut retired_ids = BTreeSet::new();
         if let Some(agents_map) = st.get("agents").and_then(Value::as_map) {
-            self.agents.clear();
             for (id, av) in agents_map {
                 let arch = av.get("archetype").and_then(Value::as_str).unwrap_or("default");
                 let mut a = AgentRecord::new(id, arch);
+                a.world_entity = av.get("world_entity").map(nexus::RecordRef::from_value).transpose()?;
                 a.location = av.get("location").and_then(Value::as_str).map(str::to_string);
                 a.current_goal = av.get("current_goal").and_then(Value::as_str).map(str::to_string);
+                a.failed_goal = av.get("failed_goal").and_then(Value::as_str).map(str::to_string);
                 a.next_decision_tick = av.get("next_decision_tick").and_then(Value::as_int).unwrap_or(0);
                 if let Some(f) = av.get("fidelity").and_then(Value::as_str).and_then(FidelityProfile::parse) {
                     a.fidelity = f;
@@ -1017,112 +7322,504 @@ impl AnimusKernel {
                         }
                     }
                 }
-                self.agents.insert(id.clone(), a);
-            }
-        }
-        if let Some(beliefs_map) = st.get("beliefs").and_then(Value::as_map) {
-            self.beliefs.clear();
-            for (id, bv) in beliefs_map {
-                self.beliefs.insert(id.clone(), BeliefStore::from_value(bv));
-            }
-        }
-        if let Some(plans_map) = st.get("plans").and_then(Value::as_map) {
-            self.plans.clear();
-            for (id, pv) in plans_map {
-                if let Some(plan) = ActivePlan::from_value(pv) {
-                    self.plans.insert(id.clone(), plan);
-                }
-            }
-        }
-        if let Some(acts_map) = st.get("activities").and_then(Value::as_map) {
-            self.activities.clear();
-            for (id, av) in acts_map {
-                if let Some(act) = ActivityInstance::from_value(av) {
-                    self.activities.insert(id.clone(), act);
-                }
-            }
-        }
-        if let Some(routs_map) = st.get("routines").and_then(Value::as_map) {
-            self.routines.clear();
-            for (id, rv) in routs_map {
-                if let Some(r) = RoutineDef::from_value(rv) {
-                    self.routines.insert(id.clone(), r);
-                }
-            }
-        }
-        if let Some(leases) = st.get("fidelity").and_then(|f| f.get("leases")).and_then(Value::as_list) {
-            self.fidelity.leases.clear();
-            for lv in leases {
-                if let (Some(aid), Some(eid), Some(ep)) = (
-                    lv.get("agent_id").and_then(Value::as_str),
-                    lv.get("executor_id").and_then(Value::as_str),
-                    lv.get("epoch").and_then(Value::as_int),
-                ) {
-                    let active = lv.get("active").and_then(Value::as_bool).unwrap_or(true);
-                    self.fidelity.leases.insert(
-                        aid.to_string(),
-                        ExecutionLease { agent_id: aid.into(), executor_id: eid.into(), epoch: ep as u64, active },
-                    );
-                }
-            }
-        }
-        if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
-            self.intents.clear();
-            for (id, iv) in intents_map {
-                let status = match iv.get("status").and_then(Value::as_str).unwrap_or("dispatched") {
-                    "proposed" => IntentStatus::Proposed,
-                    "committed" => IntentStatus::Committed,
-                    "failed" => IntentStatus::Failed,
-                    "cancelled" => IntentStatus::Cancelled,
-                    "reconciling" => IntentStatus::Reconciling,
-                    _ => IntentStatus::Dispatched,
+                let names = |k: &str| -> BTreeSet<String> { av.get(k).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+                a.capabilities = names("capabilities");
+                a.memberships = names("memberships");
+                // A snapshot from before the host could grant policies grants none.
+                a.observer_policies = names("observer_policies");
+                // A snapshot from before ended goals were kept holds none.
+                a.ended_goals = names("ended_goals");
+                a.preferences = av.get("preferences").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
+                a.lifecycle = match av.get("lifecycle").and_then(Value::as_str) {
+                    Some("suspended") => AgentLifecycle::Suspended,
+                    Some("migrating") => AgentLifecycle::Migrating,
+                    Some("retired") => AgentLifecycle::Retired,
+                    _ => AgentLifecycle::Active,
                 };
-                self.intents.insert(
-                    id.clone(),
-                    ActionIntent {
-                        intent_id: id.clone(),
-                        agent_id: req_str(iv, "agent_id")?,
-                        action_type: req_str(iv, "action_type")?,
-                        parameters: iv.get("parameters").cloned().unwrap_or(Value::Null),
-                        requested_tick: req_int(iv, "requested_tick")?,
-                        deadline_tick: iv.get("deadline_tick").and_then(Value::as_int),
-                        expected_revisions: BTreeMap::new(),
-                        idempotency_key: req_str(iv, "idempotency_key")?,
-                        execution_epoch: req_int(iv, "execution_epoch")? as u64,
-                        status,
-                        executor_id: req_str(iv, "executor_id")?,
-                        progress: iv.get("progress").and_then(Value::as_int).unwrap_or(0),
-                        reservations: Vec::new(),
-                    },
-                );
+                if a.lifecycle == AgentLifecycle::Retired {
+                    retired_ids.insert(id.clone());
+                }
+                a.goal_since_tick = av.get("goal_since_tick").and_then(Value::as_int).unwrap_or(0);
+                a.fidelity_since_tick = av.get("fidelity_since_tick").and_then(Value::as_int).unwrap_or(0);
+                a.fidelity_pinned = av.get("fidelity_pinned").and_then(Value::as_bool).unwrap_or(false);
+                agents.insert(id.clone(), a);
             }
         }
-        Ok(())
+        let beliefs: BTreeMap<String, BeliefStore> = st
+            .get("beliefs")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().map(|(id, bv)| (id.clone(), BeliefStore::from_value(bv))).collect())
+            .unwrap_or_default();
+        let plans: BTreeMap<String, ActivePlan> = st
+            .get("plans")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, pv)| Some((id.clone(), ActivePlan::from_value(pv)?))).collect())
+            .unwrap_or_default();
+        let activities: BTreeMap<String, ActivityInstance> = st
+            .get("activities")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, av)| Some((id.clone(), ActivityInstance::from_value(av)?))).collect())
+            .unwrap_or_default();
+        // Activity ids are never reused (spec 7.2): the counter is not below the number of any `activity.N` the
+        // snapshot holds, whatever a damaged snapshot says.
+        let highest = activities
+            .keys()
+            .filter_map(|id| id.strip_prefix("activity.").and_then(|n| n.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(0);
+        let next_activity_seq = body
+            .get("next_activity_seq")
+            .and_then(Value::as_int)
+            .map(|t| t.max(1) as u64)
+            .unwrap_or(1)
+            .max(highest.saturating_add(1));
+        let routines: BTreeMap<String, RoutineDef> = st
+            .get("routines")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, rv)| Some((id.clone(), RoutineDef::from_value(rv)?))).collect())
+            .unwrap_or_default();
+        // Each lease as the snapshot writes it: {agent_id, executor_id, epoch, active} (spec 17), the agent the
+        // lease's scope and the executor its holder. Nothing is checked against the live state: a restore
+        // reconciles at the owner (NEXUS §18).
+        let leases = st.get("fidelity").and_then(|f| f.get("leases")).and_then(Value::as_list).map(|leases| {
+            leases
+                .iter()
+                .filter_map(|lv| {
+                    let epoch = lv.get("epoch").and_then(Value::as_int)?;
+                    Some(Lease {
+                        scope: lv.get("agent_id").and_then(Value::as_str)?.to_string(),
+                        holder: lv.get("executor_id").and_then(Value::as_str)?.to_string(),
+                        epoch: epoch as u64,
+                        active: lv.get("active").and_then(Value::as_bool).unwrap_or(true),
+                    })
+                })
+                .collect()
+        });
+        // The cohort ledgers, as the snapshot writes them under the fidelity block (schema 2; absent before).
+        let cohorts: Option<BTreeMap<String, AggregateCohort>> = st
+            .get("fidelity")
+            .and_then(|f| f.get("cohorts"))
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, cv)| Some((id.clone(), AggregateCohort::from_value(cv)?))).collect());
+        // A ledger that cannot give its members back as its policy says does not load (addendum A10; AN-10.T4):
+        // an exact cohort without what it retained would otherwise expand to nothing.
+        for cohort in cohorts.iter().flat_map(|c| c.values()) {
+            cohort.check().map_err(|why| NexusError::new(ErrorCode::InvalidSchema, why))?;
+        }
+        let collectives: BTreeMap<String, CollectiveAgent> = st
+            .get("collectives")
+            .and_then(Value::as_map)
+            .map(|m| m.iter().filter_map(|(id, cv)| Some((id.clone(), CollectiveAgent::from_value(cv)?))).collect())
+            .unwrap_or_default();
+        let negotiations = st
+            .get("negotiations")
+            .map(crate::agency::NegotiationLedger::from_value)
+            .unwrap_or_default();
+        let reserved = st.get("reservations").unwrap_or(&Value::Null);
+        let held: BTreeMap<String, HeldReservation> =
+            reserved.get("held").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(HeldReservation::from_value).map(|h| (h.reservation.reservation_id.clone(), h)).collect();
+        let capacities = |key: &str| -> BTreeMap<String, usize> {
+            reserved.get(key).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, n)| n.as_int().map(|n| (k.clone(), n.max(0) as usize))).collect()).unwrap_or_default()
+        };
+        // Reservation ids are never reused (spec 7.2): the counter is past every id the snapshot holds.
+        let highest = held.keys().filter_map(|id| id.rsplit_once("res.").and_then(|(_, n)| n.parse::<u64>().ok())).max();
+        let saved_seq = reserved.get("next_seq").and_then(Value::as_int).unwrap_or(1).max(1) as u64;
+        let reservations = (held, capacities("resource_capacities"), capacities("scope_capacities"), highest.map_or(saved_seq, |h| saved_seq.max(h.saturating_add(1))));
+        let timed = st.get("temporal").unwrap_or(&Value::Null);
+        let temporal = (
+            timed.get("goals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(g, c)| Some((g.clone(), crate::motivation::TemporalConstraint::from_value(c)?))).collect()).unwrap_or_default(),
+            timed
+                .get("agents")
+                .and_then(Value::as_list)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|e| Some(((e.get("agent")?.as_str()?.to_string(), e.get("goal")?.as_str()?.to_string()), crate::motivation::TemporalConstraint::from_value(e.get("constraint")?)?)))
+                .collect(),
+        );
+        let mut estimates: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let mut applied_keys: BTreeSet<String> = BTreeSet::new();
+        if let Some(ad) = st.get("adaptation") {
+            for e in ad.get("estimates").and_then(Value::as_list).unwrap_or(&[]) {
+                if let (Some(s), Some(f), Some(v)) = (e.get("subject").and_then(Value::as_str), e.get("field").and_then(Value::as_str), e.get("estimate").and_then(Value::as_int)) {
+                    estimates.insert((s.to_string(), f.to_string()), v);
+                }
+            }
+            applied_keys = ad.get("applied_keys").and_then(Value::as_list).map(|l| l.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        }
+        let mut observation_proposals = Vec::new();
+        for iv in list_of(body, "observation_proposals") {
+            let id = req_str(iv, "intent_id")?;
+            observation_proposals.push(intent_from_value(&id, iv)?);
+        }
+        let mut cancel_requests = BTreeMap::new();
+        for cv in list_of(body, "cancel_requests") {
+            cancel_requests.insert(req_str(cv, "intent_id")?, req_str(cv, "reason")?);
+        }
+        let provisional_before = match body.get("provisional_before") {
+            None => None,
+            Some(p) => Some((req_str(p, "tx")?, req(p, "body")?.clone())),
+        };
+        let mut intents = BTreeMap::new();
+        if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
+            for (id, iv) in intents_map {
+                intents.insert(id.clone(), intent_from_value(id, iv)?);
+            }
+        }
+        // Intent ids are never reused (spec 7.2): the counter is not below the number of any `intent.N` the snapshot
+        // holds, whatever a damaged snapshot says.
+        let highest = intents.keys().filter_map(|id| id.strip_prefix("intent.").and_then(|n| n.parse::<u64>().ok())).max().unwrap_or(0);
+        next_intent_seq = next_intent_seq.max(highest.saturating_add(1));
+        // The open intents a hand-over moved: each names an intent the snapshot holds, or the snapshot is refused.
+        let mut handed_over: BTreeSet<String> = BTreeSet::new();
+        for x in list_of(body, "handed_over") {
+            match x.as_str().filter(|id| intents.contains_key(*id)) {
+                Some(id) => handed_over.insert(id.to_string()),
+                None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("handed_over names no intent the snapshot holds: {}", json::encode(&x)))),
+            };
+        }
+        // What the kernel answered through the contract (NEXUS §9): a replayed operation id is answered from its
+        // receipt and nothing is dispatched twice. A snapshot from before kept none.
+        let mut nexus_receipts = BTreeMap::new();
+        for (id, rv) in body.get("nexus_receipts").and_then(Value::as_map).into_iter().flatten() {
+            let hash = req_str(rv, "payload_hash")?.to_string();
+            let receipt = rv.get("receipt").map(nexus::Receipt::from_value).transpose()?.ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("receipt {id} has none")))?;
+            nexus_receipts.insert(id.clone(), (hash, receipt));
+        }
+        let journal = match body.get("journal") {
+            None => None,
+            Some(j) => {
+                let head = u64::try_from(req_int(j, "head")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "the decision journal's head is a whole number"))?;
+                let events = j.get("events").and_then(Value::as_list).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "the decision journal lists its events"))?;
+                if events.len() as u64 > head {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("the decision journal keeps {} events under head {head}", events.len())));
+                }
+                let parsed: VecDeque<KernelEvent> = events.iter().map(KernelEvent::from_value).collect::<Result<VecDeque<_>>>()?;
+                // Reject cyclic or forward causal references within this decision journal (NEXUS §10; NX-R01.T3).
+                let first_kept = head - parsed.len() as u64;
+                for (i, ev) in parsed.iter().enumerate() {
+                    let seq = first_kept + i as u64 + 1;
+                    for cause in &ev.cause_event_ids {
+                        if let Some(n) = cause.strip_prefix("animus:ev:").and_then(|s| s.parse::<u64>().ok()) {
+                            if n >= seq {
+                                return Err(NexusError::new(
+                                    ErrorCode::InvalidSchema,
+                                    format!("decision journal event animus:ev:{seq} has cyclic or forward cause {cause}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some((head, parsed))
+            }
+        };
+        let decision_records = list_of(body, "decision_records").iter().map(DecisionRecord::from_value).collect::<Result<Vec<_>>>()?;
+        let puts = body.get("put_receipts");
+        let belief_receipts = receipts_from(puts.and_then(|p| p.get("beliefs")))?;
+        let goal_receipts = receipts_from(puts.and_then(|p| p.get("goals")))?;
+        let mut goal_choices = BTreeMap::new();
+        for (agent, choices) in body.get("goal_choices").and_then(Value::as_map).into_iter().flatten() {
+            let list = choices.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{agent}'s goal choices are a list")))?;
+            goal_choices.insert(agent.clone(), list.iter().map(UtilityBreakdown::from_value).collect::<Result<Vec<_>>>()?);
+        }
+        Ok(Restored {
+            decision_records,
+            belief_receipts,
+            goal_receipts,
+            goal_choices,
+            journal,
+            tick,
+            agents,
+            retired_ids,
+            beliefs,
+            plans,
+            activities,
+            routines,
+            leases,
+            cohorts,
+            collectives,
+            negotiations,
+            reservations,
+            temporal,
+            adaptation: (estimates, applied_keys),
+            authority_map,
+            profile_overrides,
+            intents,
+            provider_cursors,
+            applied_outcomes,
+            outcome_consumed_resources,
+            handed_over,
+            journal_closed,
+            provisional_tx,
+            plan_input_revisions,
+            failure_cooldowns,
+            action_retry_counts,
+            goal_retry_state,
+            intent_steps,
+            intent_basis,
+            intent_basis_order,
+            next_intent_seq,
+            scheduled_events,
+            cancelled_tokens,
+            next_sched_token,
+            next_activity_seq,
+            observation_queue,
+            deferred_events,
+            deferred_observations,
+            host_inbox,
+            host_offered_in_tx,
+            life,
+            nexus_receipts,
+            observation_proposals,
+            cancel_requests,
+            provisional_before,
+        })
     }
 
-    /// Read-only inspection snapshot (spec 19).
-    pub fn inspect(&self) -> KernelInspector {
-        KernelInspector {
-            instance_id: self.cfg.instance_id.clone(),
-            state: self.state,
-            tick: self.tick,
-            active_agents: self.agents.values().filter(|a| a.lifecycle == AgentLifecycle::Active).count(),
-            retired_agents: self.retired_ids.len(),
-            outstanding_intents: self.intents.values().filter(|i| !i.status.is_terminal()).count(),
-            committed_outcomes: self.applied_outcomes.len(),
-            resync_count: self.resync_count,
-            backpressure_rejections: self.backpressure_rejections,
-            failed_providers: self.failed_providers.iter().cloned().collect(),
-            state_hash: self.state_hash(),
+    /// Replaces the kernel's state with what was read. What belonged to the state being replaced goes with it.
+    fn apply(self, k: &mut AnimusKernel) {
+        let Restored {
+            tick,
+            agents,
+            retired_ids,
+            beliefs,
+            plans,
+            activities,
+            routines,
+            leases,
+            cohorts,
+            collectives,
+            negotiations,
+            reservations,
+            temporal,
+            adaptation,
+            authority_map,
+            profile_overrides,
+            intents,
+            provider_cursors,
+            applied_outcomes,
+            outcome_consumed_resources,
+            handed_over,
+            journal_closed,
+            provisional_tx,
+            plan_input_revisions,
+            failure_cooldowns,
+            action_retry_counts,
+            goal_retry_state,
+            intent_steps,
+            intent_basis,
+            intent_basis_order,
+            next_intent_seq,
+            scheduled_events,
+            cancelled_tokens,
+            next_sched_token,
+            next_activity_seq,
+            observation_queue,
+            deferred_events,
+            deferred_observations,
+            host_inbox,
+            host_offered_in_tx,
+            life,
+            nexus_receipts,
+            observation_proposals,
+            cancel_requests,
+            provisional_before,
+            journal,
+            decision_records,
+            belief_receipts,
+            goal_receipts,
+            goal_choices,
+        } = self;
+        k.decision_records = decision_records;
+        k.goal_choices = goal_choices;
+        k.tick = tick;
+        k.decision_work_spent = 0;
+        // The decision journal goes on from the saved head (NEXUS §10). A snapshot without one leaves the head where this
+        // kernel had it and the journal empty from there: a sequence is never issued twice.
+        match journal {
+            Some((head, events)) => {
+                k.journal_seq = head;
+                k.event_log = events;
+            }
+            None => k.event_log.clear(),
         }
+        // Observations queued before the restore belonged to the state being replaced; kept, they would be
+        // delivered a second time on top of the restored memory.
+        k.observation_queue = observation_queue;
+        k.deferred_events = deferred_events;
+        k.deferred_observations = deferred_observations;
+        k.host_inbox = host_inbox;
+        k.host_offered_in_tx = host_offered_in_tx;
+        // What the world answered to the kernel's belief and goal puts: a put already answered is not made again.
+        (k.belief_receipts, k.belief_receipt_order) = belief_receipts;
+        (k.goal_receipts, k.goal_receipt_order) = goal_receipts;
+        // A transaction the kernel was in belongs to the state being replaced; the snapshot carries the one to restore.
+        k.provisional_backup = provisional_before.map(|(tx, body)| (tx, Backup::Snapshot(body)));
+        k.provisional_tx = provisional_tx;
+        k.observation_proposals = observation_proposals;
+        k.cancel_requests = cancel_requests;
+        k.plan_input_revisions = plan_input_revisions;
+        k.failure_cooldowns = failure_cooldowns;
+        k.action_retry_counts = action_retry_counts;
+        k.goal_retry_state = goal_retry_state;
+        k.intent_steps = intent_steps;
+        k.intent_basis = intent_basis;
+        k.intent_basis_order = intent_basis_order;
+        k.next_intent_seq = next_intent_seq;
+        k.scheduled_events = scheduled_events;
+        k.cancelled_tokens = cancelled_tokens;
+        k.next_sched_token = next_sched_token;
+        k.next_activity_seq = next_activity_seq;
+        k.applied_outcomes = applied_outcomes;
+        k.outcome_consumed_resources = outcome_consumed_resources;
+        k.handed_over = handed_over;
+        k.journal_closed = journal_closed;
+        if let Some(cursors) = provider_cursors {
+            k.provider_cursors = cursors;
+        }
+        k.apply_life(life);
+        k.agents = agents;
+        k.retired_ids = retired_ids;
+        k.beliefs = beliefs;
+        k.plans = plans;
+        k.activities = activities;
+        k.routines = routines;
+        // What the snapshot does not hold, the restored kernel does not hold either: the leases and cohort ledgers of
+        // the state being replaced go with it.
+        k.fidelity.leases.restore(leases.unwrap_or_default());
+        k.fidelity.cohorts = cohorts.unwrap_or_default();
+        k.collectives = collectives;
+        k.negotiations = negotiations;
+        (k.active_reservations, k.resource_capacities, k.scope_capacities, k.next_reservation_seq) = reservations;
+        (k.goal_temporal_constraints, k.agent_goal_temporal_constraints) = temporal;
+        k.adaptation.estimates = adaptation.0;
+        k.adaptation.applied_keys = adaptation.1;
+        k.authority_map = authority_map;
+        if let Some(overrides) = profile_overrides {
+            k.profile_overrides = overrides;
+        }
+        k.intents = intents;
+        k.nexus_receipts = nexus_receipts;
+    }
+}
+
+impl AnimusKernel {
+    /// Whether `observer` is authorised to inspect private agency state belonging to `subject_id` (NEXUS §8, I-06;
+    /// ANIMUS A12: separate privileged diagnostics from agent-visible information; BA-CAR-002 NX-R01.T1). An
+    /// unrestricted observer may read every subject; a scoped observer may read only itself, subjects it explicitly
+    /// reads for (`observer.subjects`), or subjects whose `belief:<id>` policy it holds.
+    fn observer_may_see_subject(&self, observer: &nexus::Observer, subject_id: &str) -> bool {
+        if observer.unrestricted {
+            return true;
+        }
+        let entity_id = self.agents.get(subject_id).map(AgentRecord::entity_id);
+        let matches = |name: &str| {
+            observer.id == name
+                || observer.subjects.contains(name)
+                || observer.may_read(&format!("belief:{name}"))
+        };
+        matches(subject_id) || entity_id.as_deref().is_some_and(matches)
+    }
+
+    /// Visibility policy for a decision-journal event (NEXUS §8, §10, I-06, I-16; BA-CAR-002 NX-R01.T1). System and
+    /// lifecycle creation events are `"public"`; an agent's or collective's internal decision events are scoped to
+    /// `belief:<entity>` so unauthorised observers do not read another actor's private decision traces.
+    fn journal_event_visibility(&self, e: &KernelEvent) -> String {
+        if matches!(
+            e.event_type.as_str(),
+            crate::vocabulary::message::AGENT_CREATED
+                | event::AGENT_RETIRED
+                | event::PROVIDER_RESYNCHRONIZED
+                | event::OBSERVATION_BACKLOG
+                | event::TRANSACTION_DISCARDED
+                | event::DECISION_RECORD_DROPPED
+        ) {
+            return nexus::provider::PUBLIC_POLICY.into();
+        }
+        if let Some(a) = self.agents.get(&e.entity) {
+            return format!("belief:{}", a.entity_id());
+        }
+        if self.collectives.contains_key(&e.entity) {
+            return format!("belief:{}", e.entity);
+        }
+        nexus::provider::PUBLIC_POLICY.into()
+    }
+
+    /// Strictly observer-scoped projection of kernel state for a non-unrestricted observer (NEXUS §8, I-06;
+    /// BA-CAR-002 NX-R01.T1): returns only the subjects `observer` is authorised to view, omitting all other subjects'
+    /// records, beliefs, plans, activities, routines, intents, and global diagnostic state. Returns `NotAuthorised`
+    /// when the observer is authorised for no subject in this kernel.
+    fn scoped_state(&self, observer: &nexus::Observer) -> Result<Value> {
+        let agents: BTreeMap<String, Value> = self
+            .agents
+            .iter()
+            .filter(|(id, _)| self.observer_may_see_subject(observer, id))
+            .map(|(id, a)| (id.clone(), a.to_value()))
+            .collect();
+        let collectives: BTreeSet<&str> = self
+            .collectives
+            .keys()
+            .map(String::as_str)
+            .filter(|id| self.observer_may_see_subject(observer, id))
+            .collect();
+        if agents.is_empty() && collectives.is_empty() {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("observer {} is not authorised for kernel state", observer.id),
+            ));
+        }
+        let sees = |id: &str| agents.contains_key(id) || collectives.contains(id);
+        let beliefs: BTreeMap<String, Value> = self
+            .beliefs
+            .iter()
+            .filter(|(id, _)| sees(id))
+            .map(|(id, b)| (id.clone(), b.to_value()))
+            .collect();
+        let plans: BTreeMap<String, Value> = self
+            .plans
+            .iter()
+            .filter(|(id, _)| sees(id))
+            .map(|(id, p)| (id.clone(), p.to_value()))
+            .collect();
+        let activities: BTreeMap<String, Value> = self
+            .activities
+            .iter()
+            .filter(|(_, a)| sees(&a.subject_id))
+            .map(|(id, a)| (id.clone(), a.to_value()))
+            .collect();
+        let routines: BTreeMap<String, Value> = self
+            .routines
+            .iter()
+            .filter(|(_, r)| sees(&r.subject_id))
+            .map(|(id, r)| (id.clone(), r.to_value()))
+            .collect();
+        let intents: BTreeMap<String, Value> = self
+            .intents
+            .iter()
+            .filter(|(_, i)| sees(&i.agent_id))
+            .map(|(id, i)| (id.clone(), i.to_value()))
+            .collect();
+        Ok(Value::map([
+            ("instance_id", self.cfg.instance_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("agents", Value::Map(agents)),
+            ("beliefs", Value::Map(beliefs)),
+            ("plans", Value::Map(plans)),
+            ("activities", Value::Map(activities)),
+            ("routines", Value::Map(routines)),
+            ("intents", Value::Map(intents)),
+        ]))
     }
 }
 
 impl nexus::Provider for AnimusKernel {
     fn describe(&self) -> nexus::ServiceDescriptor {
         let id = format!("animus:{}", self.cfg.instance_id);
-        let mut d = nexus::ServiceDescriptor::new(&id, "animus", "0.1.0");
-        d.authority_scopes = vec![format!("{id}.motivations"), format!("{id}.plans"), format!("{id}.activities")];
+        let mut d = nexus::ServiceDescriptor::new(&id, "animus", env!("CARGO_PKG_VERSION"));
+        // Shared family names (NEXUS §7): what the kernel owns, whoever else is present.
+        d.authority_scopes = [nexus::ownership::family::MOTIVATION, nexus::ownership::family::WORKING_MEMORY, nexus::ownership::family::PLANS, nexus::ownership::family::ACTIVITIES]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         d.capabilities = [
             nexus::cap::STATE_QUERY,
             nexus::cap::HISTORY_READ,
@@ -1143,12 +7840,12 @@ impl nexus::Provider for AnimusKernel {
     fn get_frontier(&self, _scope: &str) -> Result<nexus::Frontier> {
         Ok(nexus::Frontier {
             revision: nexus::Revision(format!("r{}", self.tick)),
-            cursor: self.event_log.len() as u64,
+            cursor: self.journal_seq,
             tick: self.tick,
         })
     }
 
-    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, _observer: &nexus::Observer) -> Result<nexus::provider::ProjectionPage> {
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &nexus::Observer) -> Result<nexus::provider::ProjectionPage> {
         let f = self.get_frontier("animus")?;
         if let Some(req_f) = frontier {
             if *req_f != f {
@@ -1156,39 +7853,90 @@ impl nexus::Provider for AnimusKernel {
             }
         }
         let kind = query.get("kind").and_then(Value::as_str).unwrap_or("agents");
-        let items = match kind {
-            "agents" => self.agents.values().map(AgentRecord::to_value).collect(),
-            "activities" => self.activities.values().map(ActivityInstance::to_value).collect(),
-            _ => vec![self.canonical_state()],
+        let items = if observer.unrestricted {
+            match kind {
+                "agents" => self.agents.values().map(AgentRecord::to_value).collect(),
+                "activities" => self.activities.values().map(ActivityInstance::to_value).collect(),
+                _ => vec![self.canonical_state()],
+            }
+        } else {
+            match kind {
+                "agents" => self
+                    .agents
+                    .values()
+                    .filter(|a| self.observer_may_see_subject(observer, &a.agent_id))
+                    .map(AgentRecord::to_value)
+                    .collect(),
+                "activities" => self
+                    .activities
+                    .values()
+                    .filter(|a| self.observer_may_see_subject(observer, &a.subject_id))
+                    .map(ActivityInstance::to_value)
+                    .collect(),
+                _ => vec![self.scoped_state(observer)?],
+            }
         };
         Ok(nexus::provider::ProjectionPage { frontier: f, items })
     }
 
-    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &nexus::Observer) -> Result<nexus::provider::EventPage> {
-        let head = self.event_log.len() as u64;
-        if after > head {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} beyond head {head}")));
+    /// The kernel's decision journal (NEXUS §10: what its actors chose and why), read through the contract (NEXUS §8).
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &nexus::Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        if scope != nexus::journal::DECISION {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("the kernel keeps the {} journal, not {scope}", nexus::journal::DECISION)));
         }
-        let slice: Vec<_> = self.event_log.iter().skip(after as usize).take(limit).collect();
-        let next_cursor = after + slice.len() as u64;
+        let head = self.journal_seq;
+        let through = through.unwrap_or(head);
+        if after > head || through > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
+        }
+        // The oldest entry the bound still holds: a cursor behind it is a retention gap (`HISTORY_GAP`, NEXUS §10,
+        // §20; BA-CAR-002 NX-R01.T1), never answered with later entries under those numbers.
+        let first_kept = head - self.event_log.len() as u64;
+        if after < first_kept {
+            return Err(NexusError::new(ErrorCode::HistoryGap, format!("cursor {after} is before the oldest entry the journal keeps ({first_kept})")));
+        }
+        let end = through.min(after.saturating_add(limit as u64));
+        let slice: Vec<_> = self.event_log.iter().skip((after - first_kept) as usize).take((end - after) as usize).collect();
+        let next_cursor = end;
         let source = format!("animus:{}", self.cfg.instance_id);
         let events = slice
             .into_iter()
             .enumerate()
-            .filter(|_| observer.may_read("public"))
-            .map(|(i, e)| nexus::Event {
-                event_id: format!("animus:ev:{}", after + i as u64 + 1),
-                source: source.clone(),
-                sequence: after + i as u64 + 1,
-                tick: e.tick,
-                event_type: e.event_type.clone(),
-                actor_id: Some(e.entity.clone()),
-                subject_ids: vec![e.entity.clone()],
-                payload: Value::map([("reason", e.reason_code.as_str().into())]),
-                cause_event_ids: vec![],
-                correlation_id: Some(e.correlation_id.clone()),
-                visibility: "public".into(),
-                schema_version: 1,
+            .filter_map(|(i, e)| {
+                let visibility = self.journal_event_visibility(e);
+                let visible = observer.may_read(&visibility)
+                    || (visibility != nexus::provider::PUBLIC_POLICY && self.observer_may_see_subject(observer, &e.entity));
+                if !visible {
+                    return None;
+                }
+                let ev = nexus::Event {
+                    event_id: format!("animus:ev:{}", after + i as u64 + 1),
+                    source: source.clone(),
+                    sequence: after + i as u64 + 1,
+                    tick: e.tick,
+                    event_type: e.event_type.clone(),
+                    actor_id: Some(e.entity.clone()),
+                    subject_ids: vec![e.entity.clone()],
+                    payload: {
+                        // The reason, and for a decision's event the provider that answered and the work it spent (addendum A12).
+                        let mut payload: BTreeMap<String, Value> = Some(("reason".to_string(), e.reason_code.as_str().into())).into_iter().collect();
+                        if let Some(provider) = &e.provider {
+                            payload.insert("provider".to_string(), provider.as_str().into());
+                        }
+                        if let Some(work) = e.work {
+                            payload.insert("work".to_string(), (work as i64).into());
+                        }
+                        if e.detail != Value::Null {
+                            payload.insert("detail".to_string(), e.detail.clone());
+                        }
+                        Value::Map(payload)
+                    },
+                    cause_event_ids: e.cause_event_ids.clone(),
+                    correlation_id: Some(e.correlation_id.clone()),
+                    visibility,
+                    schema_version: 1,
+                };
+                filter.matches(&ev).then_some(ev)
             })
             .collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("animus")? })
@@ -1202,13 +7950,118 @@ impl nexus::Provider for AnimusKernel {
             }
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with different payload", intent.operation_id)));
         }
-        let mut r = nexus::Receipt::new(&intent.operation_id, Status::Accepted);
+        // What the kernel does with a submitted intent: it creates an agent on its one message (spec 16), or
+        // takes an actor's intent for an action it knows into its durable operation journal. Anything else is
+        // refused with a receipt, not accepted and dropped.
+        let mut r = nexus::Receipt::new(&intent.operation_id, Status::Rejected);
         r.authority_revision = Some(format!("r{}", self.tick));
+        let administrative = matches!(intent.action_type.as_str(), crate::vocabulary::message::AGENT_CREATE | crate::vocabulary::message::AGENT_RETIRE);
+        if administrative && self.intents.contains_key(&intent.operation_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
+        }
+        if intent.action_type == crate::vocabulary::message::AGENT_CREATE {
+            let id = req_str(&intent.parameters, crate::vocabulary::message::AGENT_ID)?;
+            let archetype = intent.parameters.get(crate::vocabulary::message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
+            let mut record = AgentRecord::new(&id, archetype);
+            // The observer policies the host grants the actor (I-06), when the message names any.
+            record.observer_policies = intent.parameters.get(crate::vocabulary::message::OBSERVER_POLICIES).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            // The starting levels of the actor's needs, when the message names any: a promoted actor enters with them.
+            record.needs = intent.parameters.get(crate::vocabulary::message::NEEDS).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
+            match self.create_agent(record) {
+                Err(e) => {
+                    r.code = Some(e.code);
+                    r.message = e.message;
+                }
+                Ok(()) => {
+                    let causes = intent.causation_refs().unwrap_or_default();
+                    self.record_caused_event(&id, crate::vocabulary::message::AGENT_CREATED, &intent.operation_id, "created", causes);
+                    r.status = Status::Completed;
+                    r.message = format!("agent {id} created");
+                }
+            }
+        } else if intent.action_type == crate::vocabulary::message::AGENT_RETIRE {
+            let lifecycle_authority = !intent.issuer_id.is_empty() && intent.actor_ref.is_none() && intent.execution_epoch.is_none();
+            if !lifecycle_authority {
+                r.code = Some(ErrorCode::NotAuthorised);
+                r.message = "agent.retire is an administrative host operation, not an actor intent".into();
+            } else if intent.schema_version != 1 {
+                r.code = Some(ErrorCode::IncompatibleVersion);
+                r.message = "agent.retire requires schema version 1".into();
+            } else {
+                let id = req_str(&intent.parameters, crate::vocabulary::message::AGENT_ID)?;
+                match self.retire_agent(&id) {
+                    Err(e) => {
+                        r.code = Some(e.code);
+                        r.message = e.message;
+                    }
+                    Ok(()) => {
+                        self.record_caused_event(&id, event::AGENT_RETIRED, &intent.operation_id, "RETIRED", intent.causation_refs().unwrap_or_default());
+                        r.status = Status::Completed;
+                        r.message = format!("agent {id} retired");
+                        r.event_refs.push(format!("animus:ev:{}", self.journal_seq));
+                    }
+                }
+            }
+        } else if let Some(agent) = intent.actor_ref.clone() {
+            let message = negotiation::is_message(&intent.action_type);
+            if message || self.actions.iter().any(|a| a.id == intent.action_type) {
+                let kernel_intent = ActionIntent {
+                    intent_id: intent.operation_id.clone(),
+                    agent_id: agent,
+                    action_type: intent.action_type.clone(),
+                    parameters: intent.parameters.clone(),
+                    requested_tick: intent.effective_tick.unwrap_or(self.tick),
+                    deadline_tick: None,
+                    // The revisions the submitter grounded the binding on (spec 4.3, "Include expected revisions in
+                    // commands"; 11.1): carried on, so a world that moved since refuses the stale binding.
+                    expected_revisions: intent.expected_revisions.clone(),
+                    // A message's identity is its operation id (NEXUS 9): two actors may well say the same thing.
+                    idempotency_key: if message { intent.operation_id.clone() } else { hash.clone() },
+                    execution_epoch: intent.execution_epoch.unwrap_or(0),
+                    status: IntentStatus::Dispatched,
+                    executor_id: crate::life::DEFAULT_EXECUTOR.into(),
+                    progress: 0,
+                    reservations: Vec::new(),
+                };
+                self.submit_intent(kernel_intent)?;
+                r.status = Status::Accepted;
+                r.message = format!("intent {} taken into the journal", intent.operation_id);
+            } else {
+                if self.intents.contains_key(&intent.operation_id) {
+                    return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
+                }
+                r.code = Some(ErrorCode::Unsupported);
+                r.message = format!("animus takes agent.create, agent.retire, the negotiation messages and its own actions; not {}", intent.action_type);
+            }
+        } else {
+            if self.intents.contains_key(&intent.operation_id) {
+                return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists as an intent", intent.operation_id)));
+            }
+            r.code = Some(ErrorCode::Unsupported);
+            r.message = format!("animus takes agent.create, agent.retire and an actor's own actions; not {}", intent.action_type);
+        }
+        // A submission answered for good at once (an actor created, a refusal) is a closed record from now.
+        if r.status != Status::Accepted && self.cfg.journal_retention_ticks.is_some() {
+            self.journal_closed.insert(intent.operation_id.clone(), (self.tick, String::new()));
+        }
         self.nexus_receipts.insert(intent.operation_id.clone(), (hash, r.clone()));
         Ok(r)
     }
 
     fn status(&self, operation_id: &str) -> Result<nexus::Receipt> {
+        if let Some(i) = self.intents.get(operation_id) {
+            if i.status == IntentStatus::Cancelled {
+                if let Some((_, r)) = self.nexus_receipts.get(operation_id) {
+                    if r.status == Status::Cancelled {
+                        return Ok(r.clone());
+                    }
+                }
+            }
+            let mut r = nexus::Receipt::new(operation_id, intent_status(i.status));
+            r.authority_revision = Some(format!("r{}", self.tick));
+            r.message = format!("{} on {}", i.action_type, i.executor_id);
+            return Ok(r);
+        }
         self.nexus_receipts
             .get(operation_id)
             .map(|(_, r)| r.clone())
@@ -1216,12 +8069,559 @@ impl nexus::Provider for AnimusKernel {
     }
 
     fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<nexus::Receipt> {
-        let (_, r) = self
-            .nexus_receipts
-            .get_mut(operation_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))?;
-        r.status = Status::Cancelled;
+        // Validate existence and non-terminal state before mutating anything (NEXUS §8, §9, §11, I-08; BA-CAR-002
+        // NX-R01.T1): a terminal receipt is never overwritten.
+        let in_intents = self.intents.get(operation_id).map(|i| intent_status(i.status));
+        let in_receipts = self.nexus_receipts.get(operation_id).map(|(_, r)| r.status);
+        match (in_intents, in_receipts) {
+            (None, None) => {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")));
+            }
+            (Some(st), _) if st.is_terminal() => {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("{operation_id} is {}", st.as_str())));
+            }
+            (_, Some(st)) if st.is_terminal() => {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("{operation_id} is {}", st.as_str())));
+            }
+            _ => {}
+        }
+
+        if reason == nexus::contract::WITHDRAW_REASON {
+            self.release_reservations_for(operation_id);
+            self.intents.remove(operation_id);
+            self.intent_steps.remove(operation_id);
+            self.intent_basis.remove(operation_id);
+            self.handed_over.remove(operation_id);
+            self.journal_closed.remove(operation_id);
+            self.cancel_requests.remove(operation_id);
+            for act in self.activities.values_mut() {
+                act.active_intent_ids.retain(|id| id != operation_id);
+            }
+            let mut r = self
+                .nexus_receipts
+                .remove(operation_id)
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| nexus::Receipt::new(operation_id, Status::Cancelled));
+            r.status = Status::Cancelled;
+            r.authority_revision = Some(format!("r{}", self.tick));
+            r.message = reason.into();
+            return Ok(r);
+        }
+
+        if let Some(i) = self.intents.get_mut(operation_id) {
+            i.status = IntentStatus::Cancelled;
+            if self.cfg.journal_retention_ticks.is_some() {
+                self.journal_closed.insert(operation_id.to_string(), (self.tick, String::new()));
+            }
+        }
+        self.release_reservations_for(operation_id);
+        self.intent_steps.remove(operation_id);
+        for act in self.activities.values_mut() {
+            act.active_intent_ids.retain(|id| id != operation_id);
+        }
+        if let Some((_, r)) = self.nexus_receipts.get_mut(operation_id) {
+            r.status = Status::Cancelled;
+            r.authority_revision = Some(format!("r{}", self.tick));
+            r.message = reason.into();
+            return Ok(r.clone());
+        }
+        let mut r = nexus::Receipt::new(operation_id, Status::Cancelled);
+        r.authority_revision = Some(format!("r{}", self.tick));
         r.message = reason.into();
-        Ok(r.clone())
+        Ok(r)
+    }
+}
+
+/// Maps the kernel's intent states onto NEXUS receipt statuses.
+fn intent_status(s: IntentStatus) -> Status {
+    match s {
+        IntentStatus::Rejected => Status::Rejected,
+        IntentStatus::Dispatched | IntentStatus::Reserved | IntentStatus::Proposed | IntentStatus::Validating => Status::Queued,
+        IntentStatus::Running | IntentStatus::Cancelling => Status::Running,
+        IntentStatus::Reconciling => Status::Reconciling,
+        IntentStatus::Committed => Status::Completed,
+        IntentStatus::Failed => Status::Failed,
+        IntentStatus::Cancelled => Status::Cancelled,
+    }
+}
+
+impl AnimusKernel {
+    /// Registers any NEXUS provider (EDICT, the game's own world, an external service) as this kernel's
+    /// world (ARC-005). Everything the kernel does with it goes through `nexus::Provider`.
+    pub fn register_nexus_provider(&mut self, provider: Box<dyn nexus::Provider>, observer: nexus::Observer) -> Result<()> {
+        self.register_provider(Box::new(crate::nexus_world::NexusWorld::new(provider, observer)))
+    }
+}
+
+impl nexus::Advance for AnimusKernel {
+    fn advance_to(&mut self, target: Tick, budget: usize) -> Result<nexus::Frontier> {
+        AnimusKernel::step(self, target, budget)?;
+        Ok(nexus::Frontier { revision: nexus::Revision(format!("r{}", self.tick)), cursor: self.journal_seq, tick: self.tick })
+    }
+}
+
+impl nexus::Checkpoint for AnimusKernel {
+    fn state_hash(&self) -> String {
+        AnimusKernel::state_hash(self)
+    }
+
+    fn export_checkpoint(&self) -> Result<Value> {
+        Ok(AnimusKernel::export_snapshot(self))
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
+        AnimusKernel::restore_snapshot(self, checkpoint)
+    }
+}
+
+impl nexus::DecisionCollector for AnimusKernel {
+    /// Runs the kernel's decision cycle for `tick` against a read-only view of the world (NEXUS §11, B2).
+    ///
+    /// With a world of its own (registered through `NexusWorld`), the kernel dispatches its intents through
+    /// it in the committed-frontier profile, so nothing is returned for the composition to submit. Without
+    /// one, the intents it dispatched are returned as NEXUS intents for the composition to submit at B3.
+    /// Either way the cycle's state is provisional under `tx_id` until `commit_decisions`.
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn nexus::Provider, observer: &nexus::Observer, budget: usize) -> Result<Vec<nexus::Intent>> {
+        self.prepare_provisional(tx_id)?;
+        if self.providers.is_empty() {
+            // With no world of its own, perceive what the world committed since the last collection through the
+            // contract: the phase view carries the journal up to the phase, observer-scoped; and the families the
+            // world declares (NEXUS §7) tell the kernel, for this collection, whether the world owns beliefs and
+            // goals, so the puts it makes are returned as intents for B3.
+            self.contract_families = world.describe().authority_scopes.iter().cloned().collect();
+            // What did not fit the observation queue when the composition last delivered the journal is perceived first,
+            // in order, before anything newer.
+            let deferred: VecDeque<DeferredEvent> = self.deferred_events.drain(..).collect();
+            if !deferred.is_empty() {
+                self.perceive_deferred(deferred, tick);
+            }
+            let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
+            let source = world.describe().instance_id;
+            if let Some(room) = self.carry_room(&source) {
+                match world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, room.min(256)) {
+                    Ok(page) => {
+                        self.perceive_bounded(page.events, tick, None);
+                        self.provider_cursors.insert("nexus".into(), page.next_cursor);
+                        self.note_revision(&source, page.next_cursor, Some((page.frontier.cursor, page.frontier.revision.0)));
+                    }
+                    // The world's history after the cursor is gone, or the cursor is past its head (NEXUS §8, §10, §20):
+                    // resynchronize the scope from the world's facts at its frontier, as a detected gap is from a
+                    // provider's snapshot (spec 6.3, 18). One the world cannot give leaves the cursor, and the kernel
+                    // asks again at the next collection.
+                    Err(e) if matches!(e.code, ErrorCode::HistoryGap | ErrorCode::StaleCursor) => {
+                        if let Ok(frontier) = world.get_frontier(nexus::journal::WORLD) {
+                            if self.resynchronize_with(world, observer, &frontier, tick).is_ok() {
+                                self.note_revision(&source, frontier.cursor, Some((frontier.cursor, frontier.revision.0.clone())));
+                            }
+                        }
+                    }
+                    // Any other read error leaves the cursor where it was; the world's next answer is read at the next collection.
+                    Err(_) => {}
+                }
+            }
+        }
+        // An actor with a world entity and no location of its own starts where the world holds its individual (AUTH-005):
+        // taken up through the contract at the first collection, as it is at a registration (spec 6.3).
+        let pending: Vec<(String, String)> = self.agents.values().filter(|a| a.location.is_none() && a.world_entity.is_some()).map(|a| (a.agent_id.clone(), a.entity_id())).collect();
+        for (agent_id, entity) in pending {
+            let query = nexus::SharedQuery::EntityAttr { entity_id: entity, key: world::PLACE_ATTR.to_string() }.to_value();
+            if let Ok(page) = world.query_at(None, &query, observer) {
+                if let Some(place) = page.items.first().and_then(|i| i.get("value")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(a) = self.agents.get_mut(&agent_id) {
+                        a.location = Some(place.to_string());
+                    }
+                }
+            }
+        }
+        let stepped = AnimusKernel::step(self, tick, budget);
+        // What this collection read of the world's revision served its decisions; the next collection reads it again.
+        self.provider_revisions.clear();
+        self.pending_revisions.clear();
+        self.contract_families.clear();
+        if let Err(e) = stepped {
+            // A failed collection must not leave its provisional transaction prepared or leak perceived state (NEXUS §11; tw 583).
+            let _ = self.abort_provisional(tx_id);
+            return Err(e);
+        }
+        if !self.providers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let instance = self.cfg.instance_id.clone();
+        let mut intents: Vec<nexus::Intent> = self
+            .take_dispatched()
+            .into_iter()
+            .map(|i| nexus::Intent {
+                operation_id: i.intent_id,
+                issuer_id: format!("animus:{instance}"),
+                actor_ref: Some(i.agent_id),
+                action_type: i.action_type,
+                schema_version: 1,
+                // Effective at the boundary this collection is for (addendum A11: the next permitted boundary), not at the
+                // tick a catch-up cycle planned it: the world refuses an intent whose effective tick is not after its own.
+                effective_tick: Some(tick),
+                // The revisions the step was grounded on (spec 4.3): the world compares its own and refuses a stale one.
+                expected_revisions: i.expected_revisions,
+                execution_epoch: Some(i.execution_epoch),
+                parameters: i.parameters,
+            })
+            .collect();
+        // The belief and goal puts of this collection follow the dispatched intents (NEXUS §11: B3 submits them all).
+        intents.extend(std::mem::take(&mut self.offered));
+        Ok(intents)
+    }
+
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.commit_provisional(tx_id)
+    }
+
+    /// Rebuilds what the kernel holds from the world after a gap in its journal (NEXUS §10: "Recover by replay or
+    /// compatible snapshot and cursor"; spec 6.3; BA-CAR-001 AN-08.T3): reads the world's facts at `frontier` through
+    /// `observer`, reconciles the beliefs the world gave its actors and the plans and intents resting on them, and
+    /// reads on from `frontier.cursor`. A world that cannot answer leaves the gap unresolved (an error), and the
+    /// composition asks again.
+    fn resynchronize(&mut self, world: &dyn nexus::Provider, observer: &nexus::Observer, frontier: &nexus::Frontier) -> Result<()> {
+        let tick = self.tick;
+        self.resynchronize_with(world, observer, frontier, tick)
+    }
+
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        // A failed tick drops what the world queued (NEXUS §11): the puts made for it are forgotten, and no
+        // receipt will name them. The next collection puts again under its own ids.
+        self.offered.clear();
+        self.offered_ids.clear();
+        self.abort_provisional(tx_id)
+    }
+
+    /// Delivers committed world events (B4). A kernel with its own world has already polled them; otherwise
+    /// they go through the perception rules like polled events.
+    ///
+    /// Each committed event is applied once per scope (NEXUS §10). Without a world of its own, the kernel read
+    /// the world's journal through its own cursor at B2 (`collect_decisions`: the phase view carries the journal
+    /// up to the phase), and the composition hands it the journal page again here. Only the events after that
+    /// cursor are new: the rest were perceived already, and perceiving them again would write every episode
+    /// twice. The cursor moves to the greatest sequence applied.
+    fn observe_events(&mut self, events: &[nexus::Event]) -> Result<()> {
+        if !self.providers.is_empty() {
+            return Ok(());
+        }
+        let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
+        // At the limit on carried events nothing more is taken: the cursor stays and the next collection reads them
+        // from the world's journal.
+        let source = events.first().map(|e| e.source.clone()).unwrap_or_default();
+        let Some(room) = (if events.iter().any(|e| e.sequence > cursor) { self.carry_room(&source) } else { Some(0) }) else { return Ok(()) };
+        let fresh: Vec<nexus::Event> = events.iter().filter(|e| e.sequence > cursor).take(room).cloned().collect();
+        if let Some(last) = fresh.iter().map(|e| e.sequence).max() {
+            self.provider_cursors.insert("nexus".into(), last);
+        }
+        self.perceive_bounded(fresh, self.tick, None);
+        Ok(())
+    }
+
+
+
+    /// Applies a terminal receipt for an intent the kernel took (`Provider::submit`) to that intent.
+    fn apply_outcome(&mut self, receipt: &nexus::Receipt) -> Result<()> {
+        if self.offered_ids.contains_key(&receipt.operation_id) {
+            self.remember_offer_receipt(receipt.clone());
+            return Ok(());
+        }
+        if !self.intents.contains_key(&receipt.operation_id) {
+            return Ok(());
+        }
+        let status = match receipt.status {
+            Status::Completed => IntentStatus::Committed,
+            Status::Failed => IntentStatus::Failed,
+            Status::Rejected => IntentStatus::Rejected,
+            Status::Cancelled => IntentStatus::Cancelled,
+            _ => return Ok(()),
+        };
+        self.apply_outcome_of_record(
+            ActionOutcome {
+                intent_id: receipt.operation_id.clone(),
+                outcome_id: format!("{}:outcome", receipt.operation_id),
+                status,
+                completion_tick: 0,
+                effects: Value::Map(BTreeMap::new()),
+                event_refs: receipt.event_refs.clone(),
+                reason_code: receipt.code.map(|c| c.as_str().to_string()).unwrap_or_default(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// A narrative request that names one of the kernel's actors (NEXUS §14, AUTH-003, AUTH-004): a motivation
+    /// request, which the narrative asks and never decides. The kernel puts it to the actor's decision authority
+    /// through the one point the host already holds (rule 3: no second answer shape), as a
+    /// [`crate::decision::DecisionRequest::Narrative`] carrying the request as data: `Choose` accepts it and
+    /// `Decline` refuses it with `DECLINED`. With no decision point nobody takes it up (`NO_DECISION_HANDLER`),
+    /// and an actor the kernel does not hold, by its world entity or its agent id, is `UNKNOWN_ACTOR`. The ask
+    /// and its answer are logged (`narrative.request`, reason code `accepted`, `declined` or `refused`) under the
+    /// agent, or under the name the narrative used when the kernel holds no such actor.
+    fn narrative_request(&mut self, req: &nexus::NarrativeRequest) -> Result<nexus::InterventionDecision> {
+        use crate::decision::{DecisionAnswer, DecisionRequest};
+        use nexus::InterventionDecision;
+        let actor = req.actor_id.as_deref().unwrap_or_default();
+        let agent_id = self.agents.values().find(|a| a.entity_id() == actor || a.agent_id == actor).map(|a| a.agent_id.clone());
+        let entity = agent_id.clone().unwrap_or_else(|| actor.to_string());
+        let causes = req.causation_refs();
+        let Some(point) = self.decision_point.as_mut() else {
+            self.record_caused_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused", causes);
+            return Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() });
+        };
+        let Some(agent_id) = agent_id else {
+            self.record_caused_event(&entity, event::NARRATIVE_REQUEST, &req.request_id, "refused", causes);
+            return Ok(InterventionDecision::Refuse { reason: "UNKNOWN_ACTOR".into() });
+        };
+        let request = DecisionRequest::Narrative { agent_id: agent_id.clone(), tick: self.tick, request: req.to_value() };
+        let (decision, reason) = match point.decide(&request) {
+            DecisionAnswer::Choose(_) => (InterventionDecision::Accept, "accepted"),
+            DecisionAnswer::Decline => (InterventionDecision::Refuse { reason: "DECLINED".into() }, "declined"),
+        };
+        self.record_caused_event(&agent_id, event::NARRATIVE_REQUEST, &req.request_id, reason, causes);
+        Ok(decision)
+    }
+}
+
+// --------------------------------------------------------------------------------------------------- NEXUS §13: activity hand-over
+
+/// The checkpoint version of the kernel's execution checkpoint (NEXUS §13: the destination refuses one it does
+/// not support). Bumped when the shape below changes.
+pub const CHECKPOINT_VERSION: u32 = 1;
+
+impl nexus::ActivityHandoff for AnimusKernel {
+    /// The actor's resumable activity at a safe point (spec 12.2 step 3; addendum A4.2, A10; NEXUS §13): its profile,
+    /// executor and epoch, where it is, the tick, its open intents with their confirmed progress, reservations and
+    /// epochs, and its non-terminal `ActivityInstance`s with their confirmed progress, executors and epochs, as data
+    /// the destination executor needs to carry the activity on. Between ticks is a safe point; the composition
+    /// hands over only at a barrier.
+    fn execution_checkpoint(&self, actor_id: &str) -> Result<Value> {
+        let a = self.agent(actor_id)?;
+        let lease = self.fidelity.leases.current(actor_id).ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("no execution lease for {actor_id}")))?;
+        let intents: Vec<Value> = self
+            .intents
+            .values()
+            .filter(|i| i.agent_id == actor_id && !i.status.is_terminal())
+            .map(|i| {
+                Value::map([
+                    ("id", i.intent_id.as_str().into()),
+                    ("action", i.action_type.as_str().into()),
+                    ("status", i.status.as_str().into()),
+                    ("executor", i.executor_id.as_str().into()),
+                    ("execution_epoch", (i.execution_epoch as i64).into()),
+                    ("progress", i.progress.into()),
+                    ("reservations", Value::List(i.reservations.iter().map(|r| r.as_str().into()).collect())),
+                ])
+            })
+            .collect();
+        let activities: Vec<Value> = self
+            .activities
+            .values()
+            .filter(|act| act.subject_id == actor_id && !act.status.is_terminal())
+            .map(|act| {
+                Value::map([
+                    ("activity_id", act.activity_id.as_str().into()),
+                    ("definition_id", act.definition_id.as_str().into()),
+                    ("status", act.status.as_str().into()),
+                    ("confirmed_units", act.confirmed_units.into()),
+                    ("estimated_units", act.estimated_units.into()),
+                    ("required_units", act.required_units.into()),
+                    ("executor", act.executor_id.as_deref().unwrap_or(lease.holder.as_str()).into()),
+                    ("execution_epoch", (act.execution_epoch.unwrap_or(lease.epoch) as i64).into()),
+                    ("active_intent_ids", Value::List(act.active_intent_ids.iter().map(|id| id.as_str().into()).collect())),
+                    ("reservation_refs", Value::List(act.reservation_refs.iter().map(|r| r.as_str().into()).collect())),
+                    ("revision", (act.revision as i64).into()),
+                ])
+            })
+            .collect();
+        Ok(Value::map([
+            ("agent_id", actor_id.into()),
+            ("profile", a.fidelity.as_str().into()),
+            ("executor", lease.holder.as_str().into()),
+            ("execution_epoch", (lease.epoch as i64).into()),
+            ("location", a.location.as_deref().map_or(Value::Null, Value::from)),
+            ("tick", self.tick.into()),
+            ("intents", Value::List(intents)),
+            ("activities", Value::List(activities)),
+        ]))
+    }
+
+    /// Transfers the actor (spec 12.2 steps 5 to 7; AUTH-006, AUTH-007; I-14; BA-CAR-002 INT-02.T1): the executor
+    /// named holds the actor's lease at the revoked epoch, the checkpoint version is one the kernel supports and is
+    /// the actor's own, the granted epoch is the next one, and any confirmed progress carried by the checkpoint is
+    /// valid and not behind what is already confirmed; then the old lease is revoked and the new one granted at that
+    /// epoch. Any refusal leaves the prior executor's lease, intents and activities as they were.
+    ///
+    /// Every open intent and non-terminal `ActivityInstance` of the actor goes with it (NEXUS §13: "Preserve entity
+    /// identity, progress, resource claims, and operation ID"; spec 12.2 step 8: "Resume execution from the
+    /// checkpoint"; I-14: "Revoked epoch cannot commit effects"): each keeps its id, state, confirmed progress and
+    /// reservations (resuming from any newer confirmed progress carried by the checkpoint), and its executor and
+    /// epoch of record become the new lease's. The new executor reports progress and outcomes; a report under an
+    /// earlier executor or epoch is refused (`report_intent_progress_from`, `report_activity_progress_from`,
+    /// `apply_outcome_from`). The receipt lists moved intents under `intents` and moved activities under `activities`.
+    fn hand_off(&mut self, req: &HandoffRequest) -> Result<nexus::Receipt> {
+        self.agent(&req.actor_id)?;
+        self.fidelity.validate_epoch(&req.actor_id, &req.from_executor, req.revoked_epoch)?;
+        if req.checkpoint_version != CHECKPOINT_VERSION {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("checkpoint version {} is not supported; this kernel writes version {CHECKPOINT_VERSION}", req.checkpoint_version)));
+        }
+        if req.checkpoint.get("agent_id").and_then(Value::as_str) != Some(req.actor_id.as_str()) {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "the checkpoint is not this actor's"));
+        }
+        if req.granted_epoch != req.revoked_epoch + 1 {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the epoch after {} is {}, not {}", req.revoked_epoch, req.revoked_epoch + 1, req.granted_epoch)));
+        }
+        // Validate any intent and activity confirmed progress carried by the checkpoint before mutating anything.
+        let mut intent_progress_updates: BTreeMap<String, i64> = BTreeMap::new();
+        if let Some(cp_intents) = req.checkpoint.get("intents") {
+            let list = cp_intents.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "checkpoint intents must be a list"))?;
+            for entry in list {
+                let id = req_str(entry, "id")?;
+                if let Some(pv) = entry.get("progress") {
+                    let progress = pv
+                        .as_int()
+                        .filter(|p| (0..=1000).contains(p))
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("checkpoint intent {id} progress must be an integer in 0..=1000")))?;
+                    if let Some(existing) = self.intents.get(&id).filter(|i| i.agent_id == req.actor_id && !i.status.is_terminal()) {
+                        if progress < existing.progress {
+                            return Err(NexusError::new(
+                                ErrorCode::RevisionConflict,
+                                format!("checkpoint progress {progress} for intent {id} is behind confirmed progress {}", existing.progress),
+                            ));
+                        }
+                        if progress > existing.progress {
+                            intent_progress_updates.insert(id, progress);
+                        }
+                    }
+                }
+            }
+        }
+        let mut activity_progress_updates: BTreeMap<String, i64> = BTreeMap::new();
+        if let Some(cp_activities) = req.checkpoint.get("activities") {
+            let list = cp_activities.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "checkpoint activities must be a list"))?;
+            for entry in list {
+                let aid = req_str(entry, "activity_id")?;
+                if let Some(cv) = entry.get("confirmed_units") {
+                    let units = cv
+                        .as_int()
+                        .filter(|u| *u >= 0)
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("checkpoint activity {aid} confirmed_units must be a non-negative integer")))?;
+                    if let Some(existing) = self.activities.get(&aid).filter(|a| a.subject_id == req.actor_id && !a.status.is_terminal()) {
+                        if units > existing.required_units {
+                            return Err(NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                format!("checkpoint confirmed_units {units} for activity {aid} exceeds required_units {}", existing.required_units),
+                            ));
+                        }
+                        if units < existing.confirmed_units {
+                            return Err(NexusError::new(
+                                ErrorCode::RevisionConflict,
+                                format!("checkpoint confirmed_units {units} for activity {aid} is behind confirmed progress {}", existing.confirmed_units),
+                            ));
+                        }
+                        if units > existing.confirmed_units {
+                            activity_progress_updates.insert(aid, units);
+                        }
+                    }
+                }
+            }
+        }
+
+        let lease = self.fidelity.grant_lease(&req.actor_id, &req.to_executor);
+        let mut moved: Vec<Value> = Vec::new();
+        for i in self.intents.values_mut().filter(|i| i.agent_id == req.actor_id && !i.status.is_terminal()) {
+            i.executor_id = lease.holder.clone();
+            i.execution_epoch = lease.epoch;
+            if let Some(&progress) = intent_progress_updates.get(&i.intent_id) {
+                i.progress = progress;
+            }
+            moved.push(i.intent_id.as_str().into());
+        }
+        let mut moved_activities: Vec<Value> = Vec::new();
+        for act in self.activities.values_mut().filter(|a| a.subject_id == req.actor_id && !a.status.is_terminal()) {
+            act.executor_id = Some(lease.holder.clone());
+            act.execution_epoch = Some(lease.epoch);
+            if let Some(&target_units) = activity_progress_updates.get(&act.activity_id) {
+                let delta = target_units - act.confirmed_units;
+                act.record_confirmed_progress(delta)?;
+                if act.status == ActivityStatus::Suspending && act.confirmed_units >= act.required_units {
+                    act.transition(ActivityStatus::Completed)?;
+                }
+            } else {
+                act.revision += 1;
+            }
+            moved_activities.push(act.activity_id.as_str().into());
+        }
+        // From here an outcome for a moved intent must say who reports it (`apply_outcome`).
+        self.handed_over.extend(moved.iter().filter_map(Value::as_str).map(str::to_string));
+        self.record_event(&req.actor_id, event::FIDELITY_CHANGED, &req.to_executor, "handoff");
+        let mut r = nexus::Receipt::new(&req.operation_id, Status::Completed);
+        r.authority_revision = Some(format!("epoch:{}", lease.epoch));
+        r.details = Value::map([
+            ("actor", req.actor_id.as_str().into()),
+            ("from_executor", req.from_executor.as_str().into()),
+            ("to_executor", req.to_executor.as_str().into()),
+            ("revoked_epoch", (req.revoked_epoch as i64).into()),
+            ("granted_epoch", (lease.epoch as i64).into()),
+            ("resource_claims", Value::List(req.resource_claims.iter().map(|c| c.as_str().into()).collect())),
+            ("intents", Value::List(moved)),
+            ("activities", Value::List(moved_activities)),
+        ]);
+        Ok(r)
+    }
+}
+
+impl AnimusKernel {
+    /// Perceives events in order while the observation queue has room for what each one teaches an actor; an event
+    /// the queue has no room for, and the rest after it, are carried to the next collection, ahead of anything
+    /// newer (spec 13: deferred work is carried forward, nothing dropped). `source` is the provider each
+    /// observation is named under on the own-provider path; `None` is the composition path, where the event's own
+    /// journal names them. Nothing the world committed is dropped: a page larger than the queue (a large world's
+    /// whole setup journal, a crowded tick) is perceived over a few collections instead of losing its tail, as the
+    /// bounded queue's refusal used to (V-021 keeps the bound for what a host pours in through `al_receive`). An
+    /// event that teaches more than the queue holds is perceived when the queue is empty, and what does not fit of
+    /// it is carried as observations (`carry_observation`).
+    fn perceive_bounded(&mut self, events: Vec<nexus::Event>, now: Tick, source: Option<&str>) {
+        let deferred: VecDeque<DeferredEvent> = events.into_iter().map(|event| DeferredEvent { source: source.map(str::to_string), event }).collect();
+        self.perceive_deferred(deferred, now);
+    }
+
+    /// Perceives carried events in order by the rule of `perceive_bounded`; what still has no room is carried
+    /// again. Nothing newer is perceived ahead of carried observations (`admit_deferred` fills the queue first).
+    fn perceive_deferred(&mut self, mut events: VecDeque<DeferredEvent>, now: Tick) {
+        self.admit_deferred();
+        let mut bindings: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
+        let depth = self.cfg.max_queue_depth.max(1);
+        while let Some(d) = events.pop_front() {
+            let composition = d.source.is_none();
+            if composition && bindings.is_none() {
+                bindings = Some(self.actor_bindings());
+            }
+            let view = composition.then(|| self.nexus_view(&d.event, bindings.as_ref().expect("built above")));
+            let ev = view.as_ref().unwrap_or(&d.event);
+            let pid = d.source.as_deref().unwrap_or(&d.event.source);
+            let observed = self.observations_of(pid, ev, now);
+            if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() + observed.len() > depth) {
+                self.deferred_events.push_back(d);
+                self.deferred_events.extend(events);
+                return;
+            }
+            self.perceive_with(ev, observed);
+        }
+    }
+
+    /// How many committed world events wait for the next collection, not yet perceived (spec 13).
+    pub fn deferred_events(&self) -> usize {
+        self.deferred_events.len()
+    }
+
+    /// How many observations wait to be delivered, not yet in the queue (spec 13).
+    pub fn deferred_observations(&self) -> usize {
+        self.deferred_observations.len()
+    }
+
+    /// How many ticks the oldest carried event or observation has waited (spec 13: oldest-event age).
+    fn oldest_deferred_age(&self) -> Option<Tick> {
+        let oldest = self.deferred_events.front().map(|e| e.event.tick).into_iter().chain(self.deferred_observations.front().map(|o| o.tick)).min();
+        oldest.map(|t| self.tick.saturating_sub(t))
     }
 }

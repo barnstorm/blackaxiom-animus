@@ -1,5 +1,5 @@
 //! ANIMUS acceptance test suite covering V-001 through V-022, the §21 Reference Scenario,
-//! and the Phase 4 Autonomous Simulation Loop (EDICT + ORACLE + ANIMUS).
+//! and the autonomous simulation loop, run by ANIMUS alone: no world engine and no decision library is linked (AGENTS.md rule 1).
 
 use animus::abi::*;
 use animus::beliefs::{InferenceRule, Observation};
@@ -9,8 +9,8 @@ use animus::motivation::{plan_for_agent, AgentActionDef, GoalDef};
 use animus::scenario::run_reference_scenario;
 use animus::types::*;
 use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
-use nexus::{json, ErrorCode, Intent, Observer, Status, Value};
-use oracle::algorithms::{GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator};
+use nexus::{json, ErrorCode, Intent, Status, Value};
+use animus::{GoapOutcome, GoapState};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn s(x: &str) -> Value {
@@ -45,6 +45,8 @@ fn v001_to_v004_headless_observation_and_authority() {
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
+    eligibility: Default::default(),
+    terms: vec![],
     });
     obs_k.actions.push(AgentActionDef {
         id: "walk_dest".into(),
@@ -54,6 +56,7 @@ fn v001_to_v004_headless_observation_and_authority() {
         duration_ticks: 1,
         required_capabilities: BTreeSet::from(["walk".into()]),
         required_reservations: vec![],
+        parameters: vec![],
         interruptible: true,
     });
     obs_k.start().unwrap();
@@ -77,7 +80,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
         tick: 1,
         source: "direct".into(),
         confidence: 800,
-        expiry_tick: None,
+        expiry_tick: None, evidence: nexus::Value::Null
     });
     // Cycle-safe inference: running twice does not inflate confidence
     let rule = InferenceRule {
@@ -106,6 +109,8 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
+    eligibility: Default::default(),
+    terms: vec![],
     };
     let actions = vec![
         AgentActionDef {
@@ -116,6 +121,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
             duration_ticks: 5,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -126,6 +132,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
             duration_ticks: 2,
             required_capabilities: BTreeSet::from(["travel".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -136,6 +143,7 @@ fn v005_v006_v007_beliefs_inference_and_bounded_planning() {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
     ];
@@ -160,12 +168,18 @@ fn v008_v009_v010_v022_contention_idempotency_reconcile_and_trade() {
     let r2 = w.submit("c2", "reserve", &Value::map([("reservation_id", s("r2")), ("location", s("market")), ("resource", s("food")), ("amount", 3.into()), ("owner", s("a2"))])).unwrap();
     assert_eq!(r2.status, Status::Rejected);
     assert_eq!(r2.code, Some(ErrorCode::InsufficientResource));
+    // NEXUS §9: the same command again is a replay (its original receipt); the same id with another payload is a conflict.
+    let again = w.submit("c1", "reserve", &Value::map([("reservation_id", s("r1")), ("location", s("market")), ("resource", s("food")), ("amount", 4.into()), ("owner", s("a1"))])).unwrap();
+    assert_eq!(again, r1, "a replay returns the original receipt");
+    let other = w.submit("c1", "reserve", &Value::map([("reservation_id", s("r1")), ("location", s("market")), ("resource", s("food")), ("amount", 2.into()), ("owner", s("a1"))])).unwrap_err();
+    assert_eq!(other.code, ErrorCode::DuplicateConflict, "the same id with another payload");
+    assert_eq!(w.available_stock("market", "food"), 1, "and nothing was reserved twice");
 
     // V-010: Timeout after commit reconciles via status without re-executing
     let mut k = AnimusKernel::new(KernelConfig::new("rec_test", 1));
     k.register_provider(Box::new(w)).unwrap();
     k.create_agent(AgentRecord::new("agent:1", "t")).unwrap();
-    let epoch = k.fidelity.leases["agent:1"].epoch;
+    let epoch = k.fidelity.leases.current("agent:1").unwrap().epoch;
     let intent = ActionIntent {
         intent_id: "intent:1".into(),
         agent_id: "agent:1".into(),
@@ -185,17 +199,23 @@ fn v008_v009_v010_v022_contention_idempotency_reconcile_and_trade() {
     assert_eq!(k.reconcile_intent("intent:1", "world").unwrap(), IntentStatus::Committed);
     assert_eq!(k.intents["intent:1"].status, IntentStatus::Committed);
 
-    // V-009: Duplicate outcome delivery applies only once
+    // V-009 + BA-CAR-002 INT-02.T2: Identical duplicate outcome delivery applies only once, while a conflicting
+    // payload with the same outcome_id is refused with DuplicateConflict and zero mutation (NEXUS §9).
+    let committed_refs = k.provider_mut("world").unwrap().status("c1").unwrap().event_refs;
     let dup = ActionOutcome {
         intent_id: "intent:1".into(),
         outcome_id: "reconciled:c1".into(),
         status: IntentStatus::Committed,
-        completion_tick: 1,
+        completion_tick: 0,
         effects: Value::Null,
-        event_refs: vec![],
-        reason_code: "DUP".into(),
+        event_refs: committed_refs,
+        reason_code: "RECONCILED".into(),
     };
-    assert_eq!(k.apply_outcome(dup).unwrap(), false);
+    assert_eq!(k.apply_outcome(dup.clone()).unwrap(), false);
+    let conflict = ActionOutcome { reason_code: "DUP".into(), ..dup.clone() };
+    assert_eq!(k.apply_outcome(conflict).unwrap_err().code, ErrorCode::DuplicateConflict);
+    let conflict_refs = ActionOutcome { event_refs: vec!["world:event:other".into()], ..dup };
+    assert_eq!(k.apply_outcome(conflict_refs).unwrap_err().code, ErrorCode::DuplicateConflict);
 
     // V-022: Cross-authority trade compensates Authority A when Authority B commit fails
     let mut pa = ReferenceGraphWorld::new("auth_a");
@@ -221,7 +241,7 @@ fn v011_v012_v013_fidelity_leases_and_conservation() {
     let mut a = AgentRecord::new("agent:1", "courier");
     a.location = Some("road:1".into());
     k.create_agent(a).unwrap();
-    let old_epoch = k.fidelity.leases["agent:1"].epoch;
+    let old_epoch = k.fidelity.leases.current("agent:1").unwrap().epoch;
 
     let cp = {
         let ag = k.agents.get_mut("agent:1").unwrap();
@@ -243,13 +263,13 @@ fn v011_v012_v013_fidelity_leases_and_conservation() {
         ("a:2".into(), BTreeMap::from([("food".into(), 3), ("gold".into(), 4)]), vec![]),
         ("a:3".into(), BTreeMap::from([("food".into(), 5), ("gold".into(), 2)]), vec!["obl:2".into()]),
     ];
-    let cohort = AggregateCohort::contract("cohort:1", &members);
-    let expanded = cohort.expand(42);
+    let cohort = AggregateCohort::contract("cohort:1", &members).unwrap();
+    let expanded = cohort.expand(42).unwrap();
     let food_sum: i64 = expanded.iter().map(|(_, m, _)| m["food"]).sum();
     let gold_sum: i64 = expanded.iter().map(|(_, m, _)| m["gold"]).sum();
     assert_eq!(food_sum, 15);
     assert_eq!(gold_sum, 17);
-    assert_eq!(expanded, cohort.expand(42)); // deterministic
+    assert_eq!(expanded, cohort.expand(42).unwrap()); // deterministic
 }
 
 /// V-014, V-015, V-016, V-017, V-018, V-019, V-021:
@@ -294,7 +314,7 @@ fn v014_to_v021_replay_gap_isolation_clock_portability_backpressure() {
     assert!(k.inspect().failed_providers.contains(&"w_bad".to_string()));
 
     // V-021: Bounded queue enforces backpressure
-    let mk_obs = |n: i64| Observation { recipient: "agent:1".into(), subject: "s".into(), predicate: "p".into(), value: n.into(), tick: 3, source: "x".into(), confidence: 500, expiry_tick: None };
+    let mk_obs = |n: i64| Observation { recipient: "agent:1".into(), subject: "s".into(), predicate: "p".into(), value: n.into(), tick: 3, source: "x".into(), confidence: 500, expiry_tick: None, evidence: nexus::Value::Null };
     k.push_observation(mk_obs(1)).unwrap();
     k.push_observation(mk_obs(2)).unwrap();
     assert_eq!(k.push_observation(mk_obs(3)).unwrap_err().code, ErrorCode::WorkLimitReached);
@@ -334,8 +354,11 @@ fn v020_c_abi_lifecycle_and_buffers() {
 
         let prov = br#"{"id":"world:1","authority_scopes":["world.facts"]}"#;
         assert_eq!(al_register_provider(inst, AlView { data: prov.as_ptr(), len: prov.len() }), AL_OK);
-        // Duplicate scope rejected via ABI
-        assert_eq!(al_register_provider(inst, AlView { data: prov.as_ptr(), len: prov.len() }), AL_CONFLICT);
+        // The same descriptor again is the same owner: one owner still (AUTH-001), no conflict.
+        assert_eq!(al_register_provider(inst, AlView { data: prov.as_ptr(), len: prov.len() }), AL_OK);
+        // Overlapping ownership is rejected via ABI: another owner for a scope already owned (V-004)
+        let other = br#"{"id":"world:2","authority_scopes":["world.facts"]}"#;
+        assert_eq!(al_register_provider(inst, AlView { data: other.as_ptr(), len: other.len() }), AL_CONFLICT);
 
         let exec = br#"{"id":"exec:1"}"#;
         assert_eq!(al_register_executor(inst, AlView { data: exec.as_ptr(), len: exec.len() }), AL_OK);
@@ -371,122 +394,6 @@ fn v020_c_abi_lifecycle_and_buffers() {
     }
 }
 
-/// Phase 4 Autonomous Simulation Loop (EDICT + ORACLE + ANIMUS):
-/// 1. Agent obtains permitted observations from EDICT.
-/// 2. Updates its beliefs and motivations in ANIMUS.
-/// 3. Requests a decision from ORACLE.
-/// 4. Submits an intent to EDICT.
-/// 5. Receives the committed outcome.
-/// 6. Adapts its subsequent behavior (hunger drops -> switches from eating to resting).
-#[test]
-fn phase4_autonomous_loop_edict_oracle_animus() {
-    // 1. Setup EDICT authoritative world
-    let mut content = edict::Content::new();
-    content.add_resource("example:food").unwrap();
-    let mut world = edict::World::create(edict::WorldConfig::new("phase4", 1), content).unwrap();
-    let mk = |id: &str, ty: &str, p: Value| Intent {
-        operation_id: id.into(),
-        issuer_id: "animus:1".into(),
-        actor_ref: Some("person:1".into()),
-        action_type: ty.into(),
-        schema_version: 1,
-        effective_tick: None,
-        expected_revision: None,
-        execution_epoch: None,
-        parameters: p,
-    };
-    world.submit_command(&mk("s1", "core:create_individual", Value::map([("id", s("person:1")), ("display_name", s("Ada"))]))).unwrap();
-    world.submit_command(&mk("s2", "core:create_account", Value::map([("id", s("acct:1")), ("owner", s("person:1"))]))).unwrap();
-    world.submit_command(&mk("s3", "core:produce", Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 5.into())]))).unwrap();
-    world.step().unwrap();
-
-    // 2. Setup ANIMUS persistent agent with high hunger
-    let mut kernel = AnimusKernel::new(KernelConfig::new("animus:1", 1));
-    let mut agent = AgentRecord::new("person:1", "villager");
-    agent.needs.insert("hunger".into(), 800);
-    kernel.create_agent(agent).unwrap();
-    kernel.start().unwrap();
-
-    let eval = UtilityEvaluator::default();
-    let choose_with_oracle = |k: &AnimusKernel, food_available: i64| -> String {
-        let hunger = k.agents["person:1"].needs["hunger"];
-        let cands = vec![
-            UtilityCandidate {
-                id: "eat".into(),
-                eligible: food_available >= 2,
-                factors: BTreeMap::from([("hunger".into(), hunger)]),
-                payload: Value::Null,
-            },
-            UtilityCandidate {
-                id: "rest".into(),
-                eligible: true,
-                factors: BTreeMap::from([("comfort".into(), 300)]),
-                payload: Value::Null,
-            },
-        ];
-        eval.evaluate(&cands, 16).ranked[0].0.clone()
-    };
-
-    // Step A: Observe EDICT balance via permitted observer projection
-    let obs = Observer::scoped("person:1", &[]);
-    let bal_page = world.query(&Value::map([("kind", s("balance")), ("account", s("acct:1")), ("resource", s("example:food"))]), &obs).unwrap();
-    let avail = bal_page.items[0].get("available").and_then(Value::as_int).unwrap();
-    kernel.push_observation(Observation {
-        recipient: "person:1".into(),
-        subject: "acct:1".into(),
-        predicate: "food".into(),
-        value: avail.into(),
-        tick: world.tick(),
-        source: "edict".into(),
-        confidence: 1000,
-        expiry_tick: None,
-    }).unwrap();
-    kernel.step(1, 10).unwrap();
-
-    // Step B: Request decision from ORACLE -> chooses "eat" (hunger 800 > rest 300)
-    let first_choice = choose_with_oracle(&kernel, kernel.beliefs["person:1"].get("acct:1", "food").as_int().unwrap());
-    assert_eq!(first_choice, "eat");
-
-    // Step C: Submit intent to EDICT & commit
-    let eat_cmd = mk("eat:1", "core:consume", Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 2.into())]));
-    world.submit_command(&eat_cmd).unwrap();
-    world.step().unwrap();
-    let receipt = world.command_status("eat:1").unwrap();
-    assert_eq!(receipt.status, Status::Completed);
-    assert_eq!(world.state().accounts["acct:1"].balance("example:food"), 3);
-
-    // Step D: Deliver committed outcome back to ANIMUS -> hunger drops by 650 (800 -> 150)
-    let epoch = kernel.fidelity.leases["person:1"].epoch;
-    kernel.submit_intent(ActionIntent {
-        intent_id: "eat:1".into(),
-        agent_id: "person:1".into(),
-        action_type: "eat".into(),
-        parameters: Value::Null,
-        requested_tick: 1,
-        deadline_tick: Some(5),
-        expected_revisions: BTreeMap::new(),
-        idempotency_key: "eat:1".into(),
-        execution_epoch: epoch,
-        status: IntentStatus::Proposed,
-        executor_id: "executor:default".into(),
-        progress: 0,
-        reservations: vec![],
-    }).unwrap();
-    kernel.apply_outcome(ActionOutcome {
-        intent_id: "eat:1".into(),
-        outcome_id: "out:eat:1".into(),
-        status: IntentStatus::Committed,
-        completion_tick: world.tick(),
-        effects: Value::map([("satisfy_need", s("hunger")), ("amount", 650.into())]),
-        event_refs: receipt.event_refs,
-        reason_code: "COMMITTED".into(),
-    }).unwrap();
-
-    // Step E: Agent adapts subsequent behavior -> now chooses "rest" (300 > hunger 150)!
-    let second_choice = choose_with_oracle(&kernel, 3);
-    assert_eq!(second_choice, "rest");
-    world.check_invariants().unwrap();
-}
 
 /// Spec 5.1, 6.1, 10.3, 13, 14.2, 17, 19: KernelModule loader with cycle rejection, WorldProvider query/validate,
 /// concurrent action DAG check, cancellable scheduled events, structured KernelEvent log, FactionTask allocator,
@@ -575,7 +482,7 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
         tick: 0,
         source: "direct".into(),
         confidence: 900,
-        expiry_tick: None,
+        expiry_tick: None, evidence: nexus::Value::Null
     })
     .unwrap();
     let t_keep = k.schedule_event(2, 10, "check", "agent:1");
@@ -592,7 +499,7 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
     let mut restored = AnimusKernel::new(KernelConfig::new("full_animus", 5));
     restored.restore_snapshot(&snap).unwrap();
     assert_eq!(restored.beliefs["agent:1"].get("forge", "ready"), &Value::Bool(true));
-    assert!(restored.fidelity.leases.contains_key("agent:1"));
+    assert!(restored.fidelity.leases.current("agent:1").is_some());
 
     // 6. Reference Faction/Task assignment module (spec 14.2)
     let tasks = vec![FactionTask {
@@ -603,23 +510,31 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
         reward: 300,
         deadline_tick: 20,
     }];
-    let assigned = assign_tasks(&tasks, &k.agents, &BTreeMap::new(), k.tick());
+    let assigned = assign_tasks(&tasks, &k.agents, &BTreeMap::new(), &k.open_intent_counts(), k.tick());
     assert_eq!(assigned.len(), 1);
     assert_eq!(assigned[0].agent_id, "agent:1");
 
     // 7. NEXUS common protocol conformance (LocalBus + submission contract + stale/filtered cursor)
+    // ANIMUS acts on its one message (agent.create) and refuses what it does not know, so the contract is
+    // checked on a real action.
     let intent = Intent {
         operation_id: "animus:op:1".into(),
         issuer_id: "host:test".into(),
         actor_ref: None,
-        action_type: "animus:ping".into(),
+        action_type: "agent.create".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
-        parameters: Value::map([("k", 1.into())]),
+        parameters: Value::map([("agent_id", "agent:conformance".into())]),
     };
-    nexus::conformance::check_submission_contract(&mut k, &intent).unwrap();
-    nexus::conformance::check_stale_cursor(&k).unwrap();
-    nexus::conformance::check_filtered_cursor(&k, "restricted").unwrap();
+    nexus::conformance::check_submission_contract(&mut k, nexus::journal::DECISION, &intent).unwrap();
+    assert!(k.agents.contains_key("agent:conformance"));
+    assert_eq!(nexus::Provider::submit(&mut k, &Intent { action_type: "animus:ping".into(), operation_id: "animus:op:2".into(), ..intent }).unwrap().status, Status::Rejected);
+    // The kernel keeps the decision journal (NEXUS 10), read by its own scope through the contract (NEXUS 8).
+    nexus::conformance::check_stale_cursor(&k, nexus::journal::DECISION).unwrap();
+    nexus::conformance::check_filtered_cursor(&k, nexus::journal::DECISION, "restricted").unwrap();
+    nexus::conformance::check_scope_and_through(&k, nexus::journal::DECISION).unwrap();
+    let created = nexus::Provider::read_events(&k, nexus::journal::DECISION, 0, None, &nexus::EventFilter::of_type("agent.created"), &nexus::Observer::unrestricted("t"), 1000).unwrap();
+    assert!(created.events.iter().any(|e| e.subject_ids.contains(&"agent:conformance".to_string())), "the filter finds why the journal grew");
 }

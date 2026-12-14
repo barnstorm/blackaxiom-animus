@@ -1,8 +1,10 @@
 //! Native C ABI implementing `include/animus_sdk.h` (spec 16, V-020).
 //! Panics never cross the boundary; buffers are allocated by the library and freed with `al_buffer_free`.
 
+use crate::beliefs::Observation;
 use crate::kernel::{AnimusKernel, KernelConfig};
-use crate::types::AgentRecord;
+use crate::types::{ActionOutcome, AgentRecord};
+use crate::vocabulary::message;
 use nexus::{json, ErrorCode, NexusError, Result, Value};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -66,8 +68,13 @@ fn err_status(e: &NexusError) -> AlStatus {
     match e.code {
         ErrorCode::InvalidSchema => AL_INVALID_ARGUMENT,
         ErrorCode::InvalidTransition => AL_INVALID_STATE,
-        ErrorCode::Unsupported | ErrorCode::MissingCapability => AL_UNSUPPORTED,
-        ErrorCode::DuplicateConflict | ErrorCode::RevisionConflict => AL_CONFLICT,
+        // A snapshot of a schema version this library does not read is refused as unsupported, not as an internal
+        // failure (spec 16: "Reject incompatible major versions"; spec 17: "Reject incompatible state without changing
+        // the source snapshot"). ORACLE's ABI answers the same code with DEC_UNSUPPORTED.
+        ErrorCode::Unsupported | ErrorCode::MissingCapability | ErrorCode::IncompatibleVersion => AL_UNSUPPORTED,
+        // A report from an executor that does not hold the actor's lease conflicts with the one that does (spec
+        // 12.2: "Reject stale executor commands with an old epoch").
+        ErrorCode::DuplicateConflict | ErrorCode::RevisionConflict | ErrorCode::NotAuthorised => AL_CONFLICT,
         ErrorCode::UnknownReference => AL_NOT_FOUND,
         ErrorCode::WorkLimitReached => AL_BUDGET_EXHAUSTED,
         _ => AL_INTERNAL_ERROR,
@@ -122,9 +129,7 @@ pub unsafe extern "C" fn al_register_provider(i: *mut AlInstance, descriptor: Al
             .and_then(Value::as_list)
             .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        for sc in scopes {
-            (*i).kernel.register_authority(&sc, &id)?;
-        }
+        (*i).kernel.register_authorities(&scopes, &id)?;
         Ok(())
     })) {
         Ok(Ok(())) => AL_OK,
@@ -171,8 +176,25 @@ pub unsafe extern "C" fn al_step(i: *mut AlInstance, target_tick: i64, work_budg
     if i.is_null() {
         return AL_INVALID_ARGUMENT;
     }
-    match catch_unwind(AssertUnwindSafe(|| (*i).kernel.step(target_tick, work_budget as usize))) {
-        Ok(Ok(_)) => AL_OK,
+    match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        (*i).kernel.step(target_tick, work_budget as usize)?;
+        // What the step dispatched leaves as executor intents (spec 16: "`al_poll` returns outbound provider
+        // queries, commands, executor intents, and notifications"), each handed out once.
+        for intent in (*i).kernel.take_dispatched() {
+            let mut m = intent.to_value();
+            if let Value::Map(fields) = &mut m {
+                fields.insert(message::TYPE.into(), message::INTENT.into());
+            }
+            (*i).outbox.push_back(json::encode(&m));
+        }
+        // And the cancellations asked of executors, each handed out once.
+        for (intent_id, reason) in (*i).kernel.take_cancellations() {
+            let m = Value::map([(message::TYPE, message::CANCEL.into()), ("intent_id", intent_id.as_str().into()), ("reason", reason.as_str().into())]);
+            (*i).outbox.push_back(json::encode(&m));
+        }
+        Ok(())
+    })) {
+        Ok(Ok(())) => AL_OK,
         Ok(Err(e)) => err_status(&e),
         Err(_) => AL_INTERNAL_ERROR,
     }
@@ -187,18 +209,66 @@ pub unsafe extern "C" fn al_receive(i: *mut AlInstance, message: AlView) -> AlSt
         Ok(b) => b,
         Err(c) => return c,
     };
-    match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<AlStatus> {
         let v = json::parse_bytes(bytes)?;
-        let mtype = nexus::message::req_str(&v, "type")?;
-        if mtype == "agent.create" {
-            let id = nexus::message::req_str(&v, "agent_id")?;
-            let arch = v.get("archetype").and_then(Value::as_str).unwrap_or("default");
-            (*i).kernel.create_agent(AgentRecord::new(&id, arch))?;
-            (*i).outbox.push_back(json::encode(&Value::map([("type", "agent.created".into()), ("agent_id", id.as_str().into())])));
+        let mtype = nexus::message::req_str(&v, message::TYPE)?;
+        if mtype == message::AGENT_CREATE {
+            let id = nexus::message::req_str(&v, message::AGENT_ID)?;
+            let arch = v.get(message::ARCHETYPE).and_then(Value::as_str).unwrap_or("default");
+            let mut record = AgentRecord::new(&id, arch);
+            // The observer policies the host grants the actor (I-06), when the message names any.
+            record.observer_policies = v
+                .get(message::OBSERVER_POLICIES)
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            (*i).kernel.create_agent(record)?;
+            (*i).outbox.push_back(json::encode(&Value::map([(message::TYPE, message::AGENT_CREATED.into()), (message::AGENT_ID, id.as_str().into())])));
+        } else if mtype == message::AGENT_RETIRE {
+            let id = nexus::message::req_str(&v, message::AGENT_ID)?;
+            (*i).kernel.retire_agent(&id)?;
+            let event = crate::vocabulary::event::AGENT_RETIRED;
+            (*i).kernel.record_event(&id, event, &id, "RETIRED");
+            (*i).outbox.push_back(json::encode(&Value::map([(message::TYPE, event.into()), (message::AGENT_ID, id.as_str().into())])));
+        } else if mtype == message::OBSERVATION {
+            // An inbound event (spec 16): one observation for one recipient, queued for the next step.
+            let obs = Observation::from_value(&v).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "an observation names its recipient, subject and predicate"))?;
+            let kernel = &mut (*i).kernel;
+            if !kernel.agents.contains_key(&obs.recipient) && !kernel.collectives.contains_key(&obs.recipient) {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown recipient {}", obs.recipient)));
+            }
+            // A full queue is the one refusal the header has its own status for.
+            if let Err(e) = kernel.push_observation(obs) {
+                return if e.code == ErrorCode::WorkLimitReached { Ok(AL_BACKPRESSURE) } else { Err(e) };
+            }
+        } else if mtype == message::OUTCOME {
+            // The response to an executor intent (spec 16). An executor that says who it is (`executor_id` with
+            // `execution_epoch`, read with the outcome) is checked against the actor's lease; one that does not is
+            // taken as the executor the intent went to; one of the two alone is malformed.
+            let outcome = ActionOutcome::from_value(&v)?;
+            match ActionOutcome::reporter_of(&v)? {
+                Some((executor, epoch)) => (*i).kernel.apply_outcome_from(outcome, &executor, epoch)?,
+                None => (*i).kernel.apply_outcome(outcome)?,
+            };
+        } else if mtype == message::INTERRUPT {
+            // Urgent work (spec 15: "Interrupt: Request an execution safe point or cancellation"; addendum A4.5): the
+            // actor's interruptible activities in the conflict scope are suspended. What their executors are asked to
+            // stop leaves through `al_poll` as a `cancel` at the next step; an action that may not be interrupted runs
+            // to its outcome (spec 9.2).
+            let agent_id = nexus::message::req_str(&v, message::AGENT_ID)?;
+            let scope = nexus::message::req_str(&v, message::CONFLICT_SCOPE)?;
+            let cause = nexus::message::req_str(&v, message::CAUSE)?;
+            if !(*i).kernel.agents.contains_key(&agent_id) {
+                return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown actor {agent_id}")));
+            }
+            (*i).kernel.interrupt_for_urgent(&agent_id, &scope, &cause)?;
+        } else {
+            // Nothing is accepted and dropped.
+            return Err(NexusError::new(ErrorCode::Unsupported, format!("animus takes agent.create, agent.retire, observation, outcome and interrupt; not {mtype}")));
         }
-        Ok(())
+        Ok(AL_OK)
     })) {
-        Ok(Ok(())) => AL_OK,
+        Ok(Ok(status)) => status,
         Ok(Err(e)) => err_status(&e),
         Err(_) => AL_INTERNAL_ERROR,
     }
@@ -285,7 +355,12 @@ pub unsafe extern "C" fn al_restore(i: *mut AlInstance, snapshot: AlView) -> AlS
     };
     match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         let v = json::parse_bytes(bytes)?;
-        (*i).kernel.restore_snapshot(&v)
+        (*i).kernel.restore_snapshot(&v)?;
+        // What waited in the outbox belonged to the state being replaced. The restored journal holds the intents of the
+        // state it restores: one still dispatched goes out at the next poll, one an executor already had is reconciled
+        // with its owner (spec 17).
+        (*i).outbox.clear();
+        Ok(())
     })) {
         Ok(Ok(())) => AL_OK,
         Ok(Err(e)) => err_status(&e),

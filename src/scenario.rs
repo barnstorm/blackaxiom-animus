@@ -10,7 +10,7 @@ use crate::motivation::{AgentActionDef, GoalDef, NeedRule};
 use crate::types::{ActionIntent, ActionOutcome, AgentRecord, FidelityProfile, IntentStatus};
 use crate::world_provider::ReferenceGraphWorld;
 use nexus::{Result, Value};
-use oracle::algorithms::GoapState;
+use crate::reference::GoapState;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn run_reference_scenario(seed: u64) -> Result<Value> {
@@ -51,6 +51,8 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
         min_commitment_ticks: 5,
         interruptible: true,
         need_trigger: Some(("hunger".into(), 400)),
+    eligibility: Default::default(),
+    terms: vec![],
     });
     kernel.actions = vec![
         AgentActionDef {
@@ -61,6 +63,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             duration_ticks: 2,
             required_capabilities: BTreeSet::from(["travel".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -71,6 +74,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["trade".into()]),
             required_reservations: vec!["market.food".into()],
+            parameters: vec![],
             interruptible: false,
         },
         AgentActionDef {
@@ -81,6 +85,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             duration_ticks: 3,
             required_capabilities: BTreeSet::from(["gather".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
     ];
@@ -94,7 +99,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
         a.memberships.insert(format!("group:{}", (i % 3) + 1));
         kernel.create_agent(a)?;
         // Initial beliefs: settlement->market open, market & forest have food
-        kernel.push_observation(Observation {
+        kernel.push_observation(Observation { evidence: nexus::Value::Null,
             recipient: format!("agent:{i}"),
             subject: "route:settlement>market".into(),
             predicate: "open".into(),
@@ -104,7 +109,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             confidence: 1000,
             expiry_tick: None,
         })?;
-        kernel.push_observation(Observation {
+        kernel.push_observation(Observation { evidence: nexus::Value::Null,
             recipient: format!("agent:{i}"),
             subject: "market".into(),
             predicate: "has_food".into(),
@@ -114,7 +119,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
             confidence: 1000,
             expiry_tick: None,
         })?;
-        kernel.push_observation(Observation {
+        kernel.push_observation(Observation { evidence: nexus::Value::Null,
             recipient: format!("agent:{i}"),
             subject: "forest".into(),
             predicate: "has_food".into(),
@@ -127,8 +132,11 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
     }
 
     kernel.start()?;
-    // Steps 2-5: Advance so agents cross hunger threshold, select acquire_food, and plan via cheaper market route.
-    kernel.step(2, 100)?;
+    // Steps 2-5: The scenario supplies one decision opportunity per actor at each tick boundary.
+    // Tick 1 updates hunger; at tick 2 the actors cross the threshold and choose the market route.
+    for tick in 1..=2 {
+        kernel.step(tick, 100)?;
+    }
     assert_eq!(kernel.plans["agent:1"].steps, vec!["travel_to_market", "trade_at_market"]);
     assert_eq!(kernel.plans["agent:2"].steps, vec!["travel_to_market", "trade_at_market"]);
 
@@ -141,7 +149,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
         tick: kernel.tick(),
         source: "scout".into(),
         confidence: 1000,
-        expiry_tick: None,
+        expiry_tick: None, evidence: nexus::Value::Null
     })?;
     kernel.step(3, 100)?;
     // Informed agent:1 replans to forest; uninformed agent:2 retains prior belief/plan!
@@ -176,7 +184,8 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
     kernel.submit_intent(trade_intent)?;
     let snap = kernel.export_snapshot();
 
-    let mut restored = AnimusKernel::new(KernelConfig::new("reference_scenario", seed));
+    // Restored under the configuration it was saved under (a restore validates the configuration hash).
+    let mut restored = AnimusKernel::new(kernel.cfg.clone());
     restored.restore_snapshot(&snap)?;
     let out = ActionOutcome {
         intent_id: "intent.trade.1".into(),

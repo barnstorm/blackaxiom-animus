@@ -6,16 +6,6 @@ version = 4
 name = "blackaxiom-animus"
 version = "0.1.0"
 dependencies = [
- "blackaxiom-edict",
- "blackaxiom-nexus",
- "blackaxiom-oracle",
- "sha2",
-]
-
-[[package]]
-name = "blackaxiom-edict"
-version = "0.1.0"
-dependencies = [
  "blackaxiom-nexus",
  "sha2",
 ]
@@ -24,14 +14,6 @@ dependencies = [
 name = "blackaxiom-nexus"
 version = "0.1.0"
 dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "blackaxiom-oracle"
-version = "0.1.0"
-dependencies = [
- "blackaxiom-nexus",
  "sha2",
 ]
 

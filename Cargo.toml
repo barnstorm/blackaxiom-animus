@@ -10,8 +10,6 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 blackaxiom-nexus = { path = "../blackaxiom-nexus" }
-blackaxiom-oracle = { path = "../blackaxiom-oracle" }
 sha2 = "0.10"
 
 [dev-dependencies]
-blackaxiom-edict = { path = "../blackaxiom-edict" }

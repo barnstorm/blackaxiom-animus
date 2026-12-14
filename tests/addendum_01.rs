@@ -4,14 +4,10 @@ use animus::agency::*;
 use animus::beliefs::Observation;
 use animus::kernel::{AnimusKernel, KernelConfig};
 use animus::motivation::{AgentActionDef, GoalDef};
-use animus::types::AgentRecord;
+use animus::types::{AgentRecord, IntentStatus};
 use animus::world_provider::{ReferenceGraphWorld, WorldProvider};
 use nexus::{ErrorCode, Status, Value};
-use oracle::algorithms::{GoapAction, GoapProvider, GoapState, UtilityCandidate, UtilityEvaluator, UtilityProvider};
-use oracle::model::{CardGameModel, HypotheticalModel};
-use oracle::profile::{DecisionProfile, StageSpec};
-use oracle::protocol::{DecisionContext, DecisionResult, DecisionStage, JobStatus, ProviderDescriptor, ResultKind, WorkBudget};
-use oracle::provider::{ExternalEndpointProvider, HostCallbackProvider, RecordedProvider};
+use animus::{GoapState, UtilityCandidate, UtilityEvaluator};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn s(x: &str) -> Value {
@@ -123,6 +119,8 @@ fn an_v027_v028_v029_disruption_diversity_and_contention() {
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
+    eligibility: Default::default(),
+    terms: vec![],
     });
     k.actions = vec![
         AgentActionDef {
@@ -133,6 +131,7 @@ fn an_v027_v028_v029_disruption_diversity_and_contention() {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
         AgentActionDef {
@@ -143,16 +142,17 @@ fn an_v027_v028_v029_disruption_diversity_and_contention() {
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["buy".into()]),
             required_reservations: vec![],
+            parameters: vec![],
             interruptible: true,
         },
     ];
-    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None }).unwrap();
-    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup2".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None }).unwrap();
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null }).unwrap();
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup2".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null }).unwrap();
     k.start().unwrap();
     k.step(1, 10).unwrap();
     assert_eq!(k.plans["agent:1"].steps, vec!["buy_sup1"]);
     // Disruption: sup1 closes
-    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: false.into(), tick: 1, source: "w".into(), confidence: 1000, expiry_tick: None }).unwrap();
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "sup1".into(), predicate: "open".into(), value: false.into(), tick: 1, source: "w".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null }).unwrap();
     k.step(2, 10).unwrap();
     assert_eq!(k.plans["agent:1"].steps, vec!["buy_sup2"]);
 
@@ -184,11 +184,14 @@ fn an_v030_v031_v032_collectives_delegation_safety_and_adaptation() {
     let mut k = AnimusKernel::new(KernelConfig::new("coll", 1));
     let mut guild = CollectiveAgent::new("guild:1");
     guild.members.insert("agent:1".into());
+    // A nested collective, which counts its parent among its members (A5.1: "A membership graph need not be a tree").
+    guild.members.insert("guild:2".into());
     guild.delegated_scopes.insert("harvest".into());
     k.register_collective(guild).unwrap();
 
     let mut sub_guild = CollectiveAgent::new("guild:2");
     sub_guild.delegated_scopes.insert("harvest".into());
+    sub_guild.members.insert("guild:1".into());
     k.register_collective(sub_guild).unwrap();
 
     // AN-V030: Authorized collective assigns task and receives outcome
@@ -271,56 +274,10 @@ fn an_v033_to_v043_providers_transfer_calibration_provisional_and_replay() {
     k.start_activity(act).unwrap();
     k.activities.get_mut("act:1").unwrap().record_confirmed_progress(4).unwrap();
 
-    // AN-V033, AN-V034, AN-V035: Register native callback, utility, external endpoint, and GOAP providers in one mixed profile
-    let cb = HostCallbackProvider::new("host:reflex", &[DecisionStage::ActionSelection], |ctx, _| {
-        Ok(DecisionResult::completed(ctx, &format!("r:cb:{}", ctx.job_id), ResultKind::ActionProposal, Value::map([("action_type", s("evade"))])))
-    }).unwrap();
-    let util = UtilityProvider::new("native:util", UtilityEvaluator::default()).unwrap();
-    let ext_desc = ProviderDescriptor::new("remote:planner", "1.0.0", &[DecisionStage::Planning]).unwrap();
-    let ext = ExternalEndpointProvider::new(ext_desc);
-    let goap = GoapProvider::new("native:goap", vec![
-        GoapAction { id: "step1".into(), cost: 1, preconditions: GoapState::new(), effects: GoapState::from([("a".into(), true.into())]) },
-        GoapAction { id: "step2".into(), cost: 1, preconditions: GoapState::from([("a".into(), true.into())]), effects: GoapState::from([("b".into(), true.into())]) },
-    ]).unwrap();
-
-    k.decision_runtime.register_provider(Box::new(cb)).unwrap();
-    k.decision_runtime.register_provider(Box::new(util)).unwrap();
-    k.decision_runtime.register_provider(Box::new(ext)).unwrap();
-    k.decision_runtime.register_provider(Box::new(goap)).unwrap();
-
-    let prof = DecisionProfile::new("animus:mixed", 1).unwrap()
-        .add_stage(StageSpec::new("goal", DecisionStage::GoalSelection, "native:util"))
-        .add_stage(StageSpec::new("plan", DecisionStage::Planning, "remote:planner"))
-        .add_stage(StageSpec::new("reflex", DecisionStage::ActionSelection, "host:reflex"));
-    assert_eq!(k.decision_runtime.validate_profile(&prof, &BTreeSet::new()).unwrap().len(), 3);
-
-    // AN-V036: Controller transfer increments epoch, rejects old epoch, preserves activity progress (4)
-    let l1 = k.decision_runtime.grant_lease("agent:1", "action_selection", "host:reflex").unwrap();
-    let l2 = k.decision_runtime.transfer_lease("agent:1", "action_selection", "native:util").unwrap();
-    assert!(l2.epoch > l1.epoch);
-    assert_eq!(
-        k.decision_runtime.begin_job("native:util", DecisionContext::new("j:old", "agent:1", DecisionStage::ActionSelection, 1, l1.epoch)).unwrap_err().code,
-        ErrorCode::NotAuthorised
-    );
-    assert_eq!(k.activities["act:1"].confirmed_units, 4);
-
-    // AN-V037: Bounded GOAP job returns BudgetExhausted without blocking independent work
-    let mut bctx = DecisionContext::new("j:bounded", "agent:2", DecisionStage::Planning, 1, 1);
-    bctx.budget = WorkBudget::single("node_expansion", 1);
-    bctx.payload = Value::map([
-        ("initial", Value::map([("a", false.into()), ("b", false.into())])),
-        ("goal", Value::map([("b", true.into())])),
-    ]);
-    k.decision_runtime.begin_job("native:goap", bctx).unwrap();
-    let bres = k.decision_runtime.advance_job("j:bounded", &WorkBudget::single("node_expansion", 1)).unwrap();
-    assert_eq!(bres.status, JobStatus::BudgetExhausted);
-
-    // AN-V038: Hypothetical model isolation (concealed hand hidden, live state untouched)
-    let model = CardGameModel::new(7, vec![3, 8], vec![4, 9], vec![1, 2]);
-    let obs = model.observe(0);
-    assert_eq!(obs.get("opponent_hand_count"), Some(&Value::Int(2)));
-    assert!(obs.get("opponent_hand").is_none());
-
+    // AN-V033, AN-V034, AN-V035 (native callback, external provider, mixed profile) are proven at the decision
+    // point: tests/decision_point.rs (decision D1 (a), 2026-12-02). AN-V036, AN-V037, AN-V038 (controller
+    // transfer, budget exhaustion, hypothetical isolation) are ORACLE runtime requirements and are proven in
+    // blackaxiom-oracle/tests/oracle_acceptance.rs; ANIMUS no longer holds an ORACLE runtime.
     // AN-V039: Same-tick provisional abort discards provisional activity/adaptation state cleanly
     k.prepare_provisional("tick:5").unwrap();
     k.activities.get_mut("act:1").unwrap().record_confirmed_progress(2).unwrap();
@@ -336,12 +293,91 @@ fn an_v033_to_v043_providers_transfer_calibration_provisional_and_replay() {
     assert!(fix.verify(&abs_sample, &emb_ok).passed);
     assert!(!fix.verify(&abs_sample, &emb_bad).passed);
 
-    // AN-V043: Recorded replay produces matching result with no live dispatch
-    let mut rec = RecordedProvider::new("remote:rec", &[DecisionStage::ActionSelection]).unwrap();
-    let rctx = DecisionContext::new("j:r1", "agent:3", DecisionStage::ActionSelection, 3, 1);
-    rec.record(&rctx.context_hash(), DecisionResult::completed(&rctx, "rr:1", ResultKind::ActionProposal, Value::map([("action_type", s("hold"))])));
-    k.decision_runtime.register_provider(Box::new(rec)).unwrap();
-    k.decision_runtime.begin_job("remote:rec", rctx).unwrap();
-    let rr = k.decision_runtime.advance_job("j:r1", &WorkBudget::default()).unwrap();
-    assert_eq!(rr.proposal.get("action_type"), Some(&s("hold")));
+    // AN-V043 (recorded replay with no live dispatch) is an ORACLE recorded-provider requirement and is proven in
+    // blackaxiom-oracle/tests/oracle_acceptance.rs; the kernel's own save/restore replay is covered by the
+    // acceptance suite (animus_100pct_..._full_restore).
+}
+
+/// AN-V039: "Failed world tick discards provisional decision state and random draws." (addendum A11: "Commit or
+/// abort provisional state according to the world's durable transaction decision"; NEXUS §11: "Commit the
+/// associated A-Life decision state only when PWSE commits the tick; otherwise discard or restore it"). A decision
+/// cycle changes the tick, the actors (their goal, their needs, when they next decide), their plans and beliefs,
+/// the event log and the rest of what a step touches; an abort puts every one of them back as it was before the
+/// cycle, so the next tick decides from the same state.
+#[test]
+fn an_v039_an_abort_restores_what_the_cycle_changed() {
+    let mut k = AnimusKernel::new(KernelConfig::new("abort_test", 5));
+    k.need_rules.push(animus::motivation::NeedRule { need: "hunger".into(), rate_per_tick: 7, threshold: 900 });
+    k.goals.push(GoalDef {
+        id: "goal:open".into(),
+        priority_class: 1, urgency: 500, preference: 0, obligation: 0, expected_benefit: 0, estimated_cost: 0, risk: 0,
+        desired_state: GoapState::from([("door.open".into(), true.into())]), min_commitment_ticks: 1, interruptible: true, need_trigger: None,
+        eligibility: GoapState::new(), terms: vec![],
+    });
+    k.actions.push(AgentActionDef {
+        id: "action:open".into(),
+        preconditions: GoapState::new(),
+        predicted_effects: GoapState::from([("door.open".into(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    });
+    k.create_agent(AgentRecord::new("agent:1", "porter")).unwrap();
+    k.start().unwrap();
+    // An observation waiting for the cycle: a belief the cycle forms.
+    k.push_observation(Observation { recipient: "agent:1".into(), subject: "door".into(), predicate: "closed".into(), value: true.into(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+
+    // The whole state hash before the transaction: what the abort returns to, transaction status included.
+    let hash = k.state_hash();
+    k.prepare_provisional("tx:1").unwrap();
+    let (agents, plans, beliefs, tick, cooldowns, assignments) = (k.agents.clone(), k.plans.clone(), k.beliefs.clone(), k.tick(), k.failure_cooldowns.clone(), k.assignments.clone());
+    let log: Vec<_> = k.event_log.iter().cloned().collect();
+    let state = k.canonical_state();
+
+    // The cycle: one tick, in which a goal is selected, a plan is made, a need advances, the waiting belief is
+    // formed, the tick moves, events are logged and an intent is dispatched and handed over.
+    k.step(1, 100).unwrap();
+    let handed = k.take_dispatched();
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].status, IntentStatus::Running);
+    assert_eq!(k.tick(), tick + 1);
+    assert_eq!(k.agents["agent:1"].current_goal.as_deref(), Some("goal:open"));
+    assert_eq!(k.plans["agent:1"].steps, vec!["action:open"]);
+    assert_eq!((k.agents["agent:1"].needs.get("hunger"), agents["agent:1"].needs.get("hunger")), (Some(&7), None), "the need advanced");
+    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), &true.into(), "the waiting belief was formed");
+    assert!(k.event_log.len() > log.len(), "the cycle logged its decisions");
+    assert_eq!(k.intents.len(), 1, "the intent is in the journal");
+    let reached = k.state_hash();
+    // What else the provisional window may change, as an order or a refusal applied inside it would.
+    k.failure_cooldowns.insert(("agent:1".into(), "action:open".into()), 9);
+    k.assignments.insert("asg:1".into(), AssignmentRecord {
+        assignment_id: "asg:1".into(), issuer_id: "guild:1".into(), recipient_id: "agent:1".into(), activity_def_id: "demo:work".into(), scope: "yard".into(),
+        priority_class: 1, deadline_tick: Some(5), compulsory: false, status: AssignmentStatus::Proposed, cause: "test".into(),
+    });
+
+    // The world's tick failed: the cycle is aborted.
+    k.abort_provisional("tx:1").unwrap();
+    assert_eq!(k.tick(), tick, "the tick is back");
+    assert_eq!(k.agents, agents, "the actors are as they were: goal, needs, next decision");
+    assert_eq!(k.plans, plans, "no plan of the aborted cycle stands");
+    assert_eq!(k.beliefs, beliefs, "no belief of the aborted cycle stands");
+    assert_eq!(k.failure_cooldowns, cooldowns);
+    assert_eq!(k.assignments, assignments);
+    assert_eq!(k.event_log.iter().cloned().collect::<Vec<_>>(), log, "the aborted cycle left no events");
+    assert!(k.intents.is_empty(), "and dispatched nothing: the intent went with it");
+    assert!(k.provisional_tx.is_empty(), "the transaction is closed");
+    assert_eq!(k.canonical_state(), state, "the state is the one before the cycle, to the hash");
+    assert_eq!(k.state_hash(), hash);
+
+    // The observation the aborted cycle consumed is still waiting: the next tick, in the same transaction again,
+    // decides as that one did.
+    k.prepare_provisional("tx:1").unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), &true.into(), "the waiting belief is formed now");
+    assert_eq!(k.plans["agent:1"].steps, vec!["action:open"]);
+    assert_eq!(k.take_dispatched().len(), 1);
+    assert_eq!(k.state_hash(), reached, "tick for tick, the same state the aborted cycle reached: nothing of it leaks into the next");
 }
