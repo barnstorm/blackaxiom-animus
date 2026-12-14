@@ -126,6 +126,8 @@ fn configure(k: &mut AnimusKernel) {
     k.cfg.goal_hysteresis = 33;
     k.cfg.failure_cooldown_ticks = 7;
     k.cfg.journal_retention_ticks = Some(500);
+    k.set_action_retry_policy("travel_to_market", animus::motivation::RetryPolicy { max_retries: 5, backoff_ticks: 7 });
+    k.set_goal_retry_policy("acquire_food", animus::motivation::RetryPolicy { max_retries: 5, backoff_ticks: 2 });
 }
 
 /// A world that owns a scope and feeds events under its own sequence numbers, past the cursor it reports: attaching
@@ -793,6 +795,13 @@ fn a_damaged_record_anywhere_is_refused_with_the_kernel_unchanged() {
             let key = m.keys().next().unwrap().clone();
             m.insert(key, Value::map([("effort", (-2).into())]));
         })),
+        ("a plan input revision is a number", Box::new(|b| {
+            let Value::Map(m) = at(b, "plan_input_revisions") else { panic!() };
+            let key = m.keys().next().unwrap().clone();
+            m.insert(key, 42.into());
+        })),
+        ("an action retry count is negative", Box::new(|b| *at(b, "action_retry_counts/0/count") = (-1).into())),
+        ("a goal retry state attempts is negative", Box::new(|b| *at(b, "goal_retry_state/0/attempts") = (-1).into())),
         ("a cancelled token is text", Box::new(|b| *at(b, "cancelled_tokens/0") = "x".into())),
         ("a request names a profile the kernel does not know", Box::new(|b| *at(b, "life/requests/agent:3/profile") = "ghostly".into())),
         ("a provider cursor is text", Box::new(|b| *at(b, "state/provider_cursors/prov:a") = "far".into())),

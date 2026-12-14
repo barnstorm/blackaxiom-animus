@@ -6,7 +6,7 @@
 
 use crate::beliefs::{BeliefDecayRule, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use crate::kernel::{AnimusKernel, KernelConfig};
-use crate::motivation::{ActionParam, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityInput, UtilityTerm};
+use crate::motivation::{ActionParam, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityInput, UtilityTerm};
 use crate::types::{AgentRecord, FidelityProfile};
 use nexus::message::{req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Result, Value};
@@ -385,6 +385,14 @@ pub struct AgentPackage {
     pub perception_rules: Vec<PerceptionRule>,
     /// Per-action failure cooldowns, overriding `failure_cooldown_ticks` (action id -> ticks; 0 retries at once).
     pub action_failure_cooldowns: BTreeMap<String, i64>,
+    /// Separate goal completion predicates (goal id -> predicate map, spec §9.2, tw 408); written on `goals[]`.
+    pub goal_completion_predicates: BTreeMap<String, GoapState>,
+    /// Bounded goal retry policies (goal id -> retry policy, spec §9.2, tw 408); written on `goals[]`.
+    pub goal_retry_policies: BTreeMap<String, RetryPolicy>,
+    /// Permitted action executors allow-list (action id -> executor ids, spec §10.1, ARC-007, tw 407); written on `actions[]`.
+    pub action_executors: BTreeMap<String, Vec<String>>,
+    /// Bounded action retry policies (action id -> retry policy, spec §10.1, tw 407); written on `actions[]`.
+    pub action_retry_policies: BTreeMap<String, RetryPolicy>,
     /// How fast each kind of belief fades (spec 8); written only when present.
     pub belief_decay: Vec<BeliefDecayRule>,
     /// How each agent's fidelity profile is chosen (spec 12.1); written only when present.
@@ -419,6 +427,10 @@ impl AgentPackage {
             profile_overrides: BTreeMap::new(),
             perception_rules: Vec::new(),
             action_failure_cooldowns: BTreeMap::new(),
+            goal_completion_predicates: BTreeMap::new(),
+            goal_retry_policies: BTreeMap::new(),
+            action_executors: BTreeMap::new(),
+            action_retry_policies: BTreeMap::new(),
             belief_decay: Vec::new(),
             fidelity: None,
             activities: Vec::new(),
@@ -436,8 +448,46 @@ impl AgentPackage {
             ("goal_hysteresis", self.goal_hysteresis.into()),
             ("max_planning_expansions", (self.max_planning_expansions as i64).into()),
             ("need_rules", Value::List(self.need_rules.iter().map(NeedRule::to_value).collect())),
-            ("goals", Value::List(self.goals.iter().map(GoalDef::to_value).collect())),
-            ("actions", Value::List(self.actions.iter().map(AgentActionDef::to_value).collect())),
+            (
+                "goals",
+                Value::List(
+                    self.goals
+                        .iter()
+                        .map(|g| {
+                            let mut gv = g.to_value();
+                            if let Value::Map(m) = &mut gv {
+                                if let Some(pred) = self.goal_completion_predicates.get(&g.id).filter(|p| !p.is_empty()) {
+                                    m.insert("completion_predicate".into(), Value::Map(pred.clone()));
+                                }
+                                if let Some(rp) = self.goal_retry_policies.get(&g.id) {
+                                    m.insert("retry_policy".into(), rp.to_value());
+                                }
+                            }
+                            gv
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "actions",
+                Value::List(
+                    self.actions
+                        .iter()
+                        .map(|a| {
+                            let mut av = a.to_value();
+                            if let Value::Map(m) = &mut av {
+                                if let Some(execs) = self.action_executors.get(&a.id).filter(|e| !e.is_empty()) {
+                                    m.insert("executors".into(), str_list(execs));
+                                }
+                                if let Some(rp) = self.action_retry_policies.get(&a.id) {
+                                    m.insert("retry_policy".into(), rp.to_value());
+                                }
+                            }
+                            av
+                        })
+                        .collect(),
+                ),
+            ),
             ("inference_rules", Value::List(self.inference_rules.iter().map(InferenceRule::to_value).collect())),
             ("agents", Value::List(self.agents.iter().map(AgentSpec::to_value).collect())),
         ]);
@@ -526,6 +576,59 @@ impl AgentPackage {
         }
         let section = |key: &str| v.get(key).and_then(Value::as_list).unwrap_or(&[]);
         let defaults = KernelConfig::new("", 0);
+        let goal_items = section("goals");
+        let action_items = section("actions");
+        let goals = entries(goal_items, "goals", GoalDef::from_value)?;
+        let actions = entries(action_items, "actions", AgentActionDef::from_value)?;
+        let mut goal_completion_predicates = BTreeMap::new();
+        let mut goal_retry_policies = BTreeMap::new();
+        for (i, (raw, g)) in goal_items.iter().zip(goals.iter()).enumerate() {
+            if let Some(cp) = raw.get("completion_predicate").filter(|x| !matches!(x, Value::Null)) {
+                let pred = state(raw, "completion_predicate").map_err(|mut e| {
+                    e.details = Value::map([("path", format!("goals/{i}").into())]);
+                    e
+                })?;
+                if !pred.is_empty() {
+                    goal_completion_predicates.insert(g.id.clone(), pred);
+                }
+                let _ = cp;
+            }
+            if let Some(rp) = raw.get("retry_policy").filter(|x| !matches!(x, Value::Null)) {
+                let parsed = RetryPolicy::from_value(rp).map_err(|mut e| {
+                    e.details = Value::map([("path", format!("goals/{i}").into())]);
+                    e
+                })?;
+                goal_retry_policies.insert(g.id.clone(), parsed);
+            }
+        }
+        let mut action_executors = BTreeMap::new();
+        let mut action_retry_policies = BTreeMap::new();
+        for (i, (raw, a)) in action_items.iter().zip(actions.iter()).enumerate() {
+            if let Some(ex) = raw.get("executors").filter(|x| !matches!(x, Value::Null)) {
+                let list = ex.as_list().ok_or_else(|| {
+                    NexusError::new(ErrorCode::InvalidSchema, "action executors must be a list of executor ids")
+                        .with_details(Value::map([("path", format!("actions/{i}").into())]))
+                })?;
+                let mut execs = Vec::with_capacity(list.len());
+                for item in list {
+                    let s = item.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                        NexusError::new(ErrorCode::InvalidSchema, "action executor entries must be non-empty strings")
+                            .with_details(Value::map([("path", format!("actions/{i}").into())]))
+                    })?;
+                    execs.push(s.to_string());
+                }
+                if !execs.is_empty() {
+                    action_executors.insert(a.id.clone(), execs);
+                }
+            }
+            if let Some(rp) = raw.get("retry_policy").filter(|x| !matches!(x, Value::Null)) {
+                let parsed = RetryPolicy::from_value(rp).map_err(|mut e| {
+                    e.details = Value::map([("path", format!("actions/{i}").into())]);
+                    e
+                })?;
+                action_retry_policies.insert(a.id.clone(), parsed);
+            }
+        }
         let pkg = AgentPackage {
             package_id: req_str(v, "package_id")?,
             version: req_str(v, "version")?,
@@ -534,8 +637,12 @@ impl AgentPackage {
             failure_cooldown_ticks: int(v, "failure_cooldown_ticks", defaults.failure_cooldown_ticks).max(0),
             max_planning_expansions: int(v, "max_planning_expansions", defaults.max_planning_expansions as i64).max(1) as u64,
             need_rules: entries(section("need_rules"), "need_rules", NeedRule::from_value)?,
-            goals: entries(section("goals"), "goals", GoalDef::from_value)?,
-            actions: entries(section("actions"), "actions", AgentActionDef::from_value)?,
+            goals,
+            actions,
+            goal_completion_predicates,
+            goal_retry_policies,
+            action_executors,
+            action_retry_policies,
             inference_rules: entries(section("inference_rules"), "inference_rules", InferenceRule::from_value)?,
             agents: entries(section("agents"), "agents", AgentSpec::from_value)?,
             profiles: entries(section("profiles"), "profiles", |p| Ok(ArchetypeProfile { id: req_str(p, "id")?, goals: strings(p, "goals"), actions: strings(p, "actions") }))?,
@@ -650,12 +757,34 @@ impl AgentPackage {
                 }
             }
             if g.min_commitment_ticks < 0 {
-                issue(true, path, "minimum commitment cannot be negative".into());
+                issue(true, path.clone(), "minimum commitment cannot be negative".into());
+            }
+            if let Some(comp) = self.goal_completion_predicates.get(&g.id) {
+                for key in comp.keys() {
+                    if split_fact(key).is_none() {
+                        issue(true, format!("{path}/completion_predicate"), format!("fact {key:?} must look like subject.predicate"));
+                    }
+                }
+            }
+            if let Some(rp) = self.goal_retry_policies.get(&g.id) {
+                if rp.backoff_ticks < 0 {
+                    issue(true, format!("{path}/retry_policy"), "retry backoff_ticks cannot be negative".into());
+                }
             }
         }
         let capabilities: BTreeSet<&str> = self.agents.iter().flat_map(|a| a.capabilities.iter().map(String::as_str)).collect();
         for a in &self.actions {
             let path = format!("actions/{}", a.id);
+            if let Some(execs) = self.action_executors.get(&a.id) {
+                if execs.iter().any(|e| e.trim().is_empty()) {
+                    issue(true, format!("{path}/executors"), "action executor id cannot be empty".into());
+                }
+            }
+            if let Some(rp) = self.action_retry_policies.get(&a.id) {
+                if rp.backoff_ticks < 0 {
+                    issue(true, format!("{path}/retry_policy"), "retry backoff_ticks cannot be negative".into());
+                }
+            }
             if a.cost < 0 {
                 issue(true, path.clone(), "cost cannot be negative: the planner needs non-negative costs to find the cheapest plan".into());
             }
@@ -879,6 +1008,10 @@ impl AgentPackage {
         kernel.decision_profiles = self.decision_profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();
         kernel.perception_rules.extend(self.perception_rules.iter().cloned());
         kernel.action_failure_cooldowns = self.action_failure_cooldowns.clone();
+        kernel.goal_completion_predicates = self.goal_completion_predicates.clone();
+        kernel.goal_retry_policies = self.goal_retry_policies.clone();
+        kernel.action_executors = self.action_executors.clone();
+        kernel.action_retry_policies = self.action_retry_policies.clone();
         // Activities as content (A4.1): the definitions gate which activities an actor may start.
         kernel.activity_defs = self.activities.iter().map(|d| (d.id.clone(), d.clone())).collect();
         for spec in &self.agents {

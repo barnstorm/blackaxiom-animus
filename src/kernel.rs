@@ -11,7 +11,7 @@ use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::fidelity::{AggregateCohort, AggregationPolicy, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
-use crate::motivation::{held_goal, select_goal, select_goal_by_score, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown};
+use crate::motivation::{held_goal, held_goal_with_completion, predicate_met, select_goal, select_goal_by_score, suffix_entry_preconditions, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityBreakdown};
 use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
@@ -530,11 +530,14 @@ struct CycleState {
     agents: BTreeMap<String, AgentRecord>,
     beliefs: BTreeMap<String, BeliefStore>,
     plans: BTreeMap<String, ActivePlan>,
+    plan_input_revisions: BTreeMap<String, String>,
     goal_choices: BTreeMap<String, Vec<UtilityBreakdown>>,
     intent_basis: BTreeMap<String, Value>,
     intent_basis_order: VecDeque<String>,
     intent_steps: BTreeMap<String, String>,
     failure_cooldowns: BTreeMap<(String, String), Tick>,
+    action_retry_counts: BTreeMap<(String, String), u32>,
+    goal_retry_state: BTreeMap<(String, String), (u32, Tick)>,
     fidelity: FidelityManager,
     fidelity_released: BTreeSet<String>,
     intents: BTreeMap<String, ActionIntent>,
@@ -588,8 +591,8 @@ struct CycleState {
 macro_rules! cycle_fields {
     ($apply:ident($source:ident, $target:ident)) => {
         $apply!($source, $target:
-            tick, provider_cursors, failed_providers, agents, beliefs, plans, goal_choices, intent_basis,
-            intent_basis_order, intent_steps, failure_cooldowns, fidelity, fidelity_released, intents,
+            tick, provider_cursors, failed_providers, agents, beliefs, plans, plan_input_revisions, goal_choices, intent_basis,
+            intent_basis_order, intent_steps, failure_cooldowns, action_retry_counts, goal_retry_state, fidelity, fidelity_released, intents,
             observation_proposals, cancel_requests, applied_outcomes, outcome_consumed_resources, handed_over, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
@@ -669,6 +672,7 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("retired_ids", "rebuilt"),
     ("beliefs", "snapshot:/state/beliefs"),
     ("plans", "snapshot:/state/plans"),
+    ("plan_input_revisions", "snapshot:/plan_input_revisions"),
     ("need_rules", "content"),
     ("goals", "content"),
     ("actions", "content"),
@@ -687,6 +691,12 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("intent_steps", "snapshot:/intent_steps"),
     ("failure_cooldowns", "snapshot:/failure_cooldowns"),
     ("action_failure_cooldowns", "content"),
+    ("goal_completion_predicates", "content"),
+    ("goal_retry_policies", "content"),
+    ("action_executors", "content"),
+    ("action_retry_policies", "content"),
+    ("action_retry_counts", "snapshot:/action_retry_counts"),
+    ("goal_retry_state", "snapshot:/goal_retry_state"),
     ("fidelity", "snapshot:/state/fidelity"),
     ("intents", "snapshot:/state/intents"),
     ("observation_proposals", "snapshot:/observation_proposals"),
@@ -780,6 +790,8 @@ pub struct AnimusKernel {
     retired_ids: BTreeSet<String>,
     pub beliefs: BTreeMap<String, BeliefStore>,
     pub plans: BTreeMap<String, ActivePlan>,
+    /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
+    plan_input_revisions: BTreeMap<String, String>,
     pub need_rules: Vec<NeedRule>,
     pub goals: Vec<GoalDef>,
     pub actions: Vec<AgentActionDef>,
@@ -823,6 +835,18 @@ pub struct AnimusKernel {
     pub failure_cooldowns: BTreeMap<(String, String), Tick>,
     /// Per-action overrides of `KernelConfig::failure_cooldown_ticks` (action id -> ticks).
     pub action_failure_cooldowns: BTreeMap<String, Tick>,
+    /// Separate goal completion predicates (goal id -> fact map; spec §9.2, tw 408).
+    pub goal_completion_predicates: BTreeMap<String, crate::reference::GoapState>,
+    /// Bounded goal retry policies (goal id -> policy; spec §9.2, tw 408).
+    pub goal_retry_policies: BTreeMap<String, RetryPolicy>,
+    /// Permitted executor allow-lists per action type (action id -> executor ids; spec §10.1, ARC-007, tw 407).
+    pub action_executors: BTreeMap<String, Vec<String>>,
+    /// Bounded action retry policies (action id -> policy; spec §10.1, tw 407).
+    pub action_retry_policies: BTreeMap<String, RetryPolicy>,
+    /// Consecutive failure counts per `(agent_id, grounded_step)` for action retry limits (tw 407).
+    action_retry_counts: BTreeMap<(String, String), u32>,
+    /// Goal retry state `(attempts, cooldown_until_tick)` per `(agent_id, goal_id)` (tw 408).
+    goal_retry_state: BTreeMap<(String, String), (u32, Tick)>,
     pub fidelity: FidelityManager,
     /// Durable operation journal: intent_id -> ActionIntent (spec 11, 17).
     pub intents: BTreeMap<String, ActionIntent>,
@@ -978,6 +1002,7 @@ impl AnimusKernel {
             retired_ids: BTreeSet::new(),
             beliefs: BTreeMap::new(),
             plans: BTreeMap::new(),
+            plan_input_revisions: BTreeMap::new(),
             need_rules: Vec::new(),
             goals: Vec::new(),
             actions: Vec::new(),
@@ -996,6 +1021,12 @@ impl AnimusKernel {
             intent_steps: BTreeMap::new(),
             failure_cooldowns: BTreeMap::new(),
             action_failure_cooldowns: BTreeMap::new(),
+            goal_completion_predicates: BTreeMap::new(),
+            goal_retry_policies: BTreeMap::new(),
+            action_executors: BTreeMap::new(),
+            action_retry_policies: BTreeMap::new(),
+            action_retry_counts: BTreeMap::new(),
+            goal_retry_state: BTreeMap::new(),
             fidelity: FidelityManager::new(min_res),
             intents: BTreeMap::new(),
             observation_proposals: Vec::new(),
@@ -2518,8 +2549,13 @@ impl AnimusKernel {
                     excluded: cooling,
                     temporal: self.temporal_constraint_for(&cid, &goal.id),
                 };
+                let expected_rev = request.revision();
                 let planned = match self.plan_stage(profile.as_ref(), &request) {
-                    Ok(outcome) => match outcome.result {
+                    Ok((outcome, returned_rev)) if returned_rev != expected_rev => {
+                        self.record_stage_event(&cid, event::PLAN_REJECTED, &goal.id, "STALE_REVISION", named.as_deref(), outcome.work);
+                        None
+                    }
+                    Ok((outcome, _)) => match outcome.result {
                         Ok(plan) => {
                             let invalid = if plan_provider == REFERENCE_PROVIDER {
                                 None
@@ -2954,27 +2990,143 @@ impl AnimusKernel {
         std::mem::take(&mut self.decision_records)
     }
 
-    /// Puts the plan stage to the provider the subject's profile names, as [`AnimusKernel::goal_stage`] does.
-    fn plan_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::PlanRequest) -> Result<crate::decision::PlanOutcome> {
-        let name = profile.and_then(|p| p.plan.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
-        if name == REFERENCE_PROVIDER {
-            return self.reference.plan(request);
+    /// Returns the input revision (SHA-256 of `PlanRequest`) recorded on `agent_id`'s active plan (spec §10.2, tw 406).
+    pub fn plan_input_revision(&self, agent_id: &str) -> Option<&str> {
+        self.plan_input_revisions.get(agent_id).map(String::as_str)
+    }
+
+    /// Configures a separate completion predicate for `goal_id` (spec §9.2, tw 408).
+    pub fn set_goal_completion_predicate(&mut self, goal_id: &str, predicate: crate::reference::GoapState) {
+        self.goal_completion_predicates.insert(goal_id.into(), predicate);
+    }
+
+    /// Configures a bounded retry policy for `goal_id` (spec §9.2, tw 408).
+    pub fn set_goal_retry_policy(&mut self, goal_id: &str, policy: RetryPolicy) {
+        self.goal_retry_policies.insert(goal_id.into(), policy);
+    }
+
+    /// Configures permitted executor IDs for `action_id` (spec §10.1, ARC-007, tw 407).
+    pub fn set_action_executors(&mut self, action_id: &str, executors: Vec<String>) {
+        self.action_executors.insert(action_id.into(), executors);
+    }
+
+    /// Configures a bounded retry policy for `action_id` (spec §10.1, tw 407).
+    pub fn set_action_retry_policy(&mut self, action_id: &str, policy: RetryPolicy) {
+        self.action_retry_policies.insert(action_id.into(), policy);
+    }
+
+    /// Evaluates whether `goal` is complete under `beliefs`, consulting its separate `completion_predicate`
+    /// when configured and otherwise `desired_state` (spec §9.2, tw 408).
+    pub fn goal_is_complete(&self, goal: &GoalDef, beliefs: &BeliefStore) -> bool {
+        match self.goal_completion_predicates.get(&goal.id) {
+            Some(pred) if !pred.is_empty() => predicate_met(pred, beliefs),
+            _ => goal.met(beliefs),
         }
+    }
+
+    /// Whether `goal_id` is currently blocked for `agent_id` by its goal `retry_policy` (backoff or exhausted).
+    fn goal_retry_blocked(&self, agent_id: &str, goal_id: &str, now: Tick) -> bool {
+        let Some(policy) = self.goal_retry_policies.get(goal_id) else { return false };
+        let Some(&(attempts, until)) = self.goal_retry_state.get(&(agent_id.to_string(), goal_id.to_string())) else {
+            return false;
+        };
+        attempts >= policy.max_retries || now < until
+    }
+
+    /// Whether `executor_id` is permitted to carry out `action_id` under `action_executors` (spec §10.1, tw 407).
+    fn action_allows_executor(&self, action_id: &str, executor_id: &str) -> bool {
+        match self.action_executors.get(action_id) {
+            Some(allowed) if !allowed.is_empty() => allowed.iter().any(|e| e == executor_id),
+            _ => true,
+        }
+    }
+
+    /// Puts the stage to the provider the subject's profile names, returning both the outcome and the
+    /// `input_revision` the provider computed it from (spec §10.2, tw 406).
+    fn plan_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::PlanRequest) -> Result<(crate::decision::PlanOutcome, String)> {
+        let name = profile.and_then(|p| p.plan.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
         let request_hash = request.revision();
+        if name == REFERENCE_PROVIDER {
+            return Ok((self.reference.plan(request)?, request_hash));
+        }
         let Some(provider) = self.decision_providers.get_mut(name) else {
             return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} is not registered")));
         };
         let version = provider.version().to_string();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.plan(request)))
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.plan_with_revision(request)))
             .unwrap_or_else(|_| Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("decision provider {name} panicked"))));
         if !res.as_ref().err().map_or(false, crate::decision::is_replay_mismatch) {
             let value = match &res {
-                Ok(r) => r.to_value(),
+                Ok((r, _)) => r.to_value(),
                 Err(e) => crate::decision::error_to_value(e),
             };
             self.record_decision(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), version, DecisionStage::Plan, request_hash, value));
         }
         res
+    }
+
+    /// Attempts to reuse a valid suffix of `old_plan` on partial invalidation (spec §10.3: "Reuse the valid suffix
+    /// when possible"; tw 406): first tries directly valid suffixes from the current beliefs; otherwise plans only a
+    /// prefix reaching the weakest entry preconditions of the earliest consistent tail suffix and splices it.
+    fn try_reuse_valid_suffix(
+        &mut self,
+        profile: Option<&DecisionProfile>,
+        request: &crate::decision::PlanRequest,
+        old_plan: &ActivePlan,
+    ) -> Option<ActivePlan> {
+        if old_plan.goal_id != request.goal.id || old_plan.next_step >= old_plan.steps.len() {
+            return None;
+        }
+        let rem = &old_plan.steps[old_plan.next_step..];
+        let build_plan = |steps: Vec<String>| -> ActivePlan {
+            let mut deps = BTreeSet::new();
+            let mut cost = 0i64;
+            for step in &steps {
+                let (action_id, _) = crate::motivation::split_grounded(step);
+                if let Some(def) = request.actions.iter().find(|a| a.id == action_id) {
+                    cost = cost.saturating_add(def.cost);
+                    let (grounded, _) = def.ground_at(&request.beliefs, request.agent.location.as_deref());
+                    if let Some(g) = grounded.into_iter().find(|c| &c.id == step) {
+                        deps.extend(g.preconditions.keys().cloned());
+                    }
+                }
+            }
+            ActivePlan { goal_id: request.goal.id.clone(), steps, next_step: 0, cost, dependencies: deps, valid: true }
+        };
+        // Case A: a remaining suffix is directly valid from current beliefs (e.g., an intermediate fact already holds).
+        for k in 0..rem.len() {
+            let suffix = &rem[k..];
+            if crate::motivation::check_plan(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, suffix).is_ok()
+                && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(suffix, &request.actions)))
+            {
+                return Some(build_plan(suffix.to_vec()));
+            }
+        }
+        // Case B: replan only the invalidated prefix to reach the entry preconditions of a valid tail suffix.
+        for k in 1..rem.len() {
+            let tail = &rem[k..];
+            let Some(entry_needed) = suffix_entry_preconditions(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, tail) else {
+                continue;
+            };
+            let mut sub_goal = request.goal.clone();
+            sub_goal.desired_state = entry_needed;
+            let mut sub_req = request.clone();
+            sub_req.goal = sub_goal;
+            if let Ok((outcome, rev)) = self.plan_stage(profile, &sub_req) {
+                if rev == sub_req.revision() {
+                    if let Ok(prefix) = outcome.result {
+                        let mut spliced = prefix.steps;
+                        spliced.extend(tail.iter().cloned());
+                        if crate::motivation::check_plan(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, &spliced).is_ok()
+                            && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(&spliced, &request.actions)))
+                        {
+                            return Some(build_plan(spliced));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Checks that every provider named by `profile`'s stages is registered and at the version the stage is approved
@@ -4970,13 +5122,23 @@ impl AnimusKernel {
             // an unknown outcome it issues no other; it never sends the same plan step twice.
             let mut awaiting_outcome = self.intents.values().any(|i| i.agent_id == aid && !i.status.is_terminal());
             let (mut goals, actions) = self.profile_for(&aid);
-            // A goal the world ended for this actor is not its candidate again until the world sets it afresh.
-            goals.retain(|g| !self.agents[&aid].ended_goals.contains(&g.id));
-            // The goal that holds the actor until its boundary, when its current goal may not be interrupted (spec 9.2;
-            // `motivation::held_goal`).
+            // A goal the world ended for this actor, or whose goal retry_policy is cooling/exhausted (spec §9.2, tw 408),
+            // is not its candidate again until permitted.
+            goals.retain(|g| !self.agents[&aid].ended_goals.contains(&g.id) && !self.goal_retry_blocked(&aid, &g.id, now));
+            // Clear retry state on any goal that has already met its completion predicate.
+            {
+                let empty = BeliefStore::default();
+                let bs = self.beliefs.get(&aid).unwrap_or(&empty);
+                let done_ids: Vec<String> = goals.iter().filter(|g| self.goal_is_complete(g, bs)).map(|g| g.id.clone()).collect();
+                for gid in done_ids {
+                    self.goal_retry_state.remove(&(aid.clone(), gid));
+                }
+            }
+            // The goal that holds the actor until its boundary, when its current current goal may not be interrupted (spec 9.2;
+            // evaluates separate `completion_predicate` when configured, tw 408).
             let held: Option<GoalDef> = {
                 let empty = BeliefStore::default();
-                held_goal(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals).cloned()
+                held_goal_with_completion(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, &self.goal_completion_predicates).cloned()
             };
             // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
             // took is its intent this turn. It goes on choosing its own goal and revising its own plan below. While a
@@ -5154,7 +5316,18 @@ impl AnimusKernel {
                 .get(&aid)
                 .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
             if needs_plan && !actions.is_empty() {
-                let cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
+                let mut cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
+                // Steps whose action retry_policy max_retries is exhausted stay excluded (spec §10.1, tw 407).
+                for ((ag, step), &count) in &self.action_retry_counts {
+                    if ag == &aid {
+                        let action_id = crate::motivation::split_grounded(step).0;
+                        if let Some(rp) = self.action_retry_policies.get(&action_id) {
+                            if count >= rp.max_retries {
+                                cooling.insert(step.clone());
+                            }
+                        }
+                    }
+                }
                 // The plan stage (spec 10.2): by the profile's provider when the subject resolves to one, and else the
                 // kernel's own search. A limit the search reached is reported, never dropped in silence (spec 10.2; spec
                 // 19): an action whose candidate set was cut, and a plan the search could not make, each in its own event.
@@ -5171,10 +5344,39 @@ impl AnimusKernel {
                     excluded: cooling,
                     temporal,
                 };
+                let expected_rev = request.revision();
                 let named = profile.as_ref().map(|_| plan_provider);
+                // Spec §10.3 ("Reuse the valid suffix when possible", tw 406): when an existing plan for this goal was
+                // invalidated by a fact change, try reusing its valid suffix before full scratch replanning.
+                let reused_suffix = self
+                    .plans
+                    .get(&aid)
+                    .filter(|p| !p.valid && p.goal_id == goal.id && !p.is_complete())
+                    .cloned()
+                    .and_then(|old| self.try_reuse_valid_suffix(profile.as_ref(), &request, &old));
+                if let Some(plan) = reused_suffix {
+                    let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
+                    let mut causes = Vec::new();
+                    if let Some(goal_ev) = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id) {
+                        causes.push(goal_ev);
+                    }
+                    if let Some(bs) = self.beliefs.get(&aid) {
+                        collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
+                    }
+                    self.plans.insert(aid.clone(), plan);
+                    self.plan_input_revisions.insert(aid.clone(), expected_rev);
+                    self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, "SUFFIX_REUSED", named, None);
+                    self.attach_causes_to_last_event(causes);
+                    self.note_goal_failure(&aid, &goal, Some("PLANNED"));
+                } else {
                 match self.plan_stage(profile.as_ref(), &request) {
-                    Ok(outcome) => {
+                    Ok((outcome, returned_rev)) => {
                         let work = profile.as_ref().map(|_| outcome.work).flatten();
+                        if returned_rev != expected_rev {
+                            let causes: Vec<String> = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id).into_iter().collect();
+                            self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, "STALE_REVISION", named, work);
+                            self.attach_causes_to_last_event(causes);
+                        } else {
                         for action in &outcome.cut {
                             self.record_stage_event(&aid, event::PLAN_GROUNDED, action, "BUDGET_EXHAUSTED", named, None);
                         }
@@ -5206,6 +5408,7 @@ impl AnimusKernel {
                                             collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
                                         }
                                         self.plans.insert(aid.clone(), plan);
+                                        self.plan_input_revisions.insert(aid.clone(), returned_rev);
                                         let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
                                         self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
                                         self.attach_causes_to_last_event(causes);
@@ -5236,11 +5439,13 @@ impl AnimusKernel {
                                 self.note_goal_failure(&aid, &goal, Some(reason));
                             }
                         }
+                        }
                     }
                     Err(e) => {
                         let reason = if crate::decision::is_replay_mismatch(&e) { "REPLAY_MISMATCH" } else { "PROVIDER_FAILED" };
                         self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, None);
                     }
+                }
                 }
             }
             if awaiting_outcome {
@@ -5292,6 +5497,18 @@ impl AnimusKernel {
     /// plan made for it (`PLANNED`) clears that. A search that ran out of budget proves nothing (spec 10.2: "Do not
     /// report that a goal is impossible unless the search proves that result"), nor does a provider's rejected result.
     fn note_goal_failure(&mut self, subject: &str, goal: &GoalDef, verdict: Option<&str>) {
+        if matches!(verdict, Some("PROVEN_INFEASIBLE" | "INFEASIBLE_TEMPORAL" | "DEADLINE_EXCEEDED")) {
+            if let Some(rp) = self.goal_retry_policies.get(&goal.id).cloned() {
+                let key = (subject.to_string(), goal.id.clone());
+                let (prev, _) = self.goal_retry_state.get(&key).copied().unwrap_or((0, 0));
+                let attempts = prev.saturating_add(1);
+                let until = self.tick.saturating_add(rp.backoff_ticks);
+                self.goal_retry_state.insert(key, (attempts, until));
+                if attempts >= rp.max_retries {
+                    self.record_event(subject, event::GOAL_REJECTED, &goal.id, "RETRY_EXHAUSTED");
+                }
+            }
+        }
         let failed = match verdict {
             Some("PROVEN_INFEASIBLE" | "INFEASIBLE_TEMPORAL" | "DEADLINE_EXCEEDED") => !goal.interruptible,
             Some("PLANNED") => false,
@@ -5338,6 +5555,12 @@ impl AnimusKernel {
             if let Some(a) = self.agents.get_mut(aid) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
+            return None;
+        }
+        let executor_id = self.fidelity.leases.current(aid).map_or("executor:default".to_string(), |l| l.holder.clone());
+        if !self.action_allows_executor(&action_id, &executor_id) {
+            self.record_event(aid, event::PLAN_REJECTED, goal_id, "UNSUPPORTED_EXECUTOR");
+            self.detail_last_event(Value::map([("step", step.into()), ("executor", executor_id.as_str().into())]));
             return None;
         }
         let action_def = actions.iter().find(|a| a.id == action_id).cloned();
@@ -5675,6 +5898,12 @@ impl AnimusKernel {
     /// restored counters agree (spec 7.2).
     pub fn submit_intent(&mut self, mut intent: ActionIntent) -> Result<String> {
         self.reject_if_not_accepting_work("submit_intent")?;
+        if !self.action_allows_executor(&intent.action_type, &intent.executor_id) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("executor {} is not permitted for action {}", intent.executor_id, intent.action_type),
+            ));
+        }
         if self.cfg.deployment_mode == DeploymentMode::Observation {
             intent.status = IntentStatus::Proposed;
             let id = intent.intent_id.clone();
@@ -5937,16 +6166,34 @@ impl AnimusKernel {
         // cool down, and the plan stands; `dispatch_step` checks the binding against what the actor then believes.
         let revision_conflict = outcome.reason_code == ErrorCode::RevisionConflict.as_str();
         if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) && !revision_conflict {
-            let action_id = crate::motivation::split_grounded(step.as_deref().unwrap_or("")).0;
-            let ticks = self.action_failure_cooldowns.get(&action_id).copied().unwrap_or(self.cfg.failure_cooldown_ticks);
-            if let Some(step) = step.filter(|_| ticks > 0) {
-                let until = self.tick + ticks;
-                self.failure_cooldowns.insert((agent_id.clone(), step.clone()), until);
-                let reason = if outcome.status == IntentStatus::Failed { "FAILED" } else { "REJECTED" };
-                self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, &step, reason, outcome.event_refs.clone());
+            let action_id = crate::motivation::split_grounded(step.as_deref().unwrap_or(&intent_action)).0;
+            let step_key = step.clone().unwrap_or_else(|| intent_action.clone());
+            if let Some(rp) = self.action_retry_policies.get(&action_id).cloned() {
+                let rk = (agent_id.clone(), step_key.clone());
+                let count = self.action_retry_counts.get(&rk).copied().unwrap_or(0).saturating_add(1);
+                self.action_retry_counts.insert(rk, count);
+                if count >= rp.max_retries {
+                    self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, &step_key, "RETRY_EXHAUSTED", outcome.event_refs.clone());
+                } else if rp.backoff_ticks > 0 {
+                    let until = self.tick.saturating_add(rp.backoff_ticks);
+                    self.failure_cooldowns.insert((agent_id.clone(), step_key.clone()), until);
+                    let reason = if outcome.status == IntentStatus::Failed { "FAILED" } else { "REJECTED" };
+                    self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, &step_key, reason, outcome.event_refs.clone());
+                }
+            } else {
+                let ticks = self.action_failure_cooldowns.get(&action_id).copied().unwrap_or(self.cfg.failure_cooldown_ticks);
+                if let Some(step_s) = step.as_ref().filter(|_| ticks > 0) {
+                    let until = self.tick + ticks;
+                    self.failure_cooldowns.insert((agent_id.clone(), step_s.clone()), until);
+                    let reason = if outcome.status == IntentStatus::Failed { "FAILED" } else { "REJECTED" };
+                    self.record_caused_event(&agent_id, event::ACTION_COOLDOWN, step_s, reason, outcome.event_refs.clone());
+                }
             }
         }
         if outcome.status == IntentStatus::Committed {
+            if let Some(step_key) = step.as_deref() {
+                self.action_retry_counts.remove(&(agent_id.clone(), step_key.to_string()));
+            }
             if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
                 plan.advance();
             }
@@ -6263,6 +6510,36 @@ impl AnimusKernel {
                         self.outcome_consumed_resources
                             .iter()
                             .map(|(id, res)| (id.clone(), Value::Map(res.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())))
+                            .collect(),
+                    ),
+                );
+            }
+            if !self.plan_input_revisions.is_empty() {
+                m.insert(
+                    "plan_input_revisions".into(),
+                    Value::Map(self.plan_input_revisions.iter().map(|(a, r)| (a.clone(), r.as_str().into())).collect()),
+                );
+            }
+            if !self.action_retry_counts.is_empty() {
+                m.insert(
+                    "action_retry_counts".into(),
+                    Value::List(
+                        self.action_retry_counts
+                            .iter()
+                            .map(|((agent, step), count)| Value::map([("agent", agent.as_str().into()), ("step", step.as_str().into()), ("count", (*count as i64).into())]))
+                            .collect(),
+                    ),
+                );
+            }
+            if !self.goal_retry_state.is_empty() {
+                m.insert(
+                    "goal_retry_state".into(),
+                    Value::List(
+                        self.goal_retry_state
+                            .iter()
+                            .map(|((agent, goal), (attempts, until))| {
+                                Value::map([("agent", agent.as_str().into()), ("goal", goal.as_str().into()), ("attempts", (*attempts as i64).into()), ("until", (*until).into())])
+                            })
                             .collect(),
                     ),
                 );
@@ -6624,7 +6901,10 @@ struct Restored {
     handed_over: BTreeSet<String>,
     journal_closed: BTreeMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
+    plan_input_revisions: BTreeMap<String, String>,
     failure_cooldowns: BTreeMap<(String, String), Tick>,
+    action_retry_counts: BTreeMap<(String, String), u32>,
+    goal_retry_state: BTreeMap<(String, String), (u32, Tick)>,
     intent_steps: BTreeMap<String, String>,
     intent_basis: BTreeMap<String, Value>,
     intent_basis_order: VecDeque<String>,
@@ -6666,6 +6946,40 @@ impl Restored {
             .filter_map(|c| Some((c.get("intent")?.as_str()?.to_string(), (c.get("tick")?.as_int()?, c.get("outcome")?.as_str()?.to_string()))))
             .collect();
         let provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
+        let mut plan_input_revisions = BTreeMap::new();
+        if let Some(pir) = body.get("plan_input_revisions") {
+            let map = pir.as_map().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "plan_input_revisions must be a map"))?;
+            for (agent, rev_v) in map {
+                let rev = rev_v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("plan_input_revisions[{agent}] must be non-empty text")))?;
+                plan_input_revisions.insert(agent.clone(), rev.to_string());
+            }
+        }
+        let mut action_retry_counts = BTreeMap::new();
+        if let Some(arc) = body.get("action_retry_counts") {
+            let list = arc.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "action_retry_counts must be a list"))?;
+            for entry in list {
+                let agent = req_str(entry, "agent")?;
+                let step = req_str(entry, "step")?;
+                let count = u32::try_from(req_int(entry, "count")?)
+                    .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "action_retry_counts.count must be non-negative"))?;
+                action_retry_counts.insert((agent, step), count);
+            }
+        }
+        let mut goal_retry_state = BTreeMap::new();
+        if let Some(grs) = body.get("goal_retry_state") {
+            let list = grs.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "goal_retry_state must be a list"))?;
+            for entry in list {
+                let agent = req_str(entry, "agent")?;
+                let goal = req_str(entry, "goal")?;
+                let attempts = u32::try_from(req_int(entry, "attempts")?)
+                    .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "goal_retry_state.attempts must be non-negative"))?;
+                let until = req_int(entry, "until")?;
+                goal_retry_state.insert((agent, goal), (attempts, until));
+            }
+        }
         let failure_cooldowns = list_of(body, "failure_cooldowns")
             .iter()
             .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
@@ -7002,7 +7316,10 @@ impl Restored {
             handed_over,
             journal_closed,
             provisional_tx,
+            plan_input_revisions,
             failure_cooldowns,
+            action_retry_counts,
+            goal_retry_state,
             intent_steps,
             intent_basis,
             intent_basis_order,
@@ -7050,7 +7367,10 @@ impl Restored {
             handed_over,
             journal_closed,
             provisional_tx,
+            plan_input_revisions,
             failure_cooldowns,
+            action_retry_counts,
+            goal_retry_state,
             intent_steps,
             intent_basis,
             intent_basis_order,
@@ -7103,7 +7423,10 @@ impl Restored {
         k.provisional_tx = provisional_tx;
         k.observation_proposals = observation_proposals;
         k.cancel_requests = cancel_requests;
+        k.plan_input_revisions = plan_input_revisions;
         k.failure_cooldowns = failure_cooldowns;
+        k.action_retry_counts = action_retry_counts;
+        k.goal_retry_state = goal_retry_state;
         k.intent_steps = intent_steps;
         k.intent_basis = intent_basis;
         k.intent_basis_order = intent_basis_order;

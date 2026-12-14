@@ -201,3 +201,114 @@ fn a_snapshot_restores_what_an_agent_can_do_and_whether_it_still_lives() {
     // A retired id is still never reused after a load.
     assert!(other.create_agent(animus::types::AgentRecord::new("agent:2", "villager")).is_err());
 }
+
+/// tw 407 (ANIMUS §10.1 action executors and retry_policy; ARC-007): action definitions carry `executors`
+/// allow-lists and bounded `retry_policy` through JSON content, refuse dispatch under unauthorized executors,
+/// support multiple permitted executors, enforce backoff + max_retries exhaustion, and persist retry state.
+#[test]
+fn action_executors_and_retry_policy_round_trip_and_govern_dispatch() {
+    use animus::motivation::RetryPolicy;
+    use animus::types::{ActionIntent, ActionOutcome, FidelityProfile, IntentStatus};
+    use animus::vocabulary::event;
+
+    let mut pkg = foraging();
+    // Single-action, single-agent variant so every dispatch exercises forage_in_forest cleanly.
+    pkg.agents.retain(|a| a.id == "agent:1");
+    pkg.agents[0].needs.insert("hunger".into(), 400);
+    pkg.actions.retain(|a| a.id == "forage_in_forest");
+    pkg.action_executors.insert("forage_in_forest".into(), vec!["executor:abstract".into(), "executor:embodied".into()]);
+    pkg.action_retry_policies.insert("forage_in_forest".into(), RetryPolicy { max_retries: 2, backoff_ticks: 2 });
+    assert!(pkg.validate().iter().all(|i| !i.error), "{:?}", pkg.validate());
+
+    // Round-trips directly on actions[] in JSON package representation.
+    let encoded = pkg.to_value();
+    let forage_json = encoded
+        .get("actions")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .find(|a| a.get("id").and_then(Value::as_str) == Some("forage_in_forest"))
+        .unwrap();
+    assert!(forage_json.get("executors").is_some(), "executors serialized on action definition");
+    assert!(forage_json.get("retry_policy").is_some(), "retry_policy serialized on action definition");
+    let decoded = AgentPackage::from_value(&encoded).unwrap();
+    assert_eq!(decoded.action_executors, pkg.action_executors);
+    assert_eq!(decoded.action_retry_policies, pkg.action_retry_policies);
+
+    let mut k = decoded.instantiate().unwrap();
+    // agent:1 starts on executor:default, which is NOT in forage_in_forest's executors allow-list.
+    k.step(1, 100).unwrap();
+    assert!(k.take_dispatched().is_empty(), "unlisted executor:default must not dispatch forage_in_forest");
+    assert!(
+        k.filter_events(Some("agent:1"), Some(event::PLAN_REJECTED)).iter().any(|e| e.reason_code == "UNSUPPORTED_EXECUTOR"),
+        "disallowed executor must record UNSUPPORTED_EXECUTOR"
+    );
+    // Manual submit_intent with disallowed executor is also refused with NotAuthorised.
+    let bad_intent = ActionIntent {
+        intent_id: "intent:bad-exec".into(),
+        agent_id: "agent:1".into(),
+        action_type: "forage_in_forest".into(),
+        parameters: Value::Map(std::collections::BTreeMap::new()),
+        requested_tick: 1,
+        deadline_tick: None,
+        expected_revisions: std::collections::BTreeMap::new(),
+        idempotency_key: "k/bad-exec".into(),
+        execution_epoch: 1,
+        status: IntentStatus::Proposed,
+        executor_id: "executor:default".into(),
+        progress: 0,
+        reservations: vec![],
+    };
+    assert_eq!(k.submit_intent(bad_intent).unwrap_err().code, nexus::ErrorCode::NotAuthorised);
+
+    // Grant first allowed executor (executor:abstract): dispatch succeeds!
+    k.fidelity.grant_lease("agent:1", "executor:abstract");
+    k.step(2, 100).unwrap();
+    let d1 = k.take_dispatched();
+    assert_eq!(d1.len(), 1);
+    assert_eq!(d1[0].executor_id, "executor:abstract");
+    // Failure #1 -> backoff of 2 ticks (cooling until tick 4), retry count = 1.
+    k.apply_outcome(ActionOutcome {
+        intent_id: d1[0].intent_id.clone(),
+        outcome_id: "o1".into(),
+        status: IntentStatus::Failed,
+        completion_tick: 2,
+        effects: Value::Null,
+        event_refs: vec![],
+        reason_code: "FAIL1".into(),
+    })
+    .unwrap();
+    k.step(3, 100).unwrap();
+    assert!(k.take_dispatched().is_empty(), "still in retry backoff at tick 3");
+
+    // Grant second allowed executor (ARC-007: multiple executors per action type): dispatch succeeds at tick 4!
+    let a1 = k.agents.get_mut("agent:1").unwrap();
+    k.fidelity.transition(a1, FidelityProfile::Embodied, "executor:embodied", 3, 0, None, vec![], true).unwrap();
+    k.step(4, 100).unwrap();
+    let d2 = k.take_dispatched();
+    assert_eq!(d2.len(), 1);
+    assert_eq!(d2[0].executor_id, "executor:embodied");
+    // Failure #2 reaches max_retries (2): exhausted and survives snapshot save/restore!
+    k.apply_outcome(ActionOutcome {
+        intent_id: d2[0].intent_id.clone(),
+        outcome_id: "o2".into(),
+        status: IntentStatus::Failed,
+        completion_tick: 4,
+        effects: Value::Null,
+        event_refs: vec![],
+        reason_code: "FAIL2".into(),
+    })
+    .unwrap();
+    assert!(
+        k.filter_events(Some("agent:1"), Some(event::ACTION_COOLDOWN)).iter().any(|e| e.reason_code == "RETRY_EXHAUSTED"),
+        "exhausting max_retries must record RETRY_EXHAUSTED"
+    );
+    let snap = k.export_snapshot();
+    let mut restored = decoded.instantiate().unwrap();
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.state_hash(), k.state_hash());
+    for tick in 5..=12 {
+        restored.step(tick, 100).unwrap();
+        assert!(restored.take_dispatched().is_empty(), "exhausted action must not retry past max_retries at tick {tick}");
+    }
+}

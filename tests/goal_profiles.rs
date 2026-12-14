@@ -159,3 +159,152 @@ fn an_excluded_goal_is_not_selected_even_with_its_need_over_the_threshold() {
     assert!(k.goal_choices["agent:fasting"].iter().all(|c| c.goal_id != "goal:eat"), "it is not even a candidate");
     assert!(k.filter_events(Some("agent:fasting"), None).iter().all(|e| e.correlation_id != "goal:eat"));
 }
+
+/// tw 408 (ANIMUS §9.2 "Each goal definition must include ... completion predicate, and retry policy"):
+/// `completion_predicate` is evaluated separately from planning `desired_state`, round-trips through
+/// AgentPackage JSON and vocabulary references, and goal `retry_policy` enforces backoff and max_retries.
+#[test]
+fn goal_completion_predicate_and_retry_policy_govern_completion_and_retries() {
+    use animus::motivation::RetryPolicy;
+    use animus::vocabulary::event;
+
+    // 1. Package JSON round-trip and vocabulary reference extraction for completion_predicate & retry_policy.
+    let mut pkg = AgentPackage::new("pkg:goal-fields", "1.0.0", 7);
+    let mut g_main = goal("goal:deliver", "parcel.staged");
+    g_main.priority_class = 10;
+    g_main.interruptible = false;
+    let mut g_fallback = goal("goal:rest", "agent.rested");
+    g_fallback.priority_class = 1;
+    pkg.goals = vec![g_main, g_fallback];
+    pkg.actions = vec![action("action:stage", "parcel.staged"), action("action:rest", "agent.rested")];
+    pkg.goal_completion_predicates.insert("goal:deliver".into(), GoapState::from([("parcel.signed".into(), true.into())]));
+    pkg.goal_retry_policies.insert("goal:deliver".into(), RetryPolicy { max_retries: 2, backoff_ticks: 2 });
+    pkg.agents.push(animus::content::AgentSpec {
+        id: "agent:courier".into(),
+        archetype: "courier".into(),
+        location: None,
+        needs: Default::default(),
+        capabilities: Default::default(),
+        memberships: Default::default(),
+        preferences: Default::default(),
+        beliefs: vec![],
+    });
+    assert!(pkg.validate().iter().all(|i| !i.error), "{:?}", pkg.validate());
+    let encoded = pkg.to_value();
+    let deliver_json = encoded
+        .get("goals")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .find(|g| g.get("id").and_then(Value::as_str) == Some("goal:deliver"))
+        .unwrap();
+    assert!(deliver_json.get("completion_predicate").is_some());
+    assert!(deliver_json.get("retry_policy").is_some());
+    let decoded = AgentPackage::from_value(&encoded).unwrap();
+    assert_eq!(decoded.goal_completion_predicates, pkg.goal_completion_predicates);
+    assert_eq!(decoded.goal_retry_policies, pkg.goal_retry_policies);
+    assert!(
+        decoded.references().iter().any(|r| r.id == "signed" && r.at == "goals/goal:deliver"),
+        "completion_predicate predicates must appear in AgentPackage::references()"
+    );
+
+    // 2. Separate completion_predicate: desired_state satisfied does NOT complete goal until completion_predicate holds.
+    let mut k = decoded.instantiate().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!(k.agents["agent:courier"].current_goal.as_deref(), Some("goal:deliver"));
+    let sent = k.take_dispatched();
+    assert_eq!(sent.len(), 1);
+    k.apply_outcome(animus::types::ActionOutcome {
+        intent_id: sent[0].intent_id.clone(),
+        outcome_id: "o1".into(),
+        status: animus::types::IntentStatus::Committed,
+        completion_tick: 1,
+        effects: Value::Null,
+        event_refs: vec![],
+        reason_code: "OK".into(),
+    })
+    .unwrap();
+    // Planning desired_state is true, but completion_predicate (parcel.signed) is NOT true yet!
+    observe(&mut k, "agent:courier", "parcel", "staged", true.into());
+    // Add an urgent competing goal to prove the uninterruptible goal stays held until completion_predicate is met.
+    let mut g_urgent = goal("goal:urgent", "alarm.answered");
+    g_urgent.priority_class = 50;
+    k.goals.push(g_urgent);
+    k.step(2, 10).unwrap();
+    assert_eq!(
+        k.agents["agent:courier"].current_goal.as_deref(),
+        Some("goal:deliver"),
+        "uninterruptible goal stays held while completion_predicate is false even if desired_state holds"
+    );
+    // Once completion_predicate holds, the goal is complete and releases the held goal!
+    observe(&mut k, "agent:courier", "parcel", "signed", true.into());
+    k.step(3, 10).unwrap();
+    assert_eq!(
+        k.agents["agent:courier"].current_goal.as_deref(),
+        Some("goal:urgent"),
+        "once completion_predicate holds, the held goal completes and releases the actor"
+    );
+
+    // 3. Goal retry_policy: infeasible goal backs off, retries after backoff_ticks, and exhausts at max_retries.
+    let mut k2 = AnimusKernel::new(KernelConfig::new("goal-retry", 1));
+    let mut g_hard = goal("goal:hard", "impossible.fact");
+    g_hard.priority_class = 10;
+    let mut g_easy = goal("goal:easy", "easy.fact");
+    g_easy.priority_class = 1;
+    k2.goals = vec![g_hard, g_easy];
+    k2.actions = vec![action("action:easy", "easy.fact")];
+    k2.set_goal_retry_policy("goal:hard", RetryPolicy { max_retries: 2, backoff_ticks: 2 });
+    k2.create_agent(AgentRecord::new("agent:r", "worker")).unwrap();
+    k2.start().unwrap();
+
+    // Tick 1: selects goal:hard, planner proves infeasible -> failure #1, backs off until tick 3 (tick 2 selects goal:easy).
+    k2.step(1, 10).unwrap();
+    assert_eq!(k2.agents["agent:r"].current_goal.as_deref(), Some("goal:hard"));
+    k2.step(2, 10).unwrap();
+    assert_eq!(k2.agents["agent:r"].current_goal.as_deref(), Some("goal:easy"), "during backoff goal:hard is skipped for goal:easy");
+    // Settle easy intent so tick 3 can retry goal:hard.
+    for i in k2.take_dispatched() {
+        k2.apply_outcome(animus::types::ActionOutcome {
+            intent_id: i.intent_id,
+            outcome_id: "oe1".into(),
+            status: animus::types::IntentStatus::Committed,
+            completion_tick: 2,
+            effects: Value::Null,
+            event_refs: vec![],
+            reason_code: "OK".into(),
+        })
+        .unwrap();
+    }
+    // Tick 3: backoff expired -> retries goal:hard -> fails #2 -> max_retries (2) exhausted!
+    k2.step(3, 10).unwrap();
+    assert_eq!(k2.agents["agent:r"].current_goal.as_deref(), Some("goal:hard"));
+    assert!(
+        k2.filter_events(Some("agent:r"), Some(event::GOAL_REJECTED)).iter().any(|e| e.reason_code == "RETRY_EXHAUSTED"),
+        "exhausting goal max_retries must record RETRY_EXHAUSTED"
+    );
+    // Survives snapshot save/restore and never selects goal:hard again even after backoff passes!
+    let snap = k2.export_snapshot();
+    let mut r2 = AnimusKernel::new(KernelConfig::new("goal-retry", 1));
+    r2.goals = k2.goals.clone();
+    r2.actions = k2.actions.clone();
+    r2.set_goal_retry_policy("goal:hard", RetryPolicy { max_retries: 2, backoff_ticks: 2 });
+    r2.start().unwrap();
+    r2.restore_snapshot(&snap).unwrap();
+    assert_eq!(r2.state_hash(), k2.state_hash());
+    for t in 4..=8 {
+        r2.step(t, 10).unwrap();
+        assert_eq!(r2.agents["agent:r"].current_goal.as_deref(), Some("goal:easy"), "exhausted goal:hard must stay excluded at tick {t}");
+        for i in r2.take_dispatched() {
+            r2.apply_outcome(animus::types::ActionOutcome {
+                intent_id: i.intent_id,
+                outcome_id: format!("oe{t}"),
+                status: animus::types::IntentStatus::Committed,
+                completion_tick: t,
+                effects: Value::Null,
+                event_refs: vec![],
+                reason_code: "OK".into(),
+            })
+            .unwrap();
+        }
+    }
+}

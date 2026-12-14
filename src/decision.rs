@@ -407,6 +407,12 @@ pub trait DecisionProvider {
     fn select_goal(&mut self, request: &GoalRequest) -> Result<GoalResult>;
     /// The plan stage: a plan for the request's goal from the subject's beliefs, or the search's outcome.
     fn plan(&mut self, request: &PlanRequest) -> Result<PlanOutcome>;
+    /// The plan stage returning both the outcome and the `input_revision` it was computed from (spec §10.2,
+    /// tw 406). Defaults to `(self.plan(request)?, request.revision())`; providers returning a stale revision are
+    /// rejected by the kernel.
+    fn plan_with_revision(&mut self, request: &PlanRequest) -> Result<(PlanOutcome, String)> {
+        Ok((self.plan(request)?, request.revision()))
+    }
     /// Recorded external answers that have not yet been consumed during replay (BA-CAR-002 SYS-R03.T3). Live
     /// providers return an empty list; [`RecordedProvider`] returns every unconsumed [`DecisionRecord`] belonging to
     /// this provider.

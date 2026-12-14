@@ -65,6 +65,36 @@ impl NeedRule {
     }
 }
 
+/// Bounded retry policy for goals and actions (ANIMUS §9.2, §10.1; tw 407, tw 408).
+/// Specifies a structural retry limit and cooldown backoff in logical ticks (no expression language).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum consecutive failures before retries are exhausted (0 allows no retries after the first failure).
+    pub max_retries: u32,
+    /// Minimum ticks to wait before retrying after a failure.
+    pub backoff_ticks: Tick,
+}
+
+impl RetryPolicy {
+    pub fn to_value(&self) -> Value {
+        Value::map([("max_retries", (self.max_retries as i64).into()), ("backoff_ticks", self.backoff_ticks.into())])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let max_retries = v
+            .get("max_retries")
+            .and_then(Value::as_int)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "retry_policy.max_retries must be a non-negative integer"))?;
+        let backoff_ticks = v
+            .get("backoff_ticks")
+            .and_then(Value::as_int)
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "retry_policy.backoff_ticks must be a non-negative integer"))?;
+        Ok(RetryPolicy { max_retries, backoff_ticks })
+    }
+}
+
 /// Goal definition with utility terms, hysteresis, and desired symbolic state (spec 9.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoalDef {
@@ -290,6 +320,33 @@ impl GoalDef {
 /// predicate), it is no longer eligible, it is no longer among `goals` (the subject's profile, less what the world
 /// ended), or it failed (`agent.failed_goal`: its plan stage proved that no plan reaches it). An interruptible goal
 /// holds nobody; a goal of a higher priority class or a higher utility does not replace a held one.
+/// Evaluates a predicate map against `beliefs`: every key must be believed with the exact value (spec §9.2).
+pub fn predicate_met(predicate: &GoapState, beliefs: &BeliefStore) -> bool {
+    predicate.iter().all(|(k, want)| {
+        k.rsplit_once('.')
+            .and_then(|(s, p)| beliefs.beliefs.get(&(s.to_string(), p.to_string())))
+            .map_or(false, |b| b.value != Value::Unknown && &b.value == want)
+    })
+}
+
+/// Variant of `held_goal` that checks an optional separate `completion_predicate` instead of `desired_state`
+/// (spec §9.2, tw 408).
+pub fn held_goal_with_completion<'a>(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    goals: &'a [GoalDef],
+    completion_predicates: &BTreeMap<String, GoapState>,
+) -> Option<&'a GoalDef> {
+    let current = agent.current_goal.as_deref()?;
+    let goal = goals.iter().find(|g| g.id == current)?;
+    let completed = match completion_predicates.get(&goal.id) {
+        Some(pred) if !pred.is_empty() => predicate_met(pred, beliefs),
+        _ => goal.met(beliefs),
+    };
+    let reached = goal.interruptible || agent.failed_goal.as_deref() == Some(current) || !goal.eligible(agent, beliefs) || completed;
+    (!reached).then_some(goal)
+}
+
 pub fn held_goal<'a>(agent: &AgentRecord, beliefs: &BeliefStore, goals: &'a [GoalDef]) -> Option<&'a GoalDef> {
     let current = agent.current_goal.as_deref()?;
     let goal = goals.iter().find(|g| g.id == current)?;
@@ -796,6 +853,58 @@ impl TemporalConstraint {
             deadline_tick: v.get("deadline_tick").and_then(Value::as_int),
         })
     }
+}
+
+/// Computes the weakest entry preconditions required for `suffix` to execute legally and reach
+/// `goal.desired_state` (spec §10.3 suffix reuse, tw 406). Returns `None` if any step in `suffix` is unknown,
+/// lacks agent capability, is excluded, or contradicts a required later fact.
+pub fn suffix_entry_preconditions(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    goal: &GoalDef,
+    actions: &[AgentActionDef],
+    excluded: &BTreeSet<String>,
+    suffix: &[String],
+) -> Option<GoapState> {
+    if suffix.is_empty() {
+        return None;
+    }
+    let mut grounded_steps = Vec::with_capacity(suffix.len());
+    for step in suffix {
+        if excluded.contains(step) {
+            return None;
+        }
+        let (action_id, _) = split_grounded(step);
+        let def = actions.iter().find(|a| a.id == action_id)?;
+        if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
+            return None;
+        }
+        let (candidates, _) = def.ground_at(beliefs, agent.location.as_deref());
+        let g = candidates.into_iter().find(|c| &c.id == step)?;
+        grounded_steps.push(g);
+    }
+    let mut needed = goal.desired_state.clone();
+    for g in grounded_steps.iter().rev() {
+        for (ek, ev) in &g.effects {
+            if let Some(want) = needed.get(ek) {
+                if want == ev {
+                    needed.remove(ek);
+                } else {
+                    return None;
+                }
+            }
+        }
+        for (pk, pv) in &g.preconditions {
+            if let Some(existing) = needed.get(pk) {
+                if existing != pv {
+                    return None;
+                }
+            } else {
+                needed.insert(pk.clone(), pv.clone());
+            }
+        }
+    }
+    Some(needed)
 }
 
 /// Cumulative `duration_ticks` of a grounded action sequence (spec 10.1).

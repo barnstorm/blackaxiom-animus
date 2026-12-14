@@ -267,3 +267,218 @@ fn v006_the_reference_planner_returns_a_minimum_cost_plan() {
         disagreements.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
     );
 }
+
+/// tw 406 (ANIMUS §10.2 "Include the input revision and dependency facts in the result", §10.3 "Reuse the valid
+/// suffix when possible"): active plans carry `input_revision` persisted in snapshots, providers returning a stale
+/// `input_revision` are refused, and partial invalidation reuses the valid suffix (both directly when entry
+/// preconditions already hold and by replanning only the invalidated prefix to join the valid tail).
+#[test]
+fn plan_reuses_valid_suffix_on_partial_invalidation_and_carries_input_revision() {
+    use animus::content::{DecisionProfile, StageSetting};
+    use animus::decision::{DecisionProvider, GoalRequest, GoalResult, PlanOutcome, PlanRequest};
+    use animus::kernel::{AnimusKernel, KernelConfig};
+    use animus::vocabulary::event;
+
+    // 1. Direct valid suffix reuse + prefix-replan suffix splice + persisted input_revision.
+    let mut k = AnimusKernel::new(KernelConfig::new("plan-suffix", 1));
+    k.goals.push(GoalDef {
+        id: "g:buy".into(),
+        priority_class: 1,
+        urgency: 500,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: GoapState::from([("agent.has_goods".into(), true.into())]),
+        min_commitment_ticks: 0,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: GoapState::new(),
+        terms: vec![],
+    });
+    k.actions = vec![
+        AgentActionDef {
+            id: "route_a".into(),
+            preconditions: GoapState::from([("road_a.open".into(), true.into())]),
+            predicted_effects: GoapState::from([("agent.at_market".into(), true.into())]),
+            cost: 1,
+            duration_ticks: 1,
+            required_capabilities: BTreeSet::new(),
+            required_reservations: vec![],
+            interruptible: true,
+            parameters: vec![],
+        },
+        AgentActionDef {
+            id: "route_b".into(),
+            preconditions: GoapState::from([("road_b.open".into(), true.into())]),
+            predicted_effects: GoapState::from([("agent.at_market".into(), true.into())]),
+            cost: 3,
+            duration_ticks: 1,
+            required_capabilities: BTreeSet::new(),
+            required_reservations: vec![],
+            interruptible: true,
+            parameters: vec![],
+        },
+        AgentActionDef {
+            id: "buy_goods".into(),
+            preconditions: GoapState::from([("agent.at_market".into(), true.into()), ("market.stocked".into(), true.into())]),
+            predicted_effects: GoapState::from([("agent.has_goods".into(), true.into())]),
+            cost: 1,
+            duration_ticks: 1,
+            required_capabilities: BTreeSet::new(),
+            required_reservations: vec![],
+            interruptible: true,
+            parameters: vec![],
+        },
+    ];
+    k.create_agent(AgentRecord::new("agent:1", "trader")).unwrap();
+    for (s, p, v) in [("road_a", "open", true), ("road_b", "open", true), ("market", "stocked", true)] {
+        k.push_observation(Observation {
+            recipient: "agent:1".into(),
+            subject: s.into(),
+            predicate: p.into(),
+            value: v.into(),
+            tick: 0,
+            source: "w".into(),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::Null,
+        })
+        .unwrap();
+    }
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!(k.plans["agent:1"].steps, vec!["route_a", "buy_goods"]);
+    let rev1 = k.plan_input_revision("agent:1").expect("active plan carries input_revision").to_string();
+    assert!(!rev1.is_empty());
+
+    // Snapshot preserves plan input_revision.
+    let snap = k.export_snapshot();
+    let mut restored = AnimusKernel::new(KernelConfig::new("plan-suffix", 1));
+    restored.goals = k.goals.clone();
+    restored.actions = k.actions.clone();
+    restored.start().unwrap();
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.plan_input_revision("agent:1"), Some(rev1.as_str()));
+    assert_eq!(restored.state_hash(), k.state_hash());
+
+    // Partial invalidation (Case B — prefix invalidated, valid suffix [buy_goods] preserved and spliced onto route_b):
+    k.push_observation(Observation {
+        recipient: "agent:1".into(),
+        subject: "road_a".into(),
+        predicate: "open".into(),
+        value: false.into(),
+        tick: 1,
+        source: "scout".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    })
+    .unwrap();
+    k.step(2, 10).unwrap();
+    assert_eq!(k.plans["agent:1"].steps, vec!["route_b", "buy_goods"]);
+    let rev2 = k.plan_input_revision("agent:1").expect("revised plan carries updated input_revision").to_string();
+    assert_ne!(rev2, rev1);
+    assert!(
+        k.filter_events(Some("agent:1"), Some(event::PLAN_GENERATED)).iter().any(|e| e.reason_code == "SUFFIX_REUSED"),
+        "partial invalidation must record SUFFIX_REUSED when reusing the valid suffix"
+    );
+
+    // Partial invalidation (Case A — direct valid suffix reuse when entry precondition agent.at_market is already true):
+    k.push_observation(Observation {
+        recipient: "agent:1".into(),
+        subject: "road_b".into(),
+        predicate: "open".into(),
+        value: false.into(),
+        tick: 2,
+        source: "scout".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    })
+    .unwrap();
+    k.push_observation(Observation {
+        recipient: "agent:1".into(),
+        subject: "agent".into(),
+        predicate: "at_market".into(),
+        value: true.into(),
+        tick: 2,
+        source: "w".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    })
+    .unwrap();
+    k.step(3, 10).unwrap();
+    assert_eq!(k.plans["agent:1"].steps, vec!["buy_goods"], "direct valid suffix reused without scratch replan");
+
+    // 2. Stale input_revision returned by a custom DecisionProvider via plan_with_revision is refused fail-closed.
+    struct StalePlanner;
+    impl DecisionProvider for StalePlanner {
+        fn name(&self) -> &str { "stale:planner" }
+        fn select_goal(&mut self, _r: &GoalRequest) -> nexus::Result<GoalResult> { Ok(GoalResult::Selected("g:buy".into())) }
+        fn plan(&mut self, r: &PlanRequest) -> nexus::Result<PlanOutcome> {
+            Ok(PlanOutcome::planned(animus::motivation::ActivePlan {
+                goal_id: r.goal.id.clone(),
+                steps: vec!["buy_goods".into()],
+                next_step: 0,
+                cost: 1,
+                dependencies: BTreeSet::new(),
+                valid: true,
+            }))
+        }
+        fn plan_with_revision(&mut self, r: &PlanRequest) -> nexus::Result<(PlanOutcome, String)> {
+            Ok((self.plan(r)?, "stale:rev:000".into()))
+        }
+    }
+    let mut k2 = AnimusKernel::new(KernelConfig::new("plan-stale-rev", 1));
+    k2.goals = k.goals.clone();
+    k2.actions = k.actions.clone();
+    k2.register_decision_provider("stale:planner", Box::new(StalePlanner)).unwrap();
+    k2.decision_profiles.insert(
+        "dp:stale".into(),
+        DecisionProfile {
+            id: "dp:stale".into(),
+            version: 1,
+            archetype: Some("trader".into()),
+            agent: None,
+            group: None,
+            fidelity: None,
+            goal: None,
+            plan: Some(StageSetting { provider: "stale:planner".into(), version: None, budget: 100 }),
+        },
+    );
+    k2.create_agent(AgentRecord::new("agent:s", "trader")).unwrap();
+    k2.push_observation(Observation {
+        recipient: "agent:s".into(),
+        subject: "agent".into(),
+        predicate: "at_market".into(),
+        value: true.into(),
+        tick: 0,
+        source: "w".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    })
+    .unwrap();
+    k2.push_observation(Observation {
+        recipient: "agent:s".into(),
+        subject: "market".into(),
+        predicate: "stocked".into(),
+        value: true.into(),
+        tick: 0,
+        source: "w".into(),
+        confidence: 1000,
+        expiry_tick: None,
+        evidence: Value::Null,
+    })
+    .unwrap();
+    k2.start().unwrap();
+    k2.step(1, 10).unwrap();
+    assert!(!k2.plans.contains_key("agent:s"), "plan with stale input_revision must be rejected");
+    assert!(
+        k2.filter_events(Some("agent:s"), Some(event::PLAN_REJECTED)).iter().any(|e| e.reason_code == "STALE_REVISION"),
+        "stale input_revision refusal must record STALE_REVISION"
+    );
+}

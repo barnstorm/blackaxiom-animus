@@ -513,6 +513,9 @@ impl AgentPackage {
             let at = format!("goals/{}", g.id);
             uses.fact(g.desired_state.keys(), &at);
             uses.fact(g.eligibility.keys(), &at);
+            if let Some(comp) = self.goal_completion_predicates.get(&g.id) {
+                uses.fact(comp.keys(), &at);
+            }
             uses.fact(
                 g.terms.iter().filter_map(|t| match &t.input {
                     crate::motivation::UtilityInput::Belief(key) => Some(key),
