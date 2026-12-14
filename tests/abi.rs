@@ -665,3 +665,145 @@ fn a_client_compiled_against_the_public_header_owns_releases_refuses_and_lives_t
         "V-020 C ABI: ownership, buffer release, error handling and lifecycle passed"
     );
 }
+
+/// tw 410 (ANIMUS §15: "Implement the following adapter operations when the applicable capabilities are enabled:
+/// Attach, Detach, Observe, Execute, Interrupt, Checkpoint, Publish interest"): `HostAdapter` exposes observe,
+/// interrupt, checkpoint, and publish_interest, and `AnimusKernel` drives all seven operations through the real
+/// runtime path without moving decision state into the adapter.
+#[test]
+fn host_adapter_supports_observe_interrupt_checkpoint_and_publish_interest() {
+    use animus::agency::ActivityInstance;
+    use animus::beliefs::Observation;
+    use animus::kernel::{AnimusKernel, HostAdapter, KernelConfig};
+    use animus::life::{FidelityPolicy, FidelityRule, ObservationDetail, ProfileSettings};
+    use animus::motivation::{AgentActionDef, GoalDef};
+    use animus::types::{ActionIntent, AgentRecord, FidelityProfile};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct RichAdapter {
+        id: String,
+        attached: Vec<String>,
+        pending_obs: Vec<Observation>,
+        pending_interest: BTreeMap<String, i64>,
+        executed: Vec<ActionIntent>,
+        interrupted: Vec<(String, String, String)>,
+        checkpoints: BTreeMap<String, Value>,
+    }
+
+    impl HostAdapter for RichAdapter {
+        fn adapter_id(&self) -> &str { &self.id }
+        fn attach(&mut self, agent_id: &str) {
+            if !self.attached.iter().any(|a| a == agent_id) {
+                self.attached.push(agent_id.into());
+            }
+        }
+        fn detach(&mut self, agent_id: &str) { self.attached.retain(|a| a != agent_id); }
+        fn on_intent(&mut self, intent: &ActionIntent) { self.executed.push(intent.clone()); }
+        fn attached_agents(&self) -> Vec<String> { self.attached.clone() }
+        fn observe(&mut self) -> Vec<Observation> { std::mem::take(&mut self.pending_obs) }
+        fn interrupt(&mut self, agent_id: &str, conflict_scope: &str, cause: &str) -> nexus::Result<bool> {
+            self.interrupted.push((agent_id.into(), conflict_scope.into(), cause.into()));
+            Ok(true)
+        }
+        fn checkpoint(&self, agent_id: &str) -> Option<Value> { self.checkpoints.get(agent_id).cloned() }
+        fn publish_interest(&mut self) -> BTreeMap<String, i64> { std::mem::take(&mut self.pending_interest) }
+    }
+
+    let mut k = AnimusKernel::new(KernelConfig::new("adapter-full", 7));
+    k.goals.push(GoalDef {
+        id: "g:patrol".into(),
+        priority_class: 10,
+        urgency: 500,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: BTreeMap::from([("gate.checked".into(), true.into())]),
+        min_commitment_ticks: 0,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: BTreeMap::from([("gate.open".into(), true.into())]),
+        terms: vec![],
+    });
+    k.actions.push(AgentActionDef {
+        id: "check_gate".into(),
+        preconditions: BTreeMap::from([("gate.open".into(), true.into())]),
+        predicted_effects: BTreeMap::from([("gate.checked".into(), true.into())]),
+        cost: 1,
+        duration_ticks: 3,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    });
+    k.fidelity_policy = Some(FidelityPolicy {
+        profiles: BTreeMap::from([(
+            "embodied".into(),
+            ProfileSettings { decision_interval: 1, observes: ObservationDetail::All, executor: "executor:host".into(), max_agents: 10 },
+        )]),
+        rules: vec![FidelityRule {
+            id: "r:near".into(),
+            profile: FidelityProfile::Embodied,
+            min_demand: 800,
+            min_significance: 0,
+            archetypes: BTreeSet::new(),
+        }],
+        default_profile: FidelityProfile::Individual,
+        hysteresis: 0,
+        min_residence_ticks: 0,
+    });
+    k.create_agent(AgentRecord::new("agent:1", "guard")).unwrap();
+    k.start().unwrap();
+
+    let mut adapter = RichAdapter {
+        id: "host:godot".into(),
+        attached: vec![],
+        pending_obs: vec![Observation {
+            recipient: "agent:1".into(),
+            subject: "gate".into(),
+            predicate: "open".into(),
+            value: true.into(),
+            tick: 1,
+            source: "host:sensor".into(),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::Null,
+        }],
+        pending_interest: BTreeMap::from([("agent:1".into(), 900)]),
+        executed: vec![],
+        interrupted: vec![],
+        checkpoints: BTreeMap::from([("agent:1".into(), Value::map([("anim_frame", 42.into())]))]),
+    };
+    adapter.attach("agent:1");
+    assert_eq!(adapter.attached_agents(), vec!["agent:1"]);
+
+    // Step through adapter: Publish interest raises fidelity to Embodied, Observe delivers gate.open,
+    // Execute delivers check_gate intent to the adapter.
+    k.step_with_adapter(1, 10, &mut adapter).unwrap();
+    assert_eq!(k.agents["agent:1"].fidelity, FidelityProfile::Embodied, "publish_interest drove fidelity transition");
+    assert_eq!(k.beliefs["agent:1"].get("gate", "open"), &Value::Bool(true), "observe delivered host observation");
+    assert_eq!(adapter.executed.len(), 1, "execute handed dispatched intent to host adapter");
+    let intent_id = adapter.executed[0].intent_id.clone();
+
+    // Start an activity holding the running intent, capture checkpoint combining kernel & adapter state.
+    let mut act = ActivityInstance::new("act.1", "patrol", "agent:1", 3, 1);
+    act.conflict_scope = "duty".into();
+    act.active_intent_ids = vec![intent_id.clone()];
+    k.start_activity(act).unwrap();
+    let cp = k.checkpoint_with_adapter("agent:1", &adapter).unwrap();
+    assert_eq!(cp.get("host_checkpoint").and_then(|v| v.get("anim_frame")).and_then(Value::as_int), Some(42));
+    assert_eq!(cp.get("agent_id").and_then(Value::as_str), Some("agent:1"));
+
+    // Interrupting the activity forwards the cancellation to adapter.interrupt during sync_host_adapter.
+    k.interrupt_for_urgent("agent:1", "duty", "alarm").unwrap();
+    k.sync_host_adapter(&mut adapter).unwrap();
+    assert_eq!(adapter.interrupted.len(), 1, "interrupt must notify host adapter");
+    assert_eq!(adapter.interrupted[0].0, "agent:1");
+    assert_eq!(adapter.interrupted[0].2, "SUSPENDED");
+
+    // Detach removes representation without removing the persistent agent.
+    adapter.detach("agent:1");
+    assert!(adapter.attached_agents().is_empty());
+    assert!(k.agents.contains_key("agent:1"));
+}

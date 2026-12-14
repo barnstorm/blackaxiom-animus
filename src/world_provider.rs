@@ -176,6 +176,16 @@ pub trait WorldProvider {
     fn watermark(&self) -> Tick;
     /// The events committed after `after_cursor`, in sequence order: the provider's `nexus::Event`s as they are.
     fn poll_events(&self, after_cursor: u64, limit: usize) -> Result<Vec<Event>>;
+    /// Whether this provider exposes an event subscription stream (spec §6.1, tw 412). When `false`,
+    /// the kernel falls back to snapshot polling and marks observation freshness accordingly.
+    fn supports_subscribe(&self) -> bool {
+        true
+    }
+    /// Returns ordered events strictly after `start_cursor` matching `filter` (spec §6.1 `subscribe`, tw 412).
+    fn subscribe(&mut self, filter: &nexus::EventFilter, start_cursor: u64) -> Result<Vec<Event>> {
+        let events = self.poll_events(start_cursor, 256)?;
+        Ok(events.into_iter().filter(|e| filter.matches(e)).collect())
+    }
     /// The same page with the cursor to resume from, for a provider that keeps the cursor contract itself (NEXUS
     /// §10): its next cursor advances past events an observer may not read, and it says itself when its history
     /// is gone (`HISTORY_GAP`). The kernel then resumes after that cursor and reads no gap into a sequence the
@@ -672,6 +682,13 @@ impl WorldProvider for ReferenceGraphWorld {
             return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("provider {} unavailable", self.id)));
         }
         Ok(self.events.iter().filter(|e| e.sequence > after_cursor).take(limit).cloned().collect())
+    }
+
+    fn subscribe(&mut self, filter: &nexus::EventFilter, start_cursor: u64) -> Result<Vec<Event>> {
+        if self.unavailable {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("provider {} unavailable", self.id)));
+        }
+        Ok(self.events.iter().filter(|e| e.sequence > start_cursor && filter.matches(e)).cloned().collect())
     }
 
     /// The last event's sequence and the revision the snapshot names (`r<n>`).

@@ -1687,3 +1687,100 @@ fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_vi
         assert_eq!(sources_of(&k, "agent:a", "tower.open"), BTreeSet::from(["edict:other".to_string()]));
     }
 }
+
+/// tw 412 (ANIMUS §6.1 "If it does not provide subscriptions, the kernel must use snapshot polling and mark
+/// observation freshness accordingly", §6.3 "When bounded-staleness synchronization is enabled, enforce the
+/// configured maximum age per fact class"): tests subscribe filtering on ReferenceGraphWorld, automatic
+/// snapshot polling fallback with freshness metadata, and SyncMode::BoundedStaleness enforcement per fact class.
+#[test]
+fn polling_provider_marks_freshness_and_enforces_bounded_staleness() {
+    use animus::types::SyncMode;
+    use animus::world_provider::{ProviderInfo, ReferenceGraphWorld, WorldProvider, WorldSnapshot};
+
+    // 1. WorldProvider::subscribe filters ordered stream strictly after start_cursor.
+    let mut rw = ReferenceGraphWorld::new("world:sub");
+    rw.add_route("a", "b", 1, true);
+    rw.set_route_open("a", "b", false, None);
+    rw.set_stock("a", "grain", 10);
+    rw.submit("cmd:p1", animus::world_provider::command::PRODUCE_STOCK, &Value::map([("location", "a".into()), ("resource", "grain".into()), ("amount", 5.into())])).unwrap();
+    let filter = nexus::EventFilter::of_type("resource.produced");
+    let sub_events = rw.subscribe(&filter, 0).unwrap();
+    assert_eq!(sub_events.len(), 1);
+    assert_eq!(sub_events[0].event_type, "resource.produced");
+    assert!(rw.subscribe(&filter, sub_events[0].sequence).unwrap().is_empty());
+
+    // 2. A read-only provider without subscribe capability triggers snapshot polling with freshness marking.
+    #[derive(Clone)]
+    struct PollingOnlyWorld {
+        snap: Arc<Mutex<WorldSnapshot>>,
+    }
+    impl WorldProvider for PollingOnlyWorld {
+        fn describe(&self) -> ProviderInfo {
+            ProviderInfo { id: "poll:world".into(), read_only: true, supports_cancel: false, authority_scopes: vec!["poll.facts".into()] }
+        }
+        fn supports_subscribe(&self) -> bool { false }
+        fn snapshot(&self) -> Result<WorldSnapshot> { Ok(self.snap.lock().unwrap().clone()) }
+        fn watermark(&self) -> Tick { self.snap.lock().unwrap().watermark }
+        fn poll_events(&self, _after: u64, _limit: usize) -> Result<Vec<Event>> {
+            panic!("kernel must not call poll_events on a provider that does not support subscribe")
+        }
+        fn query(&self, _q: &Value) -> Result<Value> { Ok(Value::Null) }
+        fn validate(&self, _c: &str, _p: &Value) -> Result<bool> { Ok(false) }
+        fn submit(&mut self, _id: &str, _c: &str, _p: &Value) -> Result<Receipt> {
+            Err(NexusError::new(ErrorCode::NotAuthorised, "read-only"))
+        }
+        fn status(&self, _id: &str) -> Result<Receipt> {
+            Err(NexusError::new(ErrorCode::UnknownReference, "none"))
+        }
+        fn cancel(&mut self, _id: &str, _r: &str) -> Result<Receipt> {
+            Err(NexusError::new(ErrorCode::Unsupported, "none"))
+        }
+        fn boxed_clone(&self) -> Box<dyn WorldProvider> { Box::new(self.clone()) }
+    }
+
+    let snap_state = Arc::new(Mutex::new(WorldSnapshot {
+        revision: "r1".into(),
+        cursor: 0,
+        watermark: 5,
+        facts: vec![
+            Fact::new("market", "price", 10.into(), 1, "r1", "poll.facts"),
+            Fact::new("weather", "clear", true.into(), 1, "r1", "poll.facts"),
+        ],
+    }));
+    let mut cfg = KernelConfig::new("bounded-stale", 1);
+    // Bounded staleness: default max age 5 ticks, stricter per-fact-class bound of 2 ticks for "price".
+    cfg.sync_mode = SyncMode::BoundedStaleness(5);
+    cfg.fact_staleness_bounds.insert("price".into(), 2);
+    let mut k = AnimusKernel::new(cfg);
+    k.register_provider(Box::new(PollingOnlyWorld { snap: snap_state.clone() })).unwrap();
+    k.create_agent(AgentRecord::new("agent:a", "merchant")).unwrap();
+    k.start().unwrap();
+
+    // Tick 2: age of facts (effective_tick=1) is 1 <= 2 -> snapshot-polled and marked fresh (stale=false).
+    k.step(2, 10).unwrap();
+    let price_belief = k.beliefs["agent:a"].beliefs.get(&("market".into(), "price".into())).expect("polled price belief");
+    assert_eq!(price_belief.value, Value::Int(10));
+    assert_eq!(price_belief.evidence.get("freshness").and_then(Value::as_str), Some("snapshot_polled"));
+    assert_eq!(price_belief.evidence.get("stale").and_then(Value::as_bool), Some(false));
+    assert_eq!(price_belief.evidence.get("effective_tick").and_then(Value::as_int), Some(1));
+
+    // Attach a plan depending on market.price.
+    k.plans.insert("agent:a".into(), plan_on("market.price"));
+    assert!(k.plans["agent:a"].valid);
+
+    // Tick 4: age of market.price (effective_tick=1) is 3 > per-class bound 2 (while weather.clear is 3 <= default 5).
+    k.step(4, 10).unwrap();
+    let price_belief = k.beliefs["agent:a"].beliefs.get(&("market".into(), "price".into())).unwrap();
+    let weather_belief = k.beliefs["agent:a"].beliefs.get(&("weather".into(), "clear".into())).unwrap();
+    assert_eq!(price_belief.evidence.get("stale").and_then(Value::as_bool), Some(true), "price exceeds its 2-tick class bound");
+    assert_eq!(weather_belief.evidence.get("stale").and_then(Value::as_bool), Some(false), "weather stays within default 5-tick bound");
+    assert!(!k.plans["agent:a"].valid, "plan depending on stale fact class must be invalidated");
+    assert!(
+        !k.filter_events(Some("agent:a"), Some(event::OBSERVATION_STALE)).is_empty(),
+        "stale fact must emit observation.stale"
+    );
+
+    // BoundedStaleness clamps advance to watermark + max_age (5 + 5 = 10): requesting tick 20 stops at tick 10!
+    let reached = k.step(20, 50).unwrap();
+    assert_eq!(reached, 10, "BoundedStaleness(5) with watermark=5 must not advance past tick 10");
+}

@@ -74,6 +74,8 @@ pub struct KernelConfig {
     /// the span it may replay: past the window a repeated submission is new work and a repeated outcome is
     /// refused as naming an unknown intent.
     pub journal_retention_ticks: Option<Tick>,
+    /// Per-fact-class (predicate) maximum age in ticks under `SyncMode::BoundedStaleness` (spec §6.3, tw 412).
+    pub fact_staleness_bounds: BTreeMap<String, Tick>,
 }
 
 impl KernelConfig {
@@ -96,6 +98,7 @@ impl KernelConfig {
             discover_locations: false,
             max_delegation_depth: DEFAULT_DELEGATION_DEPTH,
             max_delegation_fanout: DEFAULT_DELEGATION_FANOUT,
+            fact_staleness_bounds: BTreeMap::new(),
         }
     }
 }
@@ -201,13 +204,31 @@ impl TradeCoordinator {
     }
 }
 
-/// Host adapter interface (spec 15, V-019): translates between kernel IDs and host representations without owning decision state.
+/// Host adapter interface (spec 15, V-019, tw 410): translates between kernel IDs and host representations without
+/// owning decision state. Exposes all seven §15 adapter operations: Attach, Detach, Observe, Execute (`on_intent`),
+/// Interrupt, Checkpoint, and Publish interest.
 pub trait HostAdapter {
     fn adapter_id(&self) -> &str;
     fn attach(&mut self, agent_id: &str);
     fn detach(&mut self, agent_id: &str);
     fn on_intent(&mut self, intent: &ActionIntent);
     fn attached_agents(&self) -> Vec<String>;
+    /// Deliver host observations to the kernel (spec §15 Observe).
+    fn observe(&mut self) -> Vec<Observation> {
+        Vec::new()
+    }
+    /// Request an execution safe point or cancellation on the host (spec §15 Interrupt).
+    fn interrupt(&mut self, _agent_id: &str, _conflict_scope: &str, _cause: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Return resumable host-side action state for `agent_id` (spec §15 Checkpoint).
+    fn checkpoint(&self, _agent_id: &str) -> Option<Value> {
+        None
+    }
+    /// Identify entities requiring additional fidelity demand (spec §15 Publish interest: agent_id -> demand 0..=1000).
+    fn publish_interest(&mut self) -> BTreeMap<String, i64> {
+        BTreeMap::new()
+    }
 }
 
 /// Structured diagnostic event emitted by the kernel (spec 19).
@@ -3222,6 +3243,123 @@ impl AnimusKernel {
         self.tick
     }
 
+    /// Synchronizes all enabled §15 host adapter operations with the kernel (spec §15, tw 410):
+    /// applies published fidelity interest, ingests host observations, delivers dispatched intents for attached
+    /// actors, and forwards cancellation/interruption requests to `adapter.interrupt`.
+    pub fn sync_host_adapter(&mut self, adapter: &mut dyn HostAdapter) -> Result<()> {
+        for (agent_id, demand) in adapter.publish_interest() {
+            if self.agents.contains_key(&agent_id) {
+                self.set_observation_demand(&agent_id, demand);
+            }
+        }
+        for obs in adapter.observe() {
+            self.push_observation(obs)?;
+        }
+        let attached: BTreeSet<String> = adapter.attached_agents().into_iter().collect();
+        let dispatched = self.take_dispatched();
+        for intent in dispatched {
+            if attached.is_empty() || attached.contains(&intent.agent_id) {
+                adapter.on_intent(&intent);
+            }
+        }
+        let cancellations = self.take_cancellations();
+        for (intent_id, reason) in cancellations {
+            if let Some(intent) = self.intents.get(&intent_id) {
+                if attached.is_empty() || attached.contains(&intent.agent_id) {
+                    let scope = self
+                        .activities
+                        .values()
+                        .find(|a| a.active_intent_ids.contains(&intent_id))
+                        .map_or("default", |a| a.conflict_scope.as_str());
+                    let _ = adapter.interrupt(&intent.agent_id, scope, &reason)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drives one bounded step together with a `HostAdapter`: applies interest and observations before stepping,
+    /// then forwards dispatched intents and cancellations to the adapter (spec §15, tw 410).
+    pub fn step_with_adapter(&mut self, target_tick: Tick, work_budget: usize, adapter: &mut dyn HostAdapter) -> Result<Tick> {
+        for (agent_id, demand) in adapter.publish_interest() {
+            if self.agents.contains_key(&agent_id) {
+                self.set_observation_demand(&agent_id, demand);
+            }
+        }
+        for obs in adapter.observe() {
+            self.push_observation(obs)?;
+        }
+        let reached = self.step(target_tick, work_budget)?;
+        self.sync_host_adapter(adapter)?;
+        Ok(reached)
+    }
+
+    /// Captures the authoritative execution checkpoint for `agent_id` combined with any resumable host-side
+    /// state from `adapter.checkpoint` (spec §15 Checkpoint, tw 410).
+    pub fn checkpoint_with_adapter(&self, agent_id: &str, adapter: &dyn HostAdapter) -> Result<Value> {
+        let mut cp = nexus::ActivityHandoff::execution_checkpoint(self, agent_id)?;
+        if let (Some(host_state), Value::Map(m)) = (adapter.checkpoint(agent_id), &mut cp) {
+            m.insert("host_checkpoint".into(), host_state);
+        }
+        Ok(cp)
+    }
+
+    /// Configured maximum age in ticks for `predicate` under `SyncMode::BoundedStaleness` (spec §6.3, tw 412).
+    fn staleness_bound_for(&self, predicate: &str) -> Option<Tick> {
+        match self.cfg.sync_mode {
+            SyncMode::Strict => None,
+            SyncMode::BoundedStaleness(default_max) => Some(
+                self.cfg
+                    .fact_staleness_bounds
+                    .get(predicate)
+                    .copied()
+                    .unwrap_or(default_max)
+                    .max(0),
+            ),
+        }
+    }
+
+    /// Marks beliefs whose age exceeds their configured fact-class staleness bound and invalidates dependent plans
+    /// (spec §6.3, §18; tw 412).
+    fn enforce_bounded_staleness(&mut self, now: Tick) {
+        let active: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for aid in active {
+            let mut stale_keys = Vec::new();
+            let default_max = match self.cfg.sync_mode {
+                SyncMode::Strict => continue,
+                SyncMode::BoundedStaleness(m) => m.max(0),
+            };
+            if let Some(bs) = self.beliefs.get_mut(&aid) {
+                for ((subj, pred), belief) in bs.beliefs.iter_mut() {
+                    let bound = self.cfg.fact_staleness_bounds.get(pred).copied().unwrap_or(default_max).max(0);
+                    let effective = belief.evidence.get("effective_tick").and_then(Value::as_int).unwrap_or(belief.updated_tick);
+                    let age = now.saturating_sub(effective).max(0);
+                    if age > bound {
+                        let already_marked = belief.evidence.get("stale").and_then(Value::as_bool) == Some(true);
+                        if !already_marked {
+                            let mut map = belief.evidence.as_map().cloned().unwrap_or_default();
+                            map.insert("stale".into(), true.into());
+                            map.insert("age_ticks".into(), age.into());
+                            belief.evidence = Value::Map(map);
+                            stale_keys.push(format!("{subj}.{pred}"));
+                        }
+                    }
+                }
+            }
+            for key in stale_keys {
+                self.record_event(&aid, event::OBSERVATION_STALE, &key, "STALE_BELIEF");
+                if let Some(plan) = self.plans.get_mut(&aid) {
+                    plan.notify_fact_changed(&key);
+                }
+            }
+        }
+    }
+
     /// Authorizes logical time advance when `ClockAuthority::External` is configured (V-018).
     pub fn authorize_external_tick(&mut self, tick: Tick) -> Result<()> {
         if tick < self.external_authorized_tick {
@@ -3309,7 +3447,13 @@ impl AnimusKernel {
         .chain((self.cfg.max_carried_events != 4096).then(|| ("max_carried_events", Value::from(self.cfg.max_carried_events as i64))))
         .chain(self.cfg.discover_locations.then(|| ("discover_locations", Value::from(true))))
         .chain((self.cfg.max_delegation_depth != DEFAULT_DELEGATION_DEPTH).then(|| ("max_delegation_depth", Value::from(self.cfg.max_delegation_depth as i64))))
-        .chain((self.cfg.max_delegation_fanout != DEFAULT_DELEGATION_FANOUT).then(|| ("max_delegation_fanout", Value::from(self.cfg.max_delegation_fanout as i64)))))
+        .chain((self.cfg.max_delegation_fanout != DEFAULT_DELEGATION_FANOUT).then(|| ("max_delegation_fanout", Value::from(self.cfg.max_delegation_fanout as i64))))
+        .chain((!self.cfg.fact_staleness_bounds.is_empty()).then(|| {
+            (
+                "fact_staleness_bounds",
+                Value::Map(self.cfg.fact_staleness_bounds.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect()),
+            )
+        })))
     }
 
     /// Puts the kernel's choices (goal, next action) to `point` instead of its reference stages. The
@@ -3454,7 +3598,6 @@ impl AnimusKernel {
                 || self.cfg.max_agents == 0
                 || self.cfg.max_planning_expansions == 0
                 || self.cfg.max_outstanding_requests == 0
-                || self.cfg.max_queue_depth == 0
                 || self.cfg.min_fidelity_residence_ticks < 0
                 || self.cfg.failure_cooldown_ticks < 0
             {
@@ -3497,10 +3640,26 @@ impl AnimusKernel {
                 self.beliefs.entry(aid.clone()).or_insert_with(|| BeliefStore::new(64));
             }
             // Step 7: Establish world snapshots and event cursors for registered providers.
+            // Isolate individual unavailable providers (V-017) when another provider is healthy; fail
+            // initialization when every registered provider is unavailable so no world frontier exists.
             let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
-            for pid in provider_ids {
-                let snap = self.providers[&pid].snapshot()?;
-                self.provider_cursors.entry(pid).or_insert(snap.cursor);
+            let mut last_err = None;
+            let mut healthy = 0usize;
+            for pid in &provider_ids {
+                match self.providers[pid].snapshot() {
+                    Ok(snap) => {
+                        self.failed_providers.remove(pid);
+                        self.provider_cursors.entry(pid.clone()).or_insert(snap.cursor);
+                        healthy += 1;
+                    }
+                    Err(e) => {
+                        self.failed_providers.insert(pid.clone());
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if !provider_ids.is_empty() && healthy == 0 {
+                return Err(last_err.unwrap_or_else(|| NexusError::new(ErrorCode::ProviderUnavailable, "no world provider available")));
             }
             // Step 8: Reconcile incomplete operations already past deadline.
             let now = self.tick;
@@ -3673,11 +3832,24 @@ impl AnimusKernel {
         if self.cfg.clock_authority == ClockAuthority::External {
             effective_target = effective_target.min(self.external_authorized_tick);
         }
-        // Respect strict provider watermark (spec 6.3, V-018).
-        if self.cfg.sync_mode == SyncMode::Strict {
-            for (pid, p) in &self.providers {
-                if !self.failed_providers.contains(pid) {
-                    effective_target = effective_target.min(p.watermark());
+        // Respect strict provider watermark or bounded-staleness maximum lag (spec §6.3, V-018, tw 412).
+        match self.cfg.sync_mode {
+            SyncMode::Strict => {
+                for (pid, p) in &self.providers {
+                    if !self.failed_providers.contains(pid) {
+                        effective_target = effective_target.min(p.watermark());
+                    }
+                }
+            }
+            SyncMode::BoundedStaleness(max_age) => {
+                let bound = max_age.max(0);
+                for (pid, p) in &self.providers {
+                    if !self.failed_providers.contains(pid) {
+                        let ceiling = p.watermark().saturating_add(bound);
+                        if effective_target > ceiling {
+                            effective_target = ceiling;
+                        }
+                    }
                 }
             }
         }
@@ -4853,9 +5025,65 @@ impl AnimusKernel {
             let deferred: VecDeque<DeferredEvent> = self.deferred_events.drain(..).collect();
             self.perceive_deferred(deferred, now);
         }
-        // 1-2. Poll provider events, detect gaps (V-016), isolate failed providers (V-017).
+        // 1-2. Poll provider events (or snapshot-poll providers without subscribe), detect gaps (V-016),
+        // enforce bounded staleness (spec §6.1, §6.3, tw 412), and isolate failed providers (V-017).
         let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
         for pid in provider_ids {
+            if !self.providers[&pid].supports_subscribe() {
+                match self.providers[&pid].snapshot() {
+                    Ok(snap) => {
+                        self.failed_providers.remove(&pid);
+                        self.provider_cursors.insert(pid.clone(), snap.cursor);
+                        self.provider_revisions.insert(pid.clone(), snap.revision.clone());
+                        let active_ids: Vec<String> = self
+                            .agents
+                            .iter()
+                            .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for fact in &snap.facts {
+                            if !fact.arguments.is_empty() {
+                                continue;
+                            }
+                            let age = now.saturating_sub(fact.effective_tick).max(0);
+                            let stale = self.staleness_bound_for(&fact.predicate).map_or(false, |b| age > b);
+                            let evidence = Value::map([
+                                ("freshness", "snapshot_polled".into()),
+                                ("polled_tick", now.into()),
+                                ("effective_tick", fact.effective_tick.into()),
+                                ("age_ticks", age.into()),
+                                ("stale", stale.into()),
+                                ("revision", snap.revision.as_str().into()),
+                                ("authority", fact.authority.as_str().into()),
+                            ]);
+                            let fact_key = format!("{}.{}", fact.subject, fact.predicate);
+                            for aid in &active_ids {
+                                self.carry_observation(Observation {
+                                    recipient: aid.clone(),
+                                    subject: fact.subject.clone(),
+                                    predicate: fact.predicate.clone(),
+                                    value: fact.value.clone(),
+                                    tick: now,
+                                    source: format!("snapshot:{pid}"),
+                                    confidence: 1000,
+                                    expiry_tick: None,
+                                    evidence: evidence.clone(),
+                                });
+                                if stale {
+                                    self.record_event(aid, event::OBSERVATION_STALE, &fact_key, "STALE_FACT");
+                                    if let Some(plan) = self.plans.get_mut(aid) {
+                                        plan.notify_fact_changed(&fact_key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.failed_providers.insert(pid.clone());
+                    }
+                }
+                continue;
+            }
             let cursor = self.provider_cursors.get(&pid).copied().unwrap_or(0);
             // At the limit on carried events nothing more is read: the world keeps the events, the cursor stays.
             let Some(room) = self.carry_room(&pid) else { continue };
@@ -5047,6 +5275,12 @@ impl AnimusKernel {
         }
         for m in &mut self.modules {
             m.on_tick(now)?;
+        }
+
+        // 4b. Under SyncMode::BoundedStaleness, enforce configured per-fact-class maximum age on beliefs
+        // (spec §6.3, §18; tw 412).
+        if matches!(self.cfg.sync_mode, SyncMode::BoundedStaleness(_)) {
+            self.enforce_bounded_staleness(now);
         }
 
         // 5a. Expire overdue reservations and stop conflicting execution / invalidate plans (spec §11.3, §18; tw 401).
