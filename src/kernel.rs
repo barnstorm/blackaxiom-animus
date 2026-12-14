@@ -1686,6 +1686,82 @@ impl AnimusKernel {
         }
     }
 
+    /// Renews an active reservation before it expires (spec §11.3: "Use expiry and renewal to recover abandoned
+    /// reservations"; tw 401). Rejects unknown reservations (`UnknownReference`) and non-future or already-expired
+    /// ticks (`PreconditionFailed`).
+    pub fn renew_reservation(&mut self, reservation_id: &str, new_expiry_tick: Tick) -> Result<()> {
+        if new_expiry_tick <= self.tick {
+            return Err(NexusError::new(
+                ErrorCode::PreconditionFailed,
+                format!("renewal expiry {new_expiry_tick} must be after current tick {}", self.tick),
+            ));
+        }
+        let (provider_id, owner, lease_epoch, current_expiry) = {
+            let held = self
+                .active_reservations
+                .get(reservation_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown reservation {reservation_id}")))?;
+            (
+                held.provider.clone(),
+                held.reservation.owner.clone(),
+                held.reservation.lease_epoch,
+                held.reservation.expiry_tick,
+            )
+        };
+        if current_expiry.map_or(false, |exp| exp <= self.tick) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("reservation {reservation_id} has already expired")));
+        }
+        if let Some(pid) = provider_id.as_deref() {
+            match self.ask_provider(pid).and_then(|p| p.renew_reservation(reservation_id, new_expiry_tick, lease_epoch)) {
+                Ok(receipt) if !matches!(receipt.status, Status::Rejected | Status::Failed) => {}
+                Ok(receipt) => {
+                    return Err(NexusError::new(receipt.code.unwrap_or(ErrorCode::PreconditionFailed), receipt.message));
+                }
+                Err(e) if e.code == ErrorCode::Unsupported => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(held) = self.active_reservations.get_mut(reservation_id) {
+            held.reservation.expiry_tick = Some(new_expiry_tick);
+        }
+        self.record_event(&owner, event::RESERVATION_RENEWED, reservation_id, "RENEWED");
+        Ok(())
+    }
+
+    /// Expires overdue reservations at `now` and performs §18 recovery ("Reservation expired | Stop conflicting
+    /// execution and reacquire or replan"; spec §11.3, §18; tw 401): releases expired holds, emits
+    /// `reservation.expired`, withdraws conflicting open intents, invalidates affected plans, and wakes owners.
+    fn sweep_expired_reservations(&mut self, now: Tick) {
+        let expired: Vec<(String, String, String)> = self
+            .active_reservations
+            .iter()
+            .filter(|(_, h)| h.reservation.expiry_tick.map_or(false, |exp| exp <= now))
+            .map(|(rid, h)| (rid.clone(), h.reservation.owner.clone(), h.reservation.intent_id.clone()))
+            .collect();
+        for (rid, owner, owner_ref) in expired {
+            self.release_reservation(&rid);
+            self.record_event(&owner, event::RESERVATION_EXPIRED, &rid, "EXPIRED");
+            for act in self.activities.values_mut() {
+                act.reservation_refs.retain(|r| r != &rid);
+            }
+            let conflicting: Vec<String> = self
+                .intents
+                .values()
+                .filter(|i| !i.status.is_terminal() && (i.intent_id == owner_ref || i.reservations.contains(&rid)))
+                .map(|i| i.intent_id.clone())
+                .collect();
+            for intent_id in conflicting {
+                self.withdraw_intent(&intent_id, "RESERVATION_EXPIRED");
+            }
+            if let Some(plan) = self.plans.get_mut(&owner) {
+                plan.valid = false;
+            }
+            if let Some(agent) = self.agents.get_mut(&owner) {
+                agent.next_decision_tick = agent.next_decision_tick.min(now);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- Addendum 01: Activities & Routines (A4)
 
     /// Starts a persistent activity for an actor (A4.2, A4.3). Refuses a duplicate `activity_id` with
@@ -1696,6 +1772,7 @@ impl AnimusKernel {
     /// starter's to say (a routine overrides its definition's through its own terms). An activity commits no world
     /// effect itself (base §11).
     pub fn start_activity(&mut self, mut activity: ActivityInstance) -> Result<String> {
+        self.reject_if_not_accepting_work("start_activity")?;
         if self.retired_ids.contains(&activity.subject_id) {
             return Err(NexusError::new(ErrorCode::InvalidTransition, "a retired actor cannot start an activity"));
         }
@@ -1931,6 +2008,7 @@ impl AnimusKernel {
     /// open assignments fewer than `max_delegation_fanout`. A numeric `assignment.<n>` id advances
     /// `next_assignment_seq` past `n` so live and restored counters agree (spec 7.2).
     pub fn propose_assignment(&mut self, assignment: AssignmentRecord) -> Result<String> {
+        self.reject_if_not_accepting_work("propose_assignment")?;
         if self.assignments.contains_key(&assignment.assignment_id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("assignment {} already exists", assignment.assignment_id)));
         }
@@ -3193,8 +3271,122 @@ impl AnimusKernel {
         }
     }
 
+    /// Rejects operations that create new work when the instance is draining, stopped, failed, or initializing
+    /// (spec §5.2: "Reject operations that are not valid for the current state"; tw 404).
+    fn reject_if_not_accepting_work(&self, op: &str) -> Result<()> {
+        if matches!(
+            self.state,
+            InstanceState::Initializing | InstanceState::Draining | InstanceState::Stopped | InstanceState::Failed
+        ) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot {op} in state {}", self.state.as_str()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs the 10-step initialization procedure (spec §5.2, tw 404):
+    /// Created -> Initializing -> Ready (or Failed on validation/provider error).
+    pub fn initialize(&mut self) -> Result<()> {
+        if self.state != InstanceState::Created {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot initialize from {}", self.state.as_str()),
+            ));
+        }
+        self.state = InstanceState::Initializing;
+        let run = (|| -> Result<()> {
+            // Step 1: Validate instance configuration.
+            if self.cfg.instance_id.trim().is_empty()
+                || self.cfg.max_agents == 0
+                || self.cfg.max_planning_expansions == 0
+                || self.cfg.max_outstanding_requests == 0
+                || self.cfg.max_queue_depth == 0
+                || self.cfg.min_fidelity_residence_ticks < 0
+                || self.cfg.failure_cooldown_ticks < 0
+            {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "invalid instance configuration"));
+            }
+            // Step 2: Validate schemas and identifiers (non-empty, unique goal/action/routine IDs).
+            let mut goal_ids = BTreeSet::new();
+            for g in &self.goals {
+                if g.id.trim().is_empty() || !goal_ids.insert(g.id.as_str()) {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid or duplicate goal id {:?}", g.id)));
+                }
+            }
+            let mut action_ids = BTreeSet::new();
+            for a in &self.actions {
+                if a.id.trim().is_empty() || !action_ids.insert(a.id.as_str()) {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid or duplicate action id {:?}", a.id)));
+                }
+            }
+            // Steps 3-5: Verify providers, negotiate capabilities, and validate the authority map.
+            for (scope, owner) in &self.authority_map {
+                if scope.trim().is_empty() || owner.trim().is_empty() {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, "authority map entries must be non-empty"));
+                }
+            }
+            for (pid, prov) in &self.providers {
+                let info = prov.describe();
+                for scope in &info.authority_scopes {
+                    if let Some(existing) = self.authority_map.get(scope) {
+                        if existing != pid {
+                            return Err(NexusError::new(
+                                ErrorCode::DuplicateConflict,
+                                format!("authority conflict on scope {scope}: {existing} vs {pid}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            // Step 6: Ensure initial kernel state consistency for existing agents.
+            for aid in self.agents.keys() {
+                self.beliefs.entry(aid.clone()).or_insert_with(|| BeliefStore::new(64));
+            }
+            // Step 7: Establish world snapshots and event cursors for registered providers.
+            let provider_ids: Vec<String> = self.providers.keys().cloned().collect();
+            for pid in provider_ids {
+                let snap = self.providers[&pid].snapshot()?;
+                self.provider_cursors.entry(pid).or_insert(snap.cursor);
+            }
+            // Step 8: Reconcile incomplete operations already past deadline.
+            let now = self.tick;
+            let overdue: Vec<String> = self
+                .intents
+                .values()
+                .filter(|i| matches!(i.status, IntentStatus::Dispatched | IntentStatus::Running) && i.deadline_tick.map_or(false, |d| now > d))
+                .map(|i| i.intent_id.clone())
+                .collect();
+            for id in overdue {
+                let agent = {
+                    let i = self.intents.get_mut(&id).expect("listed above");
+                    i.status = IntentStatus::Reconciling;
+                    i.agent_id.clone()
+                };
+                self.record_event(&agent, event::INTENT_TIMEOUT, &id, "INIT_RECONCILE");
+            }
+            // Step 9: Scheduler ready (existing queues and cursors validated).
+            Ok(())
+        })();
+        match run {
+            Ok(()) => {
+                // Step 10: Set the instance status to READY.
+                self.state = InstanceState::Ready;
+                Ok(())
+            }
+            Err(e) => {
+                self.state = InstanceState::Failed;
+                Err(e)
+            }
+        }
+    }
+
     pub fn start(&mut self) -> Result<()> {
-        if !matches!(self.state, InstanceState::Created | InstanceState::Ready | InstanceState::Paused) {
+        if self.state == InstanceState::Created {
+            self.initialize()?;
+        }
+        if !matches!(self.state, InstanceState::Ready | InstanceState::Paused) {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot start from {}", self.state.as_str())));
         }
         self.state = InstanceState::Running;
@@ -3209,7 +3401,7 @@ impl AnimusKernel {
         Ok(())
     }
 
-    /// Graceful drain: stops new intents while preserving outstanding work (spec 5.2).
+    /// Graceful drain: stops new intents while preserving and reporting outstanding work (spec §5.2, tw 404).
     /// Only a running or paused instance can begin draining; a repeat is idempotent.
     pub fn drain(&mut self) -> Result<()> {
         if !matches!(self.state, InstanceState::Running | InstanceState::Paused | InstanceState::Draining) {
@@ -3219,7 +3411,35 @@ impl AnimusKernel {
         Ok(())
     }
 
+    /// Lists non-terminal outstanding work (open intent IDs in canonical order) that must settle before graceful
+    /// shutdown completes (spec §5.2, tw 404).
+    pub fn drain_outstanding_work(&self) -> Vec<String> {
+        self.intents
+            .iter()
+            .filter(|(_, i)| !i.status.is_terminal())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Completes graceful shutdown into `STOPPED` once all outstanding work has settled (spec §5.2, tw 404).
+    /// Refuses while running, failed, already stopped, initializing, or while any non-terminal intent remains.
+    pub fn stop(&mut self) -> Result<()> {
+        if !matches!(self.state, InstanceState::Created | InstanceState::Ready | InstanceState::Paused | InstanceState::Draining) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot stop from {}", self.state.as_str())));
+        }
+        let open = self.drain_outstanding_work();
+        if !open.is_empty() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot stop with {} outstanding intent(s): {}", open.len(), open.join(", ")),
+            ));
+        }
+        self.state = InstanceState::Stopped;
+        Ok(())
+    }
+
     pub fn create_agent(&mut self, agent: AgentRecord) -> Result<()> {
+        self.reject_if_not_accepting_work("create_agent")?;
         if self.agents.len() >= self.cfg.max_agents {
             return Err(NexusError::new(ErrorCode::WorkLimitReached, "max_agents limit reached"));
         }
@@ -4677,6 +4897,9 @@ impl AnimusKernel {
             m.on_tick(now)?;
         }
 
+        // 5a. Expire overdue reservations and stop conflicting execution / invalidate plans (spec §11.3, §18; tw 401).
+        self.sweep_expired_reservations(now);
+
         // 5b. Process due recurring routines (Addendum 01 A4.4, AN-V025).
         self.process_due_routines(now)?;
 
@@ -5451,6 +5674,7 @@ impl AnimusKernel {
     /// execution epoch (V-012), and lifts `next_intent_seq` past any numeric `intent.<n>` suffix so live and
     /// restored counters agree (spec 7.2).
     pub fn submit_intent(&mut self, mut intent: ActionIntent) -> Result<String> {
+        self.reject_if_not_accepting_work("submit_intent")?;
         if self.cfg.deployment_mode == DeploymentMode::Observation {
             intent.status = IntentStatus::Proposed;
             let id = intent.intent_id.clone();

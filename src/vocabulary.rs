@@ -94,6 +94,8 @@ kernel_events! {
     ASSIGNMENT_REJECTED = "assignment.rejected", "assignment";
     COLLECTIVE_ESCALATED = "collective.escalated", "collective";
     RESERVATION_CONFLICT = "reservation.conflict", "resource";
+    RESERVATION_EXPIRED = "reservation.expired", "reservation";
+    RESERVATION_RENEWED = "reservation.renewed", "reservation";
     TEMPORAL_CHANGED = "temporal.changed", "goal or agent";
     OUTCOME_REJECTED = "outcome.rejected", "intent";
     TRANSACTION_DISCARDED = "transaction.discarded", "decision transaction";

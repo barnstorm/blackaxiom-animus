@@ -535,3 +535,113 @@ fn observation_mode_emits_proposals_without_acquiring_or_leaking_reservations() 
     assert_eq!(kc.next_reservation_seq, 1);
     assert!(col_depot.0.lock().unwrap().asked.is_empty(), "collective work_assignment in Observation mode must not reserve on world");
 }
+
+/// tw 401 (ANIMUS §10.1, §11.3 "Use expiry and renewal to recover abandoned reservations", §18 "Reservation
+/// expired | Stop conflicting execution and reacquire or replan"; V-008): reservations expire on tick advance
+/// in both ReferenceGraphWorld and AnimusKernel, renewal extends active reservations before expiry, and
+/// expired reservations stop conflicting execution, invalidate the agent's plan, and allow reacquisition/replanning.
+#[test]
+fn reservation_expiry_renewal_and_expired_recovery_on_kernel_and_reference_world() {
+    use animus::vocabulary::event as kernel_event;
+
+    // 1. ReferenceGraphWorld: expiry on tick advance restores stock; renewal before expiry keeps it held.
+    let mut world = ReferenceGraphWorld::new("prov:world").with_reservation_authority();
+    world.add_location("forge");
+    world.set_stock("forge", "anvil", 1);
+    let r1 = world
+        .acquire_reservation(&Reservation {
+            reservation_id: "res:1".into(),
+            intent_id: "intent.1".into(),
+            owner: "agent:smith1".into(),
+            resource: "forge.anvil".into(),
+            quantity: 1,
+            expiry_tick: Some(3),
+            lease_epoch: 1,
+        })
+        .unwrap();
+    assert_eq!(r1.status, Status::Completed);
+    assert_eq!(world.available_stock("forge", "anvil"), 0);
+
+    // Renew before expiry: extends to tick 6 so advancing to tick 4 keeps it held.
+    world.advance_to(2);
+    assert_eq!(world.available_stock("forge", "anvil"), 0);
+    let renewed = world.renew_reservation("res:1", 6, 1).unwrap();
+    assert_eq!(renewed.status, Status::Completed);
+    world.advance_to(4);
+    assert_eq!(world.available_stock("forge", "anvil"), 0, "renewed reservation stays held at tick 4");
+    // Advancing to tick 6 expires it and restores stock with a resource.released event.
+    world.advance_to(6);
+    assert_eq!(world.available_stock("forge", "anvil"), 1, "expired reservation restores stock");
+    let released: Vec<_> = world
+        .poll_events(0, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type == world_event::RESOURCE_RELEASED)
+        .collect();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].payload.get("reason").and_then(Value::as_str), Some("EXPIRED"));
+
+    // 2. AnimusKernel with ReferenceGraphWorld reservation authority: renew, save/restore, expire & recover.
+    let mut k = smithy("tw401-recovery");
+    let mut world = ReferenceGraphWorld::new("prov:world").with_reservation_authority();
+    world.add_location("forge");
+    world.set_stock("forge", "anvil", 1);
+    world.set_stock("forge", "bellows", 1);
+    k.register_provider(Box::new(world)).unwrap();
+    // Action duration is 5 ticks, so deadline at tick 6 is feasible at tick 1 and sets expiry_tick = Some(6).
+    k.set_goal_temporal("goal:forge", TemporalConstraint { earliest_tick: Some(1), deadline_tick: Some(6) });
+    step_once(&mut k); // tick 1: smith1 acquires forge.anvil & forge.bellows expiring at tick 6.
+    let running = open(&k);
+    assert_eq!(running.len(), 1);
+    let smith1_intent = running[0].intent_id.clone();
+    let res_ids: Vec<String> = running[0].reservations.clone();
+    assert_eq!(res_ids.len(), 2);
+    assert_eq!(k.active_reservations[&res_ids[0]].reservation.expiry_tick, Some(6));
+
+    // Invalid renewals are rejected without mutating state.
+    assert_eq!(k.renew_reservation("res:nope", 10).unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(k.renew_reservation(&res_ids[0], 1).unwrap_err().code, ErrorCode::PreconditionFailed);
+
+    // Renew first reservation to tick 9 (leaving second expiring at tick 6), verify snapshot preserves renewal.
+    k.renew_reservation(&res_ids[0], 9).unwrap();
+    assert_eq!(k.active_reservations[&res_ids[0]].reservation.expiry_tick, Some(9));
+    let snap = k.export_snapshot();
+    let mut restored = AnimusKernel::new(KernelConfig::new("tw401-recovery", 2));
+    restored.start().unwrap();
+    content(&mut restored);
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.active_reservations[&res_ids[0]].reservation.expiry_tick, Some(9));
+    assert_eq!(restored.state_hash(), k.state_hash());
+
+    // Advance to tick 5: neither reservation expired yet; take_dispatched transitions intent to Running.
+    let dispatched = k.take_dispatched();
+    assert_eq!(dispatched.len(), 1);
+    k.step(5, 100).unwrap();
+    assert_eq!(k.active_reservations.len(), 2);
+
+    // Remove temporal deadline so after expiry/recovery an actor can reacquire/replan cleanly at tick 7.
+    k.goal_temporal_constraints.remove("goal:forge");
+
+    // Advance to tick 6: res_ids[1] expires -> reservation.expired emitted, conflicting running intent receives
+    // cancellation request (stop conflicting execution), plan invalidated for reacquisition/replanning!
+    step_once(&mut k); // tick 6
+    assert!(!k.active_reservations.contains_key(&res_ids[1]), "expired reservation must be swept");
+    assert!(k.active_reservations.contains_key(&res_ids[0]), "renewed reservation must remain until tick 9");
+    let expired_events = k.filter_events(Some("agent:smith1"), Some(kernel_event::RESERVATION_EXPIRED));
+    assert_eq!(expired_events.len(), 1, "reservation.expired must be recorded");
+    assert_eq!(expired_events[0].correlation_id, res_ids[1]);
+    let cancels = k.take_cancellations();
+    assert!(
+        cancels.iter().any(|(id, reason)| id == &smith1_intent && reason == "RESERVATION_EXPIRED"),
+        "conflicting running intent must be asked to stop on reservation expiry: {cancels:?}"
+    );
+    // Cancel outcome settles smith1's old intent (releasing remaining res_ids[0]), allowing recovery/reacquisition on tick 4.
+    assert!(k.apply_outcome(outcome(&smith1_intent, IntentStatus::Cancelled)).unwrap());
+    assert!(k.active_reservations.is_empty(), "all old reservations released after cancellation settles");
+
+    step_once(&mut k); // tick 4: smith reacquires cleanly and dispatches new intent!
+    let recovered = open(&k);
+    assert_eq!(recovered.len(), 1, "after expired-reservation recovery, an eligible actor reacquires and proceeds");
+    assert_ne!(recovered[0].intent_id, smith1_intent);
+    assert_eq!(k.active_reservations.len(), 2);
+}

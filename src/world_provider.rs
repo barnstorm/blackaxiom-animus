@@ -221,6 +221,10 @@ pub trait WorldProvider {
     fn release_reservation(&mut self, _reservation_id: &str, _lease_epoch: u64) -> Result<Receipt> {
         Err(NexusError::new(ErrorCode::Unsupported, "this world takes no reservations"))
     }
+    /// Extends an active reservation's expiration tick before it expires (spec §11.3, tw 401).
+    fn renew_reservation(&mut self, _reservation_id: &str, _new_expiry_tick: Tick, _lease_epoch: u64) -> Result<Receipt> {
+        Err(NexusError::new(ErrorCode::Unsupported, "this world does not support reservation renewal"))
+    }
     fn boxed_clone(&self) -> Box<dyn WorldProvider>;
 }
 
@@ -515,6 +519,40 @@ impl ReferenceGraphWorld {
 
     pub fn available_stock(&self, loc: &str, resource: &str) -> i64 {
         self.checked_available_stock(loc, resource).unwrap_or(0)
+    }
+
+    /// Expires all reservations whose `expires_tick <= self.tick`, restoring available stock and emitting
+    /// `resource.released` with `reason: "EXPIRED"` (spec §11.3, §18; tw 401).
+    pub fn expire_reservations(&mut self) -> Vec<String> {
+        let expired: Vec<String> = self
+            .reservations
+            .iter()
+            .filter(|(_, r)| r.expires_tick <= self.tick)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            self.reservations.remove(id);
+            self.revision += 1;
+            self.push_event(
+                event::RESOURCE_RELEASED,
+                id,
+                Value::map([("reservation_id", id.as_str().into()), ("reason", "EXPIRED".into())]),
+                None,
+            );
+        }
+        expired
+    }
+
+    /// Advances the reference world's logical tick (and watermark if trailing) and expires overdue reservations
+    /// (spec §11.3, tw 401).
+    pub fn advance_to(&mut self, tick: Tick) -> Vec<String> {
+        if tick > self.tick {
+            self.tick = tick;
+            if self.watermark_tick < tick {
+                self.watermark_tick = tick;
+            }
+        }
+        self.expire_reservations()
     }
 
     fn push_event(&mut self, event_type: &str, subject: &str, payload: Value, visible_to: Option<BTreeSet<String>>) -> u64 {
@@ -859,18 +897,45 @@ impl WorldProvider for ReferenceGraphWorld {
     /// as the amount, under the reservation's id.
     fn acquire_reservation(&mut self, req: &nexus::Reservation) -> Result<Receipt> {
         let (location, resource) = req.resource.split_once('.').ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{} is not <location>.<resource>", req.resource)))?;
-        let params = Value::map([
+        let mut params = Value::map([
             ("reservation_id", req.reservation_id.as_str().into()),
             ("location", location.into()),
             ("resource", resource.into()),
             ("amount", req.quantity.into()),
             ("owner", req.owner.as_str().into()),
         ]);
+        if let (Some(exp), Value::Map(m)) = (req.expiry_tick, &mut params) {
+            m.insert("expires_tick".into(), exp.into());
+        }
         self.submit(&req.reservation_id, command::RESERVE, &params)
     }
 
     fn release_reservation(&mut self, reservation_id: &str, _lease_epoch: u64) -> Result<Receipt> {
         self.submit(&format!("{reservation_id}:release"), command::RELEASE, &Value::map([("reservation_id", reservation_id.into())]))
+    }
+
+    fn renew_reservation(&mut self, reservation_id: &str, new_expiry_tick: Tick, _lease_epoch: u64) -> Result<Receipt> {
+        if self.unavailable {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("provider {} unavailable", self.id)));
+        }
+        if self.read_only {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, "read-only provider rejects renewal"));
+        }
+        if new_expiry_tick <= self.tick {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("renewal expiry {new_expiry_tick} must be after tick {}", self.tick)));
+        }
+        let res = self
+            .reservations
+            .get_mut(reservation_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown reservation {reservation_id}")))?;
+        if res.expires_tick <= self.tick {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("reservation {reservation_id} already expired")));
+        }
+        res.expires_tick = new_expiry_tick;
+        self.revision += 1;
+        let mut r = Receipt::new(&format!("{reservation_id}:renew:{new_expiry_tick}"), Status::Completed);
+        r.authority_revision = Some(format!("r{}", self.revision));
+        Ok(r)
     }
 
     fn boxed_clone(&self) -> Box<dyn WorldProvider> {
