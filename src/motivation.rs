@@ -3,7 +3,7 @@
 use crate::beliefs::BeliefStore;
 use crate::types::AgentRecord;
 use nexus::{Result, Tick, Value};
-use crate::reference::{plan_goap, GoapAction, GoapOutcome, GoapState};
+use crate::reference::{GoapAction, GoapOutcome, GoapSearch, GoapState};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Linear need update rule with threshold-crossing calculation (spec 9.1).
@@ -462,6 +462,25 @@ impl AgentActionDef {
         (bindings.iter().map(|b| self.bound(b)).collect(), truncated)
     }
 
+    /// As [`ground_at`](Self::ground_at), each with its place in that order, without those that need what `facts` say
+    /// is not so and no action can make so: no search would ever take one.
+    fn ground_usable(&self, beliefs: &BeliefStore, location: Option<&str>, facts: &SettledFacts) -> (Vec<(usize, GoapAction)>, bool) {
+        let (bindings, truncated) = if self.parameters.is_empty() { (vec![Vec::new()], false) } else { self.bindings(beliefs, location) };
+        // An action of negative cost is left for the search to refuse.
+        let ruled_out = |fact: &str, wanted: &Value| self.cost >= 0 && facts.rule_out(fact, wanted);
+        let usable = |(i, targets): (usize, &Vec<String>)| {
+            let preconditions = self.filled(&self.preconditions, targets);
+            (!preconditions.iter().any(|(fact, wanted)| ruled_out(fact, wanted)))
+                .then(|| (i, GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions, effects: self.filled(&self.predicted_effects, targets) }))
+        };
+        // What it needs whatever it is bound to comes first, and settles most actions before any is built.
+        let plain = |text: &str| !text.contains('{');
+        if self.preconditions.iter().any(|(fact, wanted)| plain(fact) && wanted.as_str().map_or(true, plain) && ruled_out(fact, wanted)) {
+            return (Vec::new(), truncated);
+        }
+        (bindings.iter().enumerate().filter_map(usable).collect(), truncated)
+    }
+
     /// The one planning action of [`ground_at`](Self::ground_at) whose id is `step`, when it is among them.
     pub fn ground_step(&self, beliefs: &BeliefStore, location: Option<&str>, step: &str) -> Option<GoapAction> {
         if self.parameters.is_empty() {
@@ -522,16 +541,41 @@ impl AgentActionDef {
 
     /// The planning action with the parameters bound, in order, to `targets`.
     fn bound(&self, targets: &[String]) -> GoapAction {
+        GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions: self.filled(&self.preconditions, targets), effects: self.filled(&self.predicted_effects, targets) }
+    }
+
+    /// Facts with each `{parameter}` in them replaced by its target.
+    fn filled(&self, facts: &GoapState, targets: &[String]) -> GoapState {
         let fill = |text: &str| -> String {
-            if !text.contains('{') {
-                return text.to_string();
+            let mut out = text.to_string();
+            for (p, target) in self.parameters.iter().zip(targets) {
+                if !out.contains('{') {
+                    break;
+                }
+                out = out.replace(&format!("{{{}}}", p.name), target);
             }
-            self.parameters.iter().zip(targets).fold(text.to_string(), |acc, (p, target)| acc.replace(&format!("{{{}}}", p.name), target))
+            out
         };
-        let state = |st: &GoapState| -> GoapState {
-            st.iter().map(|(k, v)| (fill(k), match v { Value::Str(x) => Value::Str(fill(x)), other => other.clone() })).collect()
+        facts.iter().map(|(k, v)| (fill(k), match v { Value::Str(x) => Value::Str(fill(x)), other => other.clone() })).collect()
+    }
+}
+
+/// What a subject believes as it starts to plan, and which of those facts its actions could change.
+struct SettledFacts<'a> {
+    believed: &'a GoapState,
+    /// The facts the actions say they produce, as the definitions write them.
+    produced: Vec<&'a str>,
+}
+
+impl SettledFacts<'_> {
+    /// Whether `fact` is not `wanted` now and no action could make it so. A produced fact that names a parameter
+    /// counts for every fact that begins and ends as it does.
+    fn rule_out(&self, fact: &str, wanted: &Value) -> bool {
+        let could_produce = |made: &&str| match (made.find('{'), made.rfind('}')) {
+            (Some(from), Some(to)) if from < to => fact.starts_with(&made[..from]) && fact.ends_with(&made[to + 1..]),
+            _ => *made == fact,
         };
-        GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions: state(&self.preconditions), effects: state(&self.predicted_effects) }
+        self.believed.get(fact) != Some(wanted) && !self.produced.iter().any(could_produce)
     }
 }
 
@@ -813,40 +857,30 @@ pub fn plan_for_agent_counted(
     // Ranked parameters break ties between equally good plans: costs are scaled by RANK_SCALE and a ranked
     // grounding adds its position (below RANK_SCALE), so a base cost difference always outweighs rank.
     let mut cut: Vec<String> = Vec::new();
-    let eligible_actions: Vec<GoapAction> = actions
-        .iter()
-        .filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c)))
-        .flat_map(|a| {
-            let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
-            let (grounded, truncated) = a.ground_at(beliefs, agent.location.as_deref());
-            if truncated {
-                cut.push(a.id.clone());
-            }
-            grounded.into_iter().enumerate().map(move |(i, mut g)| {
-                g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
-                g
-            })
-        })
-        .filter(|g| !excluded.contains(&g.id))
-        .collect();
-    // The search starts from what the goal and the actions speak of: any other belief holds in every state alike, so
-    // it decides nothing, and would be copied into each.
-    let spoken_of: BTreeSet<&str> = goal.desired_state.keys().chain(eligible_actions.iter().flat_map(|a| a.preconditions.keys().chain(a.effects.keys()))).map(String::as_str).collect();
-    let mut initial = believed_state(agent, beliefs);
-    initial.retain(|fact, _| spoken_of.contains(fact.as_str()));
-    let outcome = plan_goap(initial, goal.desired_state.clone(), eligible_actions.clone(), max_expansions)?;
+    let initial = believed_state(agent, beliefs);
+    let able: Vec<&AgentActionDef> = actions.iter().filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c))).collect();
+    let mut eligible_actions: Vec<GoapAction> = Vec::new();
+    let facts = SettledFacts { believed: &initial, produced: able.iter().flat_map(|a| a.predicted_effects.keys().map(String::as_str)).collect() };
+    for a in able {
+        let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
+        let (grounded, truncated) = a.ground_usable(beliefs, agent.location.as_deref(), &facts);
+        if truncated {
+            cut.push(a.id.clone());
+        }
+        eligible_actions.extend(grounded.into_iter().filter(|(_, g)| !excluded.contains(&g.id)).map(|(i, mut g)| {
+            g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
+            g
+        }));
+    }
+    let mut search = GoapSearch::new(initial, goal.desired_state.clone(), eligible_actions)?;
+    let outcome = search.step(max_expansions);
     let work = match &outcome {
         GoapOutcome::Solved { expansions, .. } | GoapOutcome::ProvenInfeasible { expansions } | GoapOutcome::BudgetExhausted { expansions } => *expansions,
     };
     let result = match outcome {
         GoapOutcome::Solved { plan, cost, .. } => {
             let cost = cost / RANK_SCALE;
-            let mut deps = BTreeSet::new();
-            for step in &plan {
-                if let Some(g) = eligible_actions.iter().find(|a| &a.id == step) {
-                    deps.extend(g.preconditions.keys().cloned());
-                }
-            }
+            let deps = plan.iter().filter_map(|step| search.action(step)).flat_map(|g| g.preconditions.keys().cloned()).collect();
             Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true })
         }
         other => Err(other),

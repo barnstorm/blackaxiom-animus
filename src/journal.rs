@@ -14,9 +14,10 @@ use std::ops::Deref;
 #[derive(Clone, Debug, Default)]
 pub struct IntentJournal {
     all: SharedMap<String, ActionIntent>,
-    /// `(agent, intent)` of every intent that is open, and of some that were written since the last [`Self::settle`]
-    /// and have closed: whoever reads it looks at the intent's status.
+    /// `(agent, intent)` of every open intent but `written`.
     open: SharedMap<(String, String), ()>,
+    /// The intent last given out to be written, whose status is read where it is asked for.
+    written: Option<(String, String)>,
 }
 
 impl Deref for IntentJournal {
@@ -32,20 +33,24 @@ impl IntentJournal {
     }
 
     pub fn insert(&mut self, id: String, intent: ActionIntent) {
-        self.open.insert((intent.agent_id.clone(), id.clone()), ());
+        self.remove(&id);
+        if !intent.status.is_terminal() {
+            self.open.insert((intent.agent_id.clone(), id.clone()), ());
+        }
         self.all.insert(id, intent);
     }
 
-    /// The intent, writable; whatever its status becomes, it is looked at as if open until the journal is settled.
+    /// The intent, writable.
     pub fn get_mut(&mut self, id: &str) -> Option<&mut ActionIntent> {
         let key = (self.all.get(id)?.agent_id.clone(), id.to_string());
-        if !self.open.contains_key(&key) {
-            self.open.insert(key, ());
-        }
+        self.settle();
+        self.open.remove(&key);
+        self.written = Some(key);
         self.all.get_mut(id)
     }
 
     pub fn remove(&mut self, id: &str) {
+        self.settle();
         if let Some(intent) = self.all.remove(id) {
             self.open.remove(&(intent.agent_id.clone(), id.to_string()));
         }
@@ -57,26 +62,36 @@ impl IntentJournal {
 
     /// The open intents, in intent-id order.
     pub fn open(&self) -> Vec<&ActionIntent> {
-        let mut open: Vec<(&String, &ActionIntent)> = self.open.keys().filter_map(|(_, id)| Some((id, self.all.get(id)?))).filter(|(_, i)| !i.status.is_terminal()).collect();
+        let mut open: Vec<(&String, &ActionIntent)> = self.open.keys().chain(self.written_open()).filter_map(|(_, id)| Some((id, self.all.get(id)?))).collect();
         open.sort_by_key(|(id, _)| *id);
         open.into_iter().map(|(_, intent)| intent).collect()
     }
 
-    /// The open intents of one agent, in intent-id order.
-    pub fn open_of<'a>(&'a self, agent_id: &'a str) -> impl Iterator<Item = &'a ActionIntent> + 'a {
-        self.open
-            .range((agent_id.to_string(), String::new())..)
-            .take_while(move |((agent, _), _)| agent == agent_id)
-            .filter_map(|((_, id), _)| self.all.get(id))
-            .filter(|i| !i.status.is_terminal())
+    /// How many intents are open.
+    pub fn open_len(&self) -> usize {
+        self.open.len() + self.written_open().into_iter().count()
     }
 
-    /// Lets go of what has closed since it was last called.
-    pub fn settle(&mut self) {
-        let closed: Vec<(String, String)> = self.open.keys().filter(|(_, id)| self.all.get(id).map_or(true, |i| i.status.is_terminal())).cloned().collect();
-        for key in closed {
-            self.open.remove(&key);
+    /// The open intents of one agent, in intent-id order.
+    pub fn open_of(&self, agent_id: &str) -> Vec<&ActionIntent> {
+        let mut ids: Vec<&String> = self.open.range((agent_id.to_string(), String::new())..).take_while(|((agent, _), _)| agent == agent_id).map(|((_, id), _)| id).collect();
+        if let Some((_, id)) = self.written_open().filter(|(agent, _)| agent == agent_id) {
+            ids.insert(ids.partition_point(|other| *other < id), id);
         }
+        ids.into_iter().filter_map(|id| self.all.get(id)).collect()
+    }
+
+    /// The intent last written, when it is open as it stands.
+    fn written_open(&self) -> Option<&(String, String)> {
+        self.written.as_ref().filter(|(_, id)| self.all.get(id).is_some_and(|i| !i.status.is_terminal()))
+    }
+
+    /// Puts the intent last written back among the open ones, when it is open.
+    fn settle(&mut self) {
+        if let Some(key) = self.written_open().cloned() {
+            self.open.insert(key, ());
+        }
+        self.written = None;
     }
 }
 
@@ -86,7 +101,6 @@ impl FromIterator<(String, ActionIntent)> for IntentJournal {
         for (id, intent) in intents {
             journal.insert(id, intent);
         }
-        journal.settle();
         journal
     }
 }

@@ -14,7 +14,7 @@ use crate::reference::GoapOutcome;
 use crate::types::AgentRecord;
 use nexus::json;
 use nexus::message::{req, req_int, req_str};
-use nexus::{ErrorCode, NexusError, Result, Tick, Value};
+use nexus::{ErrorCode, NexusError, Result, Shared, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The name of the kernel's own decision provider (addendum A6: "Retain utility goal selection and finite GOAP as
@@ -262,7 +262,7 @@ pub struct PlanRequest {
     pub agent: AgentRecord,
     pub beliefs: BeliefStore,
     pub goal: GoalDef,
-    pub actions: Vec<AgentActionDef>,
+    pub actions: Shared<Vec<AgentActionDef>>,
     /// The grounded actions the kernel leaves out of the plan: those cooling down after a failure (spec 9, 10.3).
     pub excluded: BTreeSet<String>,
     /// Optional temporal constraint (execution window / deadline) that the planned sequence must satisfy (AN-06).

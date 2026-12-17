@@ -254,60 +254,59 @@ impl BeliefStore {
     /// Conflicting values reconcile by preferring higher confidence (or fresher tick on ties).
     /// Repeated observations from the same source do not corroborate confidence.
     /// Keeps `obs` in episodic memory, dropping the oldest episode over the bound.
-    fn observe_memory(&mut self, obs: Observation) {
+    fn observe_memory(&mut self, obs: Shared<Observation>) {
         if self.episodes.len() >= self.max_episodes {
             self.episodes.pop_front();
         }
-        self.episodes.push_back(obs.into());
+        self.episodes.push_back(obs);
     }
 
-    pub fn observe(&mut self, obs: Observation) {
+    /// Takes an observation in: it is remembered, and forms or confirms a belief, or contradicts one and replaces it
+    /// when it is at least as sure and as new. Returns whether the belief is another than it was, in anything it says.
+    pub fn observe(&mut self, obs: impl Into<Shared<Observation>>) -> bool {
+        let obs: Shared<Observation> = obs.into();
         let conf = obs.confidence.clamp(0, 1000);
         let key = (obs.subject.clone(), obs.predicate.clone());
-        match self.beliefs.get_mut(&key) {
-            Some(b) if b.value == obs.value => {
-                if b.sources.insert(obs.source.clone()) {
-                    b.confidence = (b.confidence + (1000 - b.confidence) * conf / 1000).clamp(0, 1000);
-                } else {
-                    b.confidence = b.confidence.max(conf);
-                }
-                b.updated_tick = obs.tick;
-                b.expiry_tick = obs.expiry_tick;
-                b.inferred = false;
-                if obs.evidence != Value::Null {
-                    b.evidence = obs.evidence.clone();
-                }
-            }
-            Some(b) => {
-                // Conflicting evidence: replace when new evidence has >= confidence or newer tick with equal confidence
-                if conf > b.confidence || (conf == b.confidence && obs.tick >= b.updated_tick) {
-                    b.value = obs.value.clone();
-                    b.confidence = conf;
-                    b.sources = BTreeSet::from([obs.source.clone()]);
+        let changed = match self.beliefs.get(&key) {
+            Some(held) if held.value == obs.value => {
+                let news = !held.sources.contains(&obs.source);
+                let confidence = if news { (held.confidence + (1000 - held.confidence) * conf / 1000).clamp(0, 1000) } else { held.confidence.max(conf) };
+                let evidence = (obs.evidence != Value::Null && obs.evidence != held.evidence).then(|| obs.evidence.clone());
+                let changed = news || confidence != held.confidence || held.updated_tick != obs.tick || held.expiry_tick != obs.expiry_tick || held.inferred || evidence.is_some();
+                if let Some(b) = self.beliefs.get_mut(&key).filter(|_| changed) {
+                    if news {
+                        b.sources.insert(obs.source.clone());
+                    }
+                    b.confidence = confidence;
                     b.updated_tick = obs.tick;
                     b.expiry_tick = obs.expiry_tick;
                     b.inferred = false;
-                    b.evidence = obs.evidence.clone();
+                    if let Some(evidence) = evidence {
+                        b.evidence = evidence;
+                    }
                 }
+                changed
             }
-            None => {
-                self.beliefs.insert(
-                    key,
-                    Belief {
-                        subject: obs.subject.clone(),
-                        predicate: obs.predicate.clone(),
-                        value: obs.value.clone(),
-                        confidence: conf,
-                        sources: BTreeSet::from([obs.source.clone()]),
-                        updated_tick: obs.tick,
-                        expiry_tick: obs.expiry_tick,
-                        inferred: false,
-                        evidence: obs.evidence.clone(),
-                    },
-                );
+            // Conflicting evidence: replace when new evidence has >= confidence or newer tick with equal confidence
+            Some(held) if conf < held.confidence || (conf == held.confidence && obs.tick < held.updated_tick) => false,
+            _ => {
+                let belief = Belief {
+                    subject: obs.subject.clone(),
+                    predicate: obs.predicate.clone(),
+                    value: obs.value.clone(),
+                    confidence: conf,
+                    sources: BTreeSet::from([obs.source.clone()]),
+                    updated_tick: obs.tick,
+                    expiry_tick: obs.expiry_tick,
+                    inferred: false,
+                    evidence: obs.evidence.clone(),
+                };
+                self.beliefs.insert(key, belief);
+                true
             }
-        }
+        };
         self.observe_memory(obs);
+        changed
     }
 
     /// Queries a belief; unknown facts remain `Value::Unknown` (never fabricated from world state).
@@ -516,7 +515,7 @@ impl BeliefStore {
         let mut bs = BeliefStore::new(v.get("max_episodes").and_then(Value::as_int).map_or(64, |n| n.max(1) as usize));
         for e in v.get("episodes").and_then(Value::as_list).into_iter().flatten() {
             if let Some(obs) = Observation::from_value(e) {
-                bs.observe_memory(obs);
+                bs.observe_memory(obs.into());
             }
         }
         if let Some(list) = v.get("beliefs").and_then(Value::as_list) {

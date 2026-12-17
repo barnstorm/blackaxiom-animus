@@ -160,16 +160,31 @@ impl GoapOutcome {
 }
 
 /// Resumable A* GOAP search job (D-14: sliced search equals unsliced search for identical total work).
+///
+/// The search works on numbers: each fact the goal or an action speaks of has a place, each value a number, and a state
+/// is the number at each place. A fact nothing speaks of is the same in every state and decides nothing, so it has none.
 #[derive(Clone, Debug)]
 pub struct GoapSearch {
+    /// The actions in id order; a path names them by their places here.
     actions: Vec<GoapAction>,
-    goal: GoapState,
+    steps: Vec<Step>,
+    goal: Vec<(usize, u32)>,
     /// Priority queue: (f_cost, g_cost, path, state)
-    open: BTreeSet<(i64, i64, Vec<String>, GoapState)>,
-    best_g: BTreeMap<GoapState, i64>,
+    open: BTreeSet<(i64, i64, Vec<u32>, Vec<u32>)>,
+    best_g: BTreeMap<Vec<u32>, i64>,
     pub expansions: u64,
     finished: Option<GoapOutcome>,
 }
+
+/// An action in the search's numbers: the place and value of each fact it needs and makes.
+#[derive(Clone, Debug)]
+struct Step {
+    needs: Vec<(usize, u32)>,
+    makes: Vec<(usize, u32)>,
+}
+
+/// The number of a fact the state does not hold.
+const ABSENT: u32 = 0;
 
 impl GoapSearch {
     pub fn new(initial: GoapState, goal: GoapState, mut actions: Vec<GoapAction>) -> Result<Self> {
@@ -179,20 +194,51 @@ impl GoapSearch {
             }
         }
         actions.sort_by(|a, b| a.id.cmp(&b.id));
-        let h = heuristic(&initial, &goal);
-        let mut open = BTreeSet::new();
-        open.insert((h, 0, Vec::new(), initial.clone()));
-        let mut best_g = BTreeMap::new();
-        best_g.insert(initial, 0);
-        Ok(GoapSearch { actions, goal, open, best_g, expansions: 0, finished: None })
+        let (mut places, mut values) = (BTreeMap::<&str, usize>::new(), BTreeMap::<&Value, u32>::new());
+        let in_numbers = number(&goal, &mut places, &mut values);
+        let mut steps = Vec::with_capacity(actions.len());
+        for a in &actions {
+            steps.push(Step { needs: number(&a.preconditions, &mut places, &mut values), makes: number(&a.effects, &mut places, &mut values) });
+        }
+        let mut start = vec![ABSENT; places.len()];
+        for (fact, value) in &initial {
+            if let Some(place) = places.get(fact.as_str()) {
+                let next = values.len() as u32 + 1;
+                start[*place] = *values.entry(value).or_insert(next);
+            }
+        }
+        let open = BTreeSet::from([(0, 0, Vec::new(), start.clone())]);
+        let best_g = BTreeMap::from([(start, 0)]);
+        Ok(GoapSearch { goal: in_numbers, steps, actions, open, best_g, expansions: 0, finished: None })
+    }
+
+    /// The action of this id, as the search was given it.
+    pub(crate) fn action(&self, id: &str) -> Option<&GoapAction> {
+        self.actions.get(self.actions.partition_point(|a| a.id.as_str() < id)).filter(|a| a.id == id)
     }
 
     /// Advances the search by at most `slice_expansions` node expansions, rejecting `i64` cost overflow
     /// instead of wrapping or panicking (spec §3, tw 405).
     pub fn try_step(&mut self, slice_expansions: u64) -> Result<GoapOutcome> {
+        self.advance(slice_expansions, |g, action| {
+            g.checked_add(action.cost).ok_or_else(|| bad(format!("GOAP cost arithmetic overflow on action {}", action.id)))
+        })
+    }
+
+    /// Advances the search by at most `slice_expansions` node expansions.
+    pub fn step(&mut self, slice_expansions: u64) -> GoapOutcome {
+        self.advance(slice_expansions, |g, action| Ok(g + action.cost)).expect("adding a cost refuses nothing here")
+    }
+
+    /// The search proper; `plus` is a path's cost with one more action. The heuristic is zero (spec 10.2: "Use a zero
+    /// heuristic as the reference admissible heuristic"), so the search is uniform-cost and its plan is of minimum cost:
+    /// a count of the unsatisfied goal facts overestimated the remaining cost whenever one action took several of them,
+    /// and the search stopped at a costlier plan.
+    fn advance(&mut self, slice_expansions: u64, plus: impl Fn(i64, &GoapAction) -> Result<i64>) -> Result<GoapOutcome> {
         if let Some(done) = &self.finished {
             return Ok(done.clone());
         }
+        let holds = |facts: &[(usize, u32)], state: &[u32]| facts.iter().all(|(place, value)| state[*place] == *value);
         let mut used = 0u64;
         while used < slice_expansions {
             let Some((_, g, path, state)) = self.open.pop_first() else {
@@ -205,77 +251,42 @@ impl GoapSearch {
             }
             self.expansions += 1;
             used += 1;
-            if self.goal.iter().all(|(k, v)| state.get(k) == Some(v)) {
-                let res = GoapOutcome::Solved { plan: path, cost: g, expansions: self.expansions };
+            if holds(&self.goal, &state) {
+                let plan = path.iter().map(|i| self.actions[*i as usize].id.clone()).collect();
+                let res = GoapOutcome::Solved { plan, cost: g, expansions: self.expansions };
                 self.finished = Some(res.clone());
                 return Ok(res);
             }
-            for act in &self.actions {
-                if !act.applicable(&state) {
+            for (i, step) in self.steps.iter().enumerate() {
+                if !holds(&step.needs, &state) {
                     continue;
                 }
-                let next = act.apply(&state);
-                let ng = g.checked_add(act.cost).ok_or_else(|| bad(format!("GOAP cost arithmetic overflow on action {}", act.id)))?;
+                let mut next = state.clone();
+                for (place, value) in &step.makes {
+                    next[*place] = *value;
+                }
+                let ng = plus(g, &self.actions[i])?;
                 if self.best_g.get(&next).map_or(true, |&bg| ng < bg) {
                     self.best_g.insert(next.clone(), ng);
                     let mut np = path.clone();
-                    np.push(act.id.clone());
-                    let h = heuristic(&next, &self.goal);
-                    let f = ng.checked_add(h).ok_or_else(|| bad(format!("GOAP f-cost arithmetic overflow on action {}", act.id)))?;
-                    self.open.insert((f, ng, np, next));
+                    np.push(i as u32);
+                    self.open.insert((ng, ng, np, next));
                 }
             }
         }
         Ok(GoapOutcome::BudgetExhausted { expansions: self.expansions })
     }
-
-    /// Advances the search by at most `slice_expansions` node expansions.
-    pub fn step(&mut self, slice_expansions: u64) -> GoapOutcome {
-        if let Some(done) = &self.finished {
-            return done.clone();
-        }
-        let mut used = 0u64;
-        while used < slice_expansions {
-            let Some((_, g, path, state)) = self.open.pop_first() else {
-                let res = GoapOutcome::ProvenInfeasible { expansions: self.expansions };
-                self.finished = Some(res.clone());
-                return res;
-            };
-            if self.best_g.get(&state).map_or(false, |&bg| g > bg) {
-                continue;
-            }
-            self.expansions += 1;
-            used += 1;
-            if self.goal.iter().all(|(k, v)| state.get(k) == Some(v)) {
-                let res = GoapOutcome::Solved { plan: path, cost: g, expansions: self.expansions };
-                self.finished = Some(res.clone());
-                return res;
-            }
-            for act in &self.actions {
-                if !act.applicable(&state) {
-                    continue;
-                }
-                let next = act.apply(&state);
-                let ng = g + act.cost;
-                if self.best_g.get(&next).map_or(true, |&bg| ng < bg) {
-                    self.best_g.insert(next.clone(), ng);
-                    let mut np = path.clone();
-                    np.push(act.id.clone());
-                    let f = ng + heuristic(&next, &self.goal);
-                    self.open.insert((f, ng, np, next));
-                }
-            }
-        }
-        GoapOutcome::BudgetExhausted { expansions: self.expansions }
-    }
 }
 
-/// The zero heuristic: the reference admissible heuristic (spec 10.2: "Use a zero heuristic as the reference
-/// admissible heuristic"). The search is then uniform-cost by action cost and the plan it returns is minimum-cost;
-/// a count of the unsatisfied goal facts overestimated the remaining cost whenever one action took several of
-/// them, and the search stopped at a costlier plan.
-fn heuristic(_state: &GoapState, _goal: &GoapState) -> i64 {
-    0
+/// The place and value number of each of `facts`, given out as they are first met.
+fn number<'a>(facts: &'a GoapState, places: &mut BTreeMap<&'a str, usize>, values: &mut BTreeMap<&'a Value, u32>) -> Vec<(usize, u32)> {
+    facts
+        .iter()
+        .map(|(fact, value)| {
+            let (place, next) = (places.len(), values.len() as u32 + 1);
+            (*places.entry(fact).or_insert(place), *values.entry(value).or_insert(next))
+        })
+        .collect()
 }
 
 /// Direct one-shot GOAP planning helper (D-03).

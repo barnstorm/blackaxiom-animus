@@ -22,6 +22,7 @@ use crate::world_provider::{command, WorldProvider, WorldSnapshot};
 use nexus::message::{req, req_int, req_str};
 use nexus::provider::{event_readable, PUBLIC_POLICY, WITNESSED};
 use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Shared, SharedMap, Status, Tick, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The default limit on an active delegation chain's length (`KernelConfig::max_delegation_depth`).
@@ -420,12 +421,13 @@ fn candidate_for(bs: &BeliefStore, step: &str) -> crate::decision::ActionCandida
 /// the reference chose or a provider chose, then the other eligible goals by utility. Each carries the beliefs it
 /// rests on and what the actor remembers behind them.
 fn goal_candidates(goals: &[GoalDef], breakdowns: &[UtilityBreakdown], first: Option<&GoalDef>, bs: &BeliefStore) -> Vec<crate::decision::GoalCandidate> {
-    let mut ranked: Vec<(GoalDef, UtilityBreakdown)> = goals.iter().zip(breakdowns.iter()).filter(|(g, b)| b.eligible && first.map_or(true, |r| r.id != g.id)).map(|(g, b)| (g.clone(), b.clone())).collect();
-    ranked.sort_by(|x, y| y.1.utility.cmp(&x.1.utility));
-    first.and_then(|r| breakdowns.iter().find(|b| b.goal_id == r.id).map(|b| (r.clone(), b.clone())))
+    let mut ranked: Vec<&UtilityBreakdown> = goals.iter().zip(breakdowns.iter()).filter(|(g, b)| b.eligible && first.map_or(true, |r| r.id != g.id)).map(|(_, b)| b).collect();
+    ranked.sort_by(|x, y| y.utility.cmp(&x.utility));
+    first
+        .and_then(|r| breakdowns.iter().find(|b| b.goal_id == r.id))
         .into_iter()
         .chain(ranked)
-        .map(|(g, b)| crate::decision::GoalCandidate { goal_id: g.id, utility: b.utility, eligible: b.eligible, terms: b.terms, memory: memory_behind(bs, &b.beliefs), beliefs: b.beliefs })
+        .map(|b| crate::decision::GoalCandidate { goal_id: b.goal_id.clone(), utility: b.utility, eligible: b.eligible, terms: b.terms.clone(), memory: memory_behind(bs, &b.beliefs), beliefs: b.beliefs.clone() })
         .collect()
 }
 
@@ -2649,7 +2651,7 @@ impl AnimusKernel {
                     agent: synth.clone(),
                     beliefs: bs.clone(),
                     goal: goal.clone(),
-                    actions: actions.clone(),
+                    actions: actions.clone().into(),
                     excluded: cooling,
                     temporal: self.temporal_constraint_for(&cid, &goal.id),
                 };
@@ -3621,13 +3623,12 @@ impl AnimusKernel {
 
     /// The requests outstanding (spec 18): the intents whose outcome is not yet known.
     fn outstanding(&self) -> usize {
-        self.intents.open().len()
+        self.intents.open_len()
     }
 
     /// Applies the retention rule, when the host set one: closed records older than it are removed, each intent
     /// with the outcome id that closed it, its plan step and basis, and the receipt it was submitted under.
     fn prune_journal(&mut self) {
-        self.intents.settle();
         let Some(keep) = self.cfg.journal_retention_ticks else { return };
         let now = self.tick;
         // A closed intent with no record of when it closed (one from a snapshot written before there was a rule)
@@ -4047,17 +4048,14 @@ impl AnimusKernel {
 
     /// The event as the composition delivers it: as it was committed, with the actor ids of the entities it names
     /// added under `agents` for the perception rules. Its payload, its parties and its visibility are its own.
-    fn nexus_view(&self, event: &nexus::Event, who: &Embodied) -> nexus::Event {
-        let mut view = event.clone();
-        if let Some(actors) = who.by_world.get(&event.source) {
-            let fields = event.actor_fields(|entity| actors.get(entity).cloned());
-            if !fields.is_empty() {
-                let mut payload = view.payload.as_map().cloned().unwrap_or_default();
-                payload.insert("agents".into(), Value::Map(fields));
-                view.payload = Value::Map(payload);
-            }
+    fn nexus_view<'a>(&self, event: &'a nexus::Event, who: &Embodied) -> Cow<'a, nexus::Event> {
+        let fields = who.by_world.get(&event.source).map(|actors| event.actor_fields(|entity| actors.get(entity).cloned())).unwrap_or_default();
+        if fields.is_empty() {
+            return Cow::Borrowed(event);
         }
-        view
+        let mut payload = event.payload.as_map().cloned().unwrap_or_default();
+        payload.insert("agents".into(), Value::Map(fields));
+        Cow::Owned(event.with_payload(Value::Map(payload)))
     }
 
     /// Whether the observation queue has room for one more. A depth of 0 admits the kernel's own work one at a
@@ -4800,7 +4798,7 @@ impl AnimusKernel {
             self.deferred_events = kept;
             for d in &pre_gap {
                 let view = d.source.is_none().then(|| self.nexus_view(&d.event, &who));
-                let ev = view.as_ref().unwrap_or(&d.event);
+                let ev = view.as_deref().unwrap_or(&d.event);
                 self.perceive_event(pid, ev, &who, now);
             }
         }
@@ -5156,15 +5154,13 @@ impl AnimusKernel {
             }
             let Some(obs) = self.observation_queue.pop_front() else { break };
             let fact_key = format!("{}.{}", obs.subject, obs.predicate);
-            let key = (obs.subject.clone(), obs.predicate.clone());
+            let obs = Shared::new(obs);
             let mut formed_or_confirmed = false;
             if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
                 self.beliefs.insert(obs.recipient.clone(), BeliefStore::new(64));
             }
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
-                let before = bs.beliefs.get(&key).cloned();
-                bs.observe(obs.clone());
-                formed_or_confirmed = before != bs.beliefs.get(&key).cloned();
+                formed_or_confirmed = bs.observe(obs.clone());
             }
             if let Some(plan) = self.plans.get_mut(&obs.recipient) {
                 plan.notify_fact_changed(&fact_key);
@@ -5489,6 +5485,8 @@ impl AnimusKernel {
         }
         *decision_budget -= due.len();
         self.decision_work_spent += due.len();
+        // The goals and actions each profile offers, made once for the tick however many actors share it.
+        let mut offered: BTreeMap<Option<String>, (Shared<Vec<GoalDef>>, Shared<Vec<AgentActionDef>>)> = BTreeMap::new();
         for aid in due {
             // The next decision is one interval on (spec 12.1 decision frequency); an outcome or a new observation
             // brings it forward.
@@ -5498,11 +5496,23 @@ impl AnimusKernel {
             }
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
-            let mut awaiting_outcome = self.intents.open_of(&aid).next().is_some();
-            let (mut goals, actions) = self.profile_for(&aid);
+            let mut awaiting_outcome = !self.intents.open_of(&aid).is_empty();
+            let (mut goals, actions) = if self.profile_is_missing(&aid) {
+                Default::default()
+            } else {
+                let profile = self.profile_id_of(&aid).map(str::to_string);
+                if !offered.contains_key(&profile) {
+                    let (goals, actions) = self.offered_by(profile.as_deref());
+                    offered.insert(profile.clone(), (Shared::new(goals), Shared::new(actions)));
+                }
+                offered[&profile].clone()
+            };
             // A goal the world ended for this actor, or whose goal retry_policy is cooling/exhausted (spec §9.2, tw 408),
             // is not its candidate again until permitted.
-            goals.retain(|g| !self.agents[&aid].ended_goals.contains(&g.id) && !self.goal_retry_blocked(&aid, &g.id, now));
+            let open = |g: &GoalDef| !self.agents[&aid].ended_goals.contains(&g.id) && !self.goal_retry_blocked(&aid, &g.id, now);
+            if !goals.iter().all(open) {
+                goals = goals.iter().filter(|g| open(g)).cloned().collect::<Vec<_>>().into();
+            }
             // Clear retry state on any goal that has already met its completion predicate.
             {
                 let empty = BeliefStore::default();
@@ -5514,9 +5524,9 @@ impl AnimusKernel {
             }
             // The goal that holds the actor until its boundary, when its current current goal may not be interrupted (spec 9.2;
             // evaluates separate `completion_predicate` when configured, tw 408).
-            let held: Option<GoalDef> = {
+            let held: Option<&GoalDef> = {
                 let empty = BeliefStore::default();
-                held_goal_with_completion(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, &self.goal_completion_predicates).cloned()
+                held_goal_with_completion(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, &self.goal_completion_predicates)
             };
             // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
             // took is its intent this turn. It goes on choosing its own goal and revising its own plan below. While a
@@ -5550,7 +5560,7 @@ impl AnimusKernel {
             // point (D1: it stays in front of both stages).
             let (goal_provider, goal_budget) = profile.as_ref().and_then(|p| p.goal.as_ref()).map_or((REFERENCE_PROVIDER, u64::MAX), |s| (s.provider.as_str(), s.budget));
             let mut goal_reason = "UTILITY";
-            let chosen_goal: Option<GoalDef> = if let Some(goal) = held.clone() {
+            let chosen_goal: Option<&GoalDef> = if let Some(goal) = held {
                 // A held goal is the goal, and no stage is put the choice of another (addendum A6.4: "Give applicable
                 // hard constraints and interruption rules precedence over scores"): `goal.held` names the goal that the
                 // scores would have taken instead, when there is one.
@@ -5565,7 +5575,7 @@ impl AnimusKernel {
                 let a = &self.agents[&aid];
                 let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
                 let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(a, &bs)).collect();
-                let reference = select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis).cloned();
+                let reference = select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis);
                 let current_goal = a.current_goal.clone();
                 self.goal_choices.insert(aid.clone(), breakdowns.clone());
                 let request = crate::decision::GoalRequest {
@@ -5573,13 +5583,13 @@ impl AnimusKernel {
                     tick: now,
                     budget: goal_budget,
                     current_goal: current_goal.clone(),
-                    candidates: goal_candidates(&goals, &breakdowns, reference.as_ref(), &bs),
+                    candidates: goal_candidates(&goals, &breakdowns, reference, &bs),
                     relationships: bs.relationships.clone(),
                     beliefs: bs,
                 };
-                let mut first: Option<GoalDef> = match self.goal_stage(profile.as_ref(), &request) {
+                let mut first: Option<&GoalDef> = match self.goal_stage(profile.as_ref(), &request) {
                     Ok(GoalResult::Selected(id)) => match goals.iter().find(|g| g.id == id) {
-                        Some(g) => Some(g.clone()),
+                        Some(g) => Some(g),
                         // A result naming a goal the subject was not offered is refused, not taken (A6.3: "Reject incompatible or stale results").
                         None => {
                             self.reject_goal(&aid, profile.as_ref(), "INVALID_RESULT");
@@ -5617,11 +5627,11 @@ impl AnimusKernel {
                     // Candidates in the reference order: what the stage chose, then the other eligible goals by utility. Each
                     // carries the beliefs it rests on, what the actor remembers behind them, and the actor's summaries of
                     // its dealings (spec 8).
-                    let candidates = goal_candidates(&goals, &breakdowns, first.as_ref(), &request.beliefs);
                     match self.decision_point.as_mut() {
                         None => first,
                         Some(point) => {
                             goal_reason = "HOST";
+                            let candidates = goal_candidates(&goals, &breakdowns, first, &request.beliefs);
                             let point_request = crate::decision::DecisionRequest::SelectGoal {
                                 agent_id: aid.clone(),
                                 tick: now,
@@ -5631,7 +5641,7 @@ impl AnimusKernel {
                             };
                             first = match point.decide(&point_request) {
                                 crate::decision::DecisionAnswer::Choose(i) => match &point_request {
-                                    crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id).cloned()),
+                                    crate::decision::DecisionRequest::SelectGoal { candidates, .. } => candidates.get(i).and_then(|c| goals.iter().find(|g| g.id == c.goal_id)),
                                     _ => None,
                                 },
                                 crate::decision::DecisionAnswer::Decline => None,
@@ -6047,7 +6057,7 @@ impl AnimusKernel {
     }
 
     pub(crate) fn open_intents_of(&self, agent_id: &str) -> usize {
-        self.intents.open_of(agent_id).count()
+        self.intents.open_of(agent_id).len()
     }
 
     /// The step of a shared plan `agent_id` has accepted and not yet issued an intent for (A5.3: "shared plans with
@@ -6199,17 +6209,29 @@ impl AnimusKernel {
     /// An override that names a profile the kernel has not loaded gives the subject nothing to choose from: it fails
     /// closed (addendum A6.1; BA-CAR-001 AN-04.T1, AN-11.T3), and a restore refuses a snapshot whose override names one.
     pub fn profile_for(&self, agent_id: &str) -> (Vec<GoalDef>, Vec<AgentActionDef>) {
-        if self.profile_overrides.get(agent_id).map_or(false, |pid| !self.profiles.contains_key(pid)) {
+        if self.profile_is_missing(agent_id) {
             return (Vec::new(), Vec::new());
         }
-        let profile = self
-            .profile_overrides
+        self.offered_by(self.profile_id_of(agent_id))
+    }
+
+    /// Whether the subject's override names a profile the kernel does not have.
+    fn profile_is_missing(&self, agent_id: &str) -> bool {
+        self.profile_overrides.get(agent_id).map_or(false, |pid| !self.profiles.contains_key(pid))
+    }
+
+    /// The profile `agent_id` goes by: the one its override names, else its archetype's, registered or not.
+    fn profile_id_of(&self, agent_id: &str) -> Option<&str> {
+        self.profile_overrides
             .get(agent_id)
             .map(String::as_str)
             .or_else(|| self.agents.get(agent_id).map(|a| a.archetype.as_str()))
             .or_else(|| self.collectives.contains_key(agent_id).then_some("collective"))
-            .and_then(|pid| self.profiles.get(pid));
-        match profile {
+    }
+
+    /// The goals and actions the profile offers; all the kernel has when no such profile is registered.
+    fn offered_by(&self, profile: Option<&str>) -> (Vec<GoalDef>, Vec<AgentActionDef>) {
+        match profile.and_then(|pid| self.profiles.get(pid)) {
             None => (self.goals.clone(), self.actions.clone()),
             Some(p) => (
                 self.goals.iter().filter(|g| p.goals.is_empty() || p.goals.contains(&g.id)).cloned().collect(),
@@ -8682,7 +8704,7 @@ impl nexus::ActivityHandoff for AnimusKernel {
 
         let lease = self.fidelity.grant_lease(&req.actor_id, &req.to_executor);
         let mut moved: Vec<Value> = Vec::new();
-        let open: Vec<String> = self.intents.open_of(&req.actor_id).map(|i| i.intent_id.clone()).collect();
+        let open: Vec<String> = self.intents.open_of(&req.actor_id).into_iter().map(|i| i.intent_id.clone()).collect();
         for id in open {
             let i = self.intents.get_mut(&id).expect("listed above");
             i.executor_id = lease.holder.clone();
@@ -8752,7 +8774,7 @@ impl AnimusKernel {
         let depth = self.cfg.max_queue_depth.max(1);
         while let Some(d) = events.pop_front() {
             let view = d.source.is_none().then(|| self.nexus_view(&d.event, &who));
-            let ev = view.as_ref().unwrap_or(&d.event);
+            let ev = view.as_deref().unwrap_or(&d.event);
             let pid = d.source.as_deref().unwrap_or(&d.event.source);
             let observed = self.observations_of(pid, ev, &who, now);
             if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() + observed.len() > depth) {

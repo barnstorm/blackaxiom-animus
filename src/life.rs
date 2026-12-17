@@ -380,7 +380,7 @@ impl AnimusKernel {
 
     /// Whether an agent can change hands now: none of its intents is awaiting an outcome (spec 12.2 step 2).
     pub fn at_safe_point(&self, agent_id: &str) -> bool {
-        self.intents.open_of(agent_id).next().is_none()
+        self.intents.open_of(agent_id).is_empty()
     }
 
     /// A host asks for an agent at a profile, carried out by `executor` (the profile's own executor if `None`).
@@ -421,7 +421,7 @@ impl AnimusKernel {
 
     fn change_fidelity(&mut self, agent_id: &str, target: FidelityProfile, executor: &str, reason: &str, force: bool) -> Result<FidelityCheckpoint> {
         let now = self.tick();
-        let active = self.intents.open_of(agent_id).next().map(|i| i.intent_id.clone());
+        let active = self.intents.open_of(agent_id).first().map(|i| i.intent_id.clone());
         let agent = self.agents.get_mut(agent_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
         let cp = self.fidelity.transition(agent, target, executor, now, 0, active, Vec::new(), force)?;
         // A new profile may decide more or less often; let the agent decide at once under it.
