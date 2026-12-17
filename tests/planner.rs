@@ -105,25 +105,25 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
     let n_facts = if shaped { 4 + rng.below(3) } else { 3 + rng.below(4) } as usize;
     let facts: Vec<String> = (0..n_facts).map(|i| format!("f{i}")).collect();
     let flip = |rng: &mut BranchRng| Value::Bool(rng.below(2) == 1);
-    let initial: GoapState = facts.iter().map(|f| (f.clone(), flip(rng))).collect();
+    let initial: GoapState = facts.iter().map(|f| (f.into(), flip(rng))).collect();
     // A shuffled order of the facts, to pick distinct ones.
     let mut order: Vec<usize> = (0..n_facts).collect();
     for i in (1..order.len()).rev() {
         order.swap(i, rng.below((i + 1) as u64) as usize);
     }
     let n_goal = 1 + rng.below(3) as usize;
-    let goal: GoapState = order[..n_goal].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
+    let goal: GoapState = order[..n_goal].iter().map(|&k| (facts[k].as_str().into(), flip(rng))).collect();
 
     let n_random = if shaped { 1 + rng.below(3) } else { 2 + rng.below(5) } as usize;
     let mut actions: Vec<GoapAction> = (0..n_random)
         .map(|i| {
             let n_pre = rng.below(3) as usize;
-            let preconditions: GoapState = order[..n_pre].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
+            let preconditions: GoapState = order[..n_pre].iter().map(|&k| (facts[k].as_str().into(), flip(rng))).collect();
             let n_eff = 1 + rng.below(3) as usize;
             let effects: GoapState = (0..n_eff)
                 .map(|e| {
                     let k = order[(n_pre + e) % n_facts];
-                    (facts[k].clone(), flip(rng))
+                    (facts[k].as_str().into(), flip(rng))
                 })
                 .collect();
             GoapAction { id: format!("act{i}"), cost: rng.below(4) as i64, preconditions, effects }
@@ -134,17 +134,17 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
     if shaped {
         // A fact outside the goal, at the opposite of its initial value, is what the prepared action needs.
         let outside = &facts[order[n_goal]];
-        let needed = Value::Bool(initial[outside] == Value::Bool(false));
+        let needed = Value::Bool(initial[outside.as_str()] == Value::Bool(false));
         actions.push(GoapAction {
             id: "setup".into(),
             cost: cost(rng),
             preconditions: GoapState::new(),
-            effects: GoapState::from([(outside.clone(), needed.clone())]),
+            effects: GoapState::from([(outside.into(), needed.clone())]),
         });
         actions.push(GoapAction {
             id: "prepared".into(),
             cost: cost(rng),
-            preconditions: GoapState::from([(outside.clone(), needed)]),
+            preconditions: GoapState::from([(outside.into(), needed)]),
             effects: goal.clone(),
         });
         actions.push(GoapAction { id: "direct".into(), cost: cost(rng), preconditions: GoapState::new(), effects: goal.clone() });
@@ -153,12 +153,12 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
         let wide = rng.below(n_random as u64) as usize;
         let n_hit = if n_goal == 1 { 1 } else { 2 + rng.below((n_goal - 1) as u64) as usize };
         for &k in &order[..n_hit] {
-            actions[wide].effects.insert(facts[k].clone(), goal[&facts[k]].clone());
+            actions[wide].effects.insert(facts[k].as_str().into(), goal[facts[k].as_str()].clone());
         }
         // ... and needs one fact outside the goal changed first, when there is one.
         if let Some(&k) = order.get(n_goal) {
-            let needed = Value::Bool(initial[&facts[k]] == Value::Bool(false));
-            actions[wide].preconditions.insert(facts[k].clone(), needed);
+            let needed = Value::Bool(initial[facts[k].as_str()] == Value::Bool(false));
+            actions[wide].preconditions.insert(facts[k].as_str().into(), needed);
         }
     }
     Problem { initial, goal, actions }
@@ -181,7 +181,7 @@ fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>) {
     // and the actions as its action definitions.
     let mut beliefs = animus::BeliefStore::new(64);
     for (fact, value) in &problem.initial {
-        beliefs.observe(Observation { recipient: "agent:1".into(), subject: "agent:1".into(), predicate: fact.clone(), value: value.clone(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
+        beliefs.observe(Observation { recipient: "agent:1".into(), subject: "agent:1".into(), predicate: fact.to_string(), value: value.clone(), tick: 0, source: "setup".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
     }
     let goal = GoalDef {
         id: "goal:g".into(),
@@ -192,7 +192,7 @@ fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>) {
         expected_benefit: 0,
         estimated_cost: 0,
         risk: 0,
-        desired_state: problem.goal.iter().map(|(k, v)| (format!("agent:1.{k}"), v.clone())).collect(),
+        desired_state: problem.goal.iter().map(|(k, v)| (format!("agent:1.{k}").into(), v.clone())).collect(),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
@@ -204,8 +204,8 @@ fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>) {
         .iter()
         .map(|g| AgentActionDef {
             id: g.id.clone(),
-            preconditions: g.preconditions.iter().map(|(k, v)| (format!("agent:1.{k}"), v.clone())).collect(),
-            predicted_effects: g.effects.iter().map(|(k, v)| (format!("agent:1.{k}"), v.clone())).collect(),
+            preconditions: g.preconditions.iter().map(|(k, v)| (format!("agent:1.{k}").into(), v.clone())).collect(),
+            predicted_effects: g.effects.iter().map(|(k, v)| (format!("agent:1.{k}").into(), v.clone())).collect(),
             cost: g.cost,
             duration_ticks: 1,
             required_capabilities: BTreeSet::new(),

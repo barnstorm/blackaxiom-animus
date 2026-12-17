@@ -309,6 +309,23 @@ impl BeliefStore {
         changed
     }
 
+    /// Takes the world's word on a belief already held: its value, how sure it is, its sources when the world says them,
+    /// and that it was observed. Answers whether the value is another than it was, or none when there is no such belief.
+    pub(crate) fn confirm(&mut self, subject: &str, predicate: &str, value: &Value, confidence: i64, sources: Option<&[&str]>, tick: Tick) -> Option<bool> {
+        let b = self.beliefs.get_mut(&(subject, predicate) as &dyn FactKey)?;
+        let changed = b.value != *value;
+        if changed {
+            b.value = value.clone();
+        }
+        if let Some(said) = sources.filter(|said| b.sources.iter().any(|s| !said.contains(&s.as_str())) || said.iter().any(|s| !b.sources.contains(*s))) {
+            b.sources = said.iter().map(|s| s.to_string()).collect();
+        }
+        b.confidence = confidence;
+        b.updated_tick = tick;
+        b.inferred = false;
+        Some(changed)
+    }
+
     /// Queries a belief; unknown facts remain `Value::Unknown` (never fabricated from world state).
     pub fn get(&self, subject: &str, predicate: &str) -> &Value {
         self.belief(subject, predicate).map(|b| &b.value).unwrap_or(&Value::Unknown)
@@ -418,7 +435,7 @@ impl BeliefStore {
                 }
                 None => {
                     fired.push(r);
-                    let mut evidence = BTreeMap::from([("inferred_by".to_string(), Value::from(prov.as_str()))]);
+                    let mut evidence = BTreeMap::from([("inferred_by".into(), Value::from(prov.as_str()))]);
                     if !premise_events.is_empty() {
                         evidence.insert("cause_events".into(), Value::List(premise_events.into_iter().map(Value::from).collect()));
                     }
@@ -429,7 +446,7 @@ impl BeliefStore {
                             predicate: r.output_predicate.clone(),
                             value: r.output_value.clone(),
                             confidence: derived_conf,
-                            evidence: Value::Map(evidence),
+                            evidence: Value::Map(evidence.into()),
                             sources: BTreeSet::from([prov]),
                             updated_tick: tick,
                             expiry_tick: None,
@@ -486,29 +503,29 @@ impl BeliefStore {
         }
     }
 
-    pub fn to_symbolic_state(&self) -> BTreeMap<String, Value> {
+    pub fn to_symbolic_state(&self) -> BTreeMap<nexus::Text, Value> {
         self.beliefs
             .iter()
-            .map(|((s, p), b)| (format!("{s}.{p}"), b.value.clone()))
+            .map(|((s, p), b)| (nexus::Text::joined(&[s, ".", p]), b.value.clone()))
             .collect()
     }
 
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("beliefs".to_string(), Value::List(self.beliefs.values().map(Belief::to_value).collect()));
+        m.insert("beliefs".into(), Value::List(self.beliefs.values().map(Belief::to_value).collect()));
         m.insert(
-            "relationships".to_string(),
-            Value::Map(self.relationships.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect()),
+            "relationships".into(),
+            Value::Map(self.relationships.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect()),
         );
         // The bound on memory, written when it is not the reference 64, so a store saved before keeps its hash.
         if self.max_episodes != 64 {
-            m.insert("max_episodes".to_string(), Value::Int(self.max_episodes as i64));
+            m.insert("max_episodes".into(), Value::Int(self.max_episodes as i64));
         }
         // Written only when there is any, so a snapshot from before memory was saved keeps its hash.
         if !self.episodes.is_empty() {
-            m.insert("episodes".to_string(), Value::List(self.episodes.iter().map(|o| o.to_value()).collect()));
+            m.insert("episodes".into(), Value::List(self.episodes.iter().map(|o| o.to_value()).collect()));
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Self {
@@ -551,7 +568,7 @@ impl BeliefStore {
         if let Some(rm) = v.get("relationships").and_then(Value::as_map) {
             for (k, val) in rm {
                 if let Some(i) = val.as_int() {
-                    bs.relationships.insert(k.clone(), i);
+                    bs.relationships.insert(k.to_string(), i);
                 }
             }
         }
@@ -629,8 +646,26 @@ impl PerceptionRule {
         }
     }
 
+    /// Whether the rule could make something of an event that says `payload`: it is of the rule's type and holds every
+    /// field the rule reads. A composition adds the actors' own names under `agents` only for a rule that could, so a
+    /// field there counts as held. Asked before who may see the event, which is the dearer question.
+    pub(crate) fn applies(&self, event_type: &str, payload: &Value) -> bool {
+        let held = |path: &str| path.split('.').next() == Some("agents") || path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).is_some();
+        let read = |src: &PerceptionSource| if let PerceptionSource::Payload(path) = src { held(path) } else { true };
+        (self.event_type == "*" || self.event_type == event_type)
+            && read(&self.subject)
+            && read(&self.predicate)
+            && read(&self.value)
+            && if let PerceptionRecipients::Payload(path) = &self.recipients { held(path) } else { true }
+    }
+
     /// The observations this rule produces for one event. `visible` is the set of agents the event may reach.
     pub fn observe(&self, event_type: &str, subject: &str, payload: &Value, visible: &[String], tick: Tick, source: &str) -> Vec<Observation> {
+        self.observe_event("", event_type, subject, payload, visible, tick, source)
+    }
+
+    /// As [`observe`](Self::observe), of the event `event_id` (none when empty), which each observation cites.
+    pub(crate) fn observe_event(&self, event_id: &str, event_type: &str, subject: &str, payload: &Value, visible: &[String], tick: Tick, source: &str) -> Vec<Observation> {
         if self.event_type != "*" && self.event_type != event_type {
             return Vec::new();
         }
@@ -651,20 +686,23 @@ impl PerceptionRule {
             PerceptionRecipients::Visible => visible.to_vec(),
             PerceptionRecipients::Payload(path) => {
                 let named: Vec<String> = match path.split('.').try_fold(payload, |cur, seg| cur.get(seg)) {
-                    Some(Value::Str(s)) => vec![s.clone()],
+                    Some(Value::Str(s)) => vec![s.to_string()],
                     Some(Value::List(l)) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
                     _ => Vec::new(),
                 };
                 named.into_iter().filter(|r| visible.contains(r)).collect()
             }
         };
-        let mut evidence = BTreeMap::from([("event_type".to_string(), Value::from(event_type)), ("rule".to_string(), Value::from(self.id.as_str()))]);
+        let mut evidence = BTreeMap::from([("event_type".into(), Value::from(event_type)), ("rule".into(), Value::from(self.id.as_str()))]);
         for path in &self.evidence_fields {
             if let Some(v) = path.split('.').try_fold(payload, |cur, seg| cur.get(seg)) {
-                evidence.insert(path.clone(), v.clone());
+                evidence.insert(path.into(), v.clone());
             }
         }
-        let evidence = Value::Map(evidence);
+        if !event_id.is_empty() {
+            evidence.entry("event".into()).or_insert_with(|| event_id.into());
+        }
+        let evidence = Value::Map(evidence.into());
         recipients
             .into_iter()
             .map(|r| Observation {

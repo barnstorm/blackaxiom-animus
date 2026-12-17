@@ -108,7 +108,7 @@ fn goal_for(id: &str, fact: &str, value: Value) -> GoalDef {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: GoapState::from([(fact.to_string(), value)]),
+        desired_state: GoapState::from([(fact.into(), value)]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,

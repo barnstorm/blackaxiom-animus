@@ -88,7 +88,8 @@ fn a_snapshot_from_before_the_queues_were_saved_loads_with_none() {
     for key in ["scheduled_events", "cancelled_tokens", "next_sched_token", "next_activity_seq", "observation_queue", "host_inbox"] {
         body.remove(key);
     }
-    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let checksum = nexus::json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     let mut old = AnimusKernel::new(KernelConfig::new("queues", 1));
     old.restore_snapshot(&Value::Map(top)).unwrap();
     old.start().unwrap();

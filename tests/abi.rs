@@ -54,7 +54,7 @@ unsafe fn scout() -> *mut AlInstance {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        desired_state: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         min_commitment_ticks: 0,
         interruptible: true,
         need_trigger: None,
@@ -63,8 +63,8 @@ unsafe fn scout() -> *mut AlInstance {
     });
     k.actions.push(AgentActionDef {
         id: "scout_ridge".into(),
-        preconditions: BTreeMap::from([("ridge.reachable".to_string(), Value::Bool(true))]),
-        predicted_effects: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        preconditions: BTreeMap::from([("ridge.reachable".into(), Value::Bool(true))]),
+        predicted_effects: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -292,17 +292,17 @@ fn abi_duplicate_registration_and_snapshot_restore_preserve_numeric_id_continuat
                 expected_benefit: 100,
                 estimated_cost: 0,
                 risk: 0,
-                desired_state: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+                desired_state: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
                 min_commitment_ticks: 0,
                 interruptible: true,
                 need_trigger: None,
-                eligibility: BTreeMap::from([("ridge.reachable".to_string(), Value::Bool(true))]),
+                eligibility: BTreeMap::from([("ridge.reachable".into(), Value::Bool(true))]),
                 terms: Vec::new(),
             });
             k.actions.push(AgentActionDef {
                 id: "scout_ridge".into(),
-                preconditions: BTreeMap::from([("ridge.reachable".to_string(), Value::Bool(true))]),
-                predicted_effects: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+                preconditions: BTreeMap::from([("ridge.reachable".into(), Value::Bool(true))]),
+                predicted_effects: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
                 cost: 1,
                 duration_ticks: 1,
                 required_capabilities: BTreeSet::new(),
@@ -711,7 +711,7 @@ fn host_adapter_supports_observe_interrupt_checkpoint_and_publish_interest() {
         pending_interest: BTreeMap<String, i64>,
         executed: Vec<ActionIntent>,
         interrupted: Vec<(String, String, String)>,
-        checkpoints: BTreeMap<String, Value>,
+        checkpoints: BTreeMap<nexus::Text, Value>,
     }
 
     impl HostAdapter for RichAdapter {

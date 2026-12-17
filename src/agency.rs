@@ -218,7 +218,7 @@ impl ActivityInstance {
         a.interruption_cause = v.get("interruption_cause").and_then(Value::as_str).map(str::to_string);
         a.executor_id = match v.get("executor_id") {
             None | Some(Value::Null) => None,
-            Some(Value::Str(s)) => Some(s.clone()),
+            Some(Value::Str(s)) => Some(s.to_string()),
             Some(_) => return None,
         };
         a.execution_epoch = match v.get("execution_epoch") {
@@ -590,7 +590,7 @@ impl CollectiveAgent {
         if !self.auto_accept {
             m.insert("auto_accept".into(), false.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Option<Self> {
@@ -956,7 +956,7 @@ impl ProposalRecord {
 pub struct NegotiationLedger {
     pub proposals: BTreeMap<String, ProposalRecord>,
     pub applied_message_keys: BTreeSet<String>,
-    pub commitments: BTreeMap<String, Value>,
+    pub commitments: BTreeMap<nexus::Text, Value>,
     pub next_commitment_seq: u64,
     /// The number of the last proposal id issued (`proposal.<n>`); ids are never reused (spec 7.2).
     pub next_proposal_seq: u64,
@@ -973,9 +973,9 @@ impl NegotiationLedger {
 
     pub fn to_value(&self) -> Value {
         Value::map([
-            ("proposals", Value::Map(self.proposals.iter().map(|(k, p)| (k.clone(), p.to_value())).collect())),
+            ("proposals", Value::Map(self.proposals.iter().map(|(k, p)| (k.into(), p.to_value())).collect())),
             ("applied_message_keys", Value::List(self.applied_message_keys.iter().map(|s| s.as_str().into()).collect())),
-            ("commitments", Value::Map(self.commitments.clone())),
+            ("commitments", Value::Map(self.commitments.clone().into())),
             ("next_commitment_seq", (self.next_commitment_seq as i64).into()),
             ("next_proposal_seq", (self.next_proposal_seq as i64).into()),
         ])
@@ -983,7 +983,7 @@ impl NegotiationLedger {
 
     pub fn from_value(v: &Value) -> Self {
         let proposals: BTreeMap<String, ProposalRecord> =
-            v.get("proposals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, pv)| Some((k.clone(), ProposalRecord::from_value(pv)?))).collect()).unwrap_or_default();
+            v.get("proposals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, pv)| Some((k.into(), ProposalRecord::from_value(pv)?))).collect()).unwrap_or_default();
         let commitments = v.get("commitments").and_then(Value::as_map).cloned().unwrap_or_default();
         // Proposal and commitment ids are never reused (spec 7.2): neither counter is below any `proposal.N` or
         // `commitment.N` the ledger holds.

@@ -33,11 +33,11 @@ fn goal(id: &str, class: i64, wants: (&str, Value), only_if: Option<(&str, Value
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: GoapState::from([(wants.0.to_string(), wants.1)]),
+        desired_state: GoapState::from([(wants.0.into(), wants.1)]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
-        eligibility: only_if.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        eligibility: only_if.into_iter().map(|(k, v)| (k.into(), v)).collect(),
         terms: vec![],
     }
 }
@@ -45,8 +45,8 @@ fn goal(id: &str, class: i64, wants: (&str, Value), only_if: Option<(&str, Value
 fn action(id: &str, param: Option<ActionParam>, requires: &[(&str, Value)], makes: (&str, Value)) -> AgentActionDef {
     AgentActionDef {
         id: id.into(),
-        preconditions: requires.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-        predicted_effects: GoapState::from([(makes.0.to_string(), makes.1)]),
+        preconditions: requires.iter().map(|(k, v)| (k.into(), v.clone())).collect(),
+        predicted_effects: GoapState::from([(makes.0.into(), makes.1)]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -80,7 +80,7 @@ fn payload_of(fields: Value, visible_to: &Option<BTreeSet<String>>) -> Value {
         Some(recipients) => {
             let mut m = fields.as_map().cloned().unwrap_or_default();
             m.insert("witnesses".into(), Value::List(recipients.iter().map(|r| Value::from(r.as_str())).collect()));
-            Value::Map(m)
+            Value::Map(m.into())
         }
     }
 }

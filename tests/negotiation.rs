@@ -71,9 +71,9 @@ fn send(k: &mut AnimusKernel, id: &str, agent: &str, action: &str, parameters: V
 
 /// The seller's opening offer at `price`, with whatever else the proposal names.
 fn offer(k: &mut AnimusKernel, id: &str, price: i64, extra: &[(&str, Value)]) {
-    let mut parameters = BTreeMap::from([(negotiation::COUNTERPARTY.to_string(), Value::from("agent:buyer")), (negotiation::TERMS.to_string(), terms(price))]);
-    parameters.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
-    send(k, id, "agent:seller", negotiation::PROPOSE, Value::Map(parameters));
+    let mut parameters = BTreeMap::from([(negotiation::COUNTERPARTY.into(), Value::from("agent:buyer")), (negotiation::TERMS.into(), terms(price))]);
+    parameters.extend(extra.iter().map(|(k, v)| (k.into(), v.clone())));
+    send(k, id, "agent:seller", negotiation::PROPOSE, Value::Map(parameters.into()));
 }
 
 fn answer(proposal: &str, revision: i64) -> Value {

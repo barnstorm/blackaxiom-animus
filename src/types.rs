@@ -199,9 +199,9 @@ impl AgentRecord {
             ("agent_id", self.agent_id.as_str().into()),
             ("archetype", self.archetype.as_str().into()),
             ("location", self.location.as_deref().map_or(Value::Null, Value::from)),
-            ("needs", Value::Map(self.needs.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("needs", Value::Map(self.needs.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())),
             ("capabilities", Value::List(self.capabilities.iter().map(|s| s.as_str().into()).collect())),
-            ("preferences", Value::Map(self.preferences.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("preferences", Value::Map(self.preferences.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())),
             ("memberships", Value::List(self.memberships.iter().map(|s| s.as_str().into()).collect())),
             ("current_goal", self.current_goal.as_deref().map_or(Value::Null, Value::from)),
             ("fidelity", self.fidelity.as_str().into()),
@@ -304,7 +304,7 @@ impl ActionIntent {
         ]);
         if let Value::Map(m) = &mut v {
             if !self.expected_revisions.is_empty() {
-                m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, r)| (k.clone(), r.as_str().into())).collect()));
+                m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, r)| (k.into(), r.as_str().into())).collect()));
             }
             if !self.reservations.is_empty() {
                 m.insert("reservations".into(), Value::List(self.reservations.iter().map(|s| s.as_str().into()).collect()));
@@ -335,7 +335,7 @@ pub fn parse_consumed_resources(v: &Value) -> Result<BTreeMap<String, i64>> {
         if n < 0 {
             return Err(NexusError::new(ErrorCode::InvalidSchema, format!("consumed_resources[{k}] must not be negative")));
         }
-        out.insert(k.clone(), n);
+        out.insert(k.to_string(), n);
     }
     Ok(out)
 }
@@ -364,7 +364,7 @@ impl ActionOutcome {
                 return Err(NexusError::new(ErrorCode::InvalidSchema, format!("consumed_resources[{k}] must not be negative")));
             }
         }
-        let cr_val = Value::Map(resources.into_iter().map(|(k, v)| (k, Value::Int(v))).collect());
+        let cr_val = Value::Map(resources.into_iter().map(|(k, v)| (k.into(), Value::Int(v))).collect());
         match &mut self.effects {
             Value::Map(m) => {
                 m.insert(CONSUMED_RESOURCES_CARRIER_KEY.into(), cr_val);
@@ -376,7 +376,7 @@ impl ActionOutcome {
                     m.insert(WRAPPED_EFFECTS_CARRIER_KEY.into(), prev);
                 }
                 m.insert(CONSUMED_RESOURCES_CARRIER_KEY.into(), cr_val);
-                self.effects = Value::Map(m);
+                self.effects = Value::Map(m.into());
             }
         }
         Ok(self)
@@ -436,7 +436,7 @@ impl ActionOutcome {
         if let Ok(cr) = self.consumed_resources() {
             if !cr.is_empty() {
                 if let Value::Map(m) = &mut v {
-                    m.insert("consumed_resources".into(), Value::Map(cr.into_iter().map(|(k, n)| (k, Value::Int(n))).collect()));
+                    m.insert("consumed_resources".into(), Value::Map(cr.into_iter().map(|(k, n)| (k.into(), Value::Int(n))).collect()));
                 }
             }
         }

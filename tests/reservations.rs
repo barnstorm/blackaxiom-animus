@@ -28,7 +28,7 @@ fn goal(id: &str, desired: &str) -> GoalDef {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: BTreeMap::from([(desired.to_string(), Value::Bool(true))]),
+        desired_state: BTreeMap::from([(desired.into(), Value::Bool(true))]),
         min_commitment_ticks: 0,
         interruptible: true,
         need_trigger: None,
@@ -41,7 +41,7 @@ fn action(id: &str, reservations: &[&str], effect: &str) -> AgentActionDef {
     AgentActionDef {
         id: id.into(),
         preconditions: BTreeMap::new(),
-        predicted_effects: BTreeMap::from([(effect.to_string(), Value::Bool(true))]),
+        predicted_effects: BTreeMap::from([(effect.into(), Value::Bool(true))]),
         cost: 1,
         duration_ticks: 5,
         required_capabilities: BTreeSet::new(),

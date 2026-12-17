@@ -246,7 +246,7 @@ fn company() -> AnimusKernel {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: animus::GoapState::from([("agent.mustered".to_string(), true.into())]),
+        desired_state: animus::GoapState::from([("agent.mustered".into(), true.into())]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
@@ -255,8 +255,8 @@ fn company() -> AnimusKernel {
     });
     k.actions.push(animus::AgentActionDef {
         id: "action:muster".into(),
-        preconditions: [("{target}.ordered_to".to_string(), true.into())].into(),
-        predicted_effects: animus::GoapState::from([("agent.mustered".to_string(), true.into())]),
+        preconditions: [("{target}.ordered_to".into(), true.into())].into(),
+        predicted_effects: animus::GoapState::from([("agent.mustered".into(), true.into())]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -356,6 +356,7 @@ fn journal_from(k: &AnimusKernel, after: u64) -> Vec<(String, u64, Tick, String,
         .unwrap()
         .events
         .into_iter()
+        .map(|e| e.into_inner())
         .map(|e| (e.event_id, e.sequence, e.tick, e.event_type, e.actor_id, e.payload))
         .collect()
 }
@@ -443,10 +444,10 @@ fn restored_activity_sequence_matches_uninterrupted_and_never_reuses_numeric_ids
         k.start().unwrap();
         k
     };
-    let resign = |mut snap: Value, edit: &dyn Fn(&mut std::collections::BTreeMap<String, Value>)| -> Value {
+    let resign = |mut snap: Value, edit: &dyn Fn(&mut std::collections::BTreeMap<nexus::Text, Value>)| -> Value {
         let mut body = snap.get("body").unwrap().as_map().unwrap().clone();
         edit(&mut body);
-        let body = Value::Map(body);
+        let body = Value::Map(body.into());
         let checksum = json::hash(&body);
         snap = Value::map([("body", body), ("checksum", checksum.as_str().into())]);
         snap
@@ -633,7 +634,7 @@ fn live_registration_with_numeric_ids_matches_restored_counters_and_forbids_reus
             expected_benefit: 50,
             estimated_cost: 0,
             risk: 0,
-            desired_state: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+            desired_state: BTreeMap::from([("job.done".into(), Value::Bool(true))]),
             min_commitment_ticks: 0,
             interruptible: true,
             need_trigger: None,
@@ -643,7 +644,7 @@ fn live_registration_with_numeric_ids_matches_restored_counters_and_forbids_reus
         k.actions.push(AgentActionDef {
             id: "action:work".into(),
             preconditions: BTreeMap::new(),
-            predicted_effects: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+            predicted_effects: BTreeMap::from([("job.done".into(), Value::Bool(true))]),
             cost: 1,
             duration_ticks: 1,
             required_capabilities: BTreeSet::new(),
@@ -766,17 +767,17 @@ fn live_registration_with_numeric_ids_matches_restored_counters_and_forbids_reus
             expected_benefit: 50,
             estimated_cost: 0,
             risk: 0,
-            desired_state: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            desired_state: BTreeMap::from([("gate.safe".into(), Value::Bool(true))]),
             min_commitment_ticks: 0,
             interruptible: true,
             need_trigger: None,
-            eligibility: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
+            eligibility: BTreeMap::from([("gate.threat".into(), Value::Bool(true))]),
             terms: vec![],
         });
         k.actions.push(AgentActionDef {
             id: "action:patrol".into(),
-            preconditions: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
-            predicted_effects: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            preconditions: BTreeMap::from([("gate.threat".into(), Value::Bool(true))]),
+            predicted_effects: BTreeMap::from([("gate.safe".into(), Value::Bool(true))]),
             cost: 1,
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["patrol".to_string()]),
@@ -921,17 +922,17 @@ fn rejected_collective_assignment_nonzero_counters_and_duplicate_intents_preserv
             expected_benefit: 50,
             estimated_cost: 0,
             risk: 0,
-            desired_state: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            desired_state: BTreeMap::from([("gate.safe".into(), Value::Bool(true))]),
             min_commitment_ticks: 0,
             interruptible: true,
             need_trigger: None,
-            eligibility: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
+            eligibility: BTreeMap::from([("gate.threat".into(), Value::Bool(true))]),
             terms: vec![],
         });
         k.actions.push(AgentActionDef {
             id: "action:patrol".into(),
-            preconditions: BTreeMap::from([("gate.threat".to_string(), Value::Bool(true))]),
-            predicted_effects: BTreeMap::from([("gate.safe".to_string(), Value::Bool(true))]),
+            preconditions: BTreeMap::from([("gate.threat".into(), Value::Bool(true))]),
+            predicted_effects: BTreeMap::from([("gate.safe".into(), Value::Bool(true))]),
             cost: 1,
             duration_ticks: 1,
             required_capabilities: BTreeSet::from(["patrol".to_string()]),
@@ -1098,7 +1099,7 @@ fn rejected_collective_assignment_nonzero_counters_and_duplicate_intents_preserv
                 expected_benefit: 50,
                 estimated_cost: 0,
                 risk: 0,
-                desired_state: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+                desired_state: BTreeMap::from([("job.done".into(), Value::Bool(true))]),
                 min_commitment_ticks: 0,
                 interruptible: true,
                 need_trigger: None,
@@ -1108,7 +1109,7 @@ fn rejected_collective_assignment_nonzero_counters_and_duplicate_intents_preserv
             k.actions.push(AgentActionDef {
                 id: "action:work".into(),
                 preconditions: BTreeMap::new(),
-                predicted_effects: BTreeMap::from([("job.done".to_string(), Value::Bool(true))]),
+                predicted_effects: BTreeMap::from([("job.done".into(), Value::Bool(true))]),
                 cost: 1,
                 duration_ticks: 1,
                 required_capabilities: BTreeSet::new(),
@@ -1119,7 +1120,7 @@ fn rejected_collective_assignment_nonzero_counters_and_duplicate_intents_preserv
             k.actions.push(AgentActionDef {
                 id: "action:other".into(),
                 preconditions: BTreeMap::new(),
-                predicted_effects: BTreeMap::from([("other.done".to_string(), Value::Bool(true))]),
+                predicted_effects: BTreeMap::from([("other.done".into(), Value::Bool(true))]),
                 cost: 1,
                 duration_ticks: 1,
                 required_capabilities: BTreeSet::new(),

@@ -170,7 +170,7 @@ pub fn run_reference_scenario(seed: u64) -> Result<Value> {
         intent_id: "intent.trade.1".into(),
         agent_id: "agent:1".into(),
         action_type: "trade_at_market".into(),
-        parameters: Value::Map(BTreeMap::new()),
+        parameters: Value::Map(BTreeMap::new().into()),
         requested_tick: kernel.tick(),
         deadline_tick: Some(kernel.tick() + 20),
         expected_revisions: BTreeMap::new(),

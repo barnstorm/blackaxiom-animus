@@ -540,7 +540,8 @@ fn a_fixture_with_every_persistent_field_set_restores_equivalent() {
         let Some(Value::Map(life)) = m.get_mut("life") else { unreachable!() };
         life.insert("next_assignment_seq".into(), 0.into());
     }
-    top.insert("checksum".into(), json::hash(top.get("body").unwrap()).into());
+    let checksum = json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     let mut c = loaded();
     c.restore_snapshot(&Value::Map(top)).unwrap();
     // The collective definition is content: loaded again, as a package would.
@@ -616,7 +617,7 @@ const ARCHIVED_V1: &str = r#"{
 
 fn archived(text: &str) -> Value {
     let body = json::parse(text).unwrap();
-    Value::Map(BTreeMap::from([("body".into(), body.clone()), ("checksum".into(), json::hash(&body).into())]))
+    Value::Map(BTreeMap::from([("body".into(), body.clone()), ("checksum".into(), json::hash(&body).into())]).into())
 }
 
 #[test]

@@ -230,7 +230,7 @@ fn the_capabilities_an_activity_requires_are_shared_names() {
     let e = p.check_vocabulary(&v).unwrap_err();
     let unresolved = e.details.get("unresolved").and_then(Value::as_list).unwrap();
     assert!(unresolved.iter().any(|u| u.get("kind").and_then(Value::as_str) == Some("capability") && u.get("id").and_then(Value::as_str) == Some("watch") && u.get("at").and_then(Value::as_str) == Some("activities/activity:patrol")), "{unresolved:?}");
-    v.define(Symbol::new(SymbolKind::Capability, "watch", "test:acts", "1.0.0", Value::Map(BTreeMap::new())).unwrap()).unwrap();
+    v.define(Symbol::new(SymbolKind::Capability, "watch", "test:acts", "1.0.0", Value::Map(BTreeMap::new().into())).unwrap()).unwrap();
     p.check_vocabulary(&v).unwrap();
     let _ = Vocabulary::new();
 }

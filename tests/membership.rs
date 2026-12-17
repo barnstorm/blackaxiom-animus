@@ -31,7 +31,7 @@ fn payload_of(fields: Value, visible_to: &Option<BTreeSet<String>>) -> Value {
         Some(recipients) => {
             let mut m = fields.as_map().cloned().unwrap_or_default();
             m.insert("witnesses".into(), Value::List(recipients.iter().map(|r| Value::from(r.as_str())).collect()));
-            Value::Map(m)
+            Value::Map(m.into())
         }
     }
 }
@@ -147,7 +147,7 @@ impl Provider for Guilds {
         assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
         let (events, next_cursor) = {
             let inner = self.0.lock().unwrap();
-            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(), inner.events.len() as u64)
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().map(Into::into).collect(), inner.events.len() as u64)
         };
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
     }
@@ -324,7 +324,7 @@ fn in_the_same_tick_profile_the_projection_is_written_from_the_events_the_compos
         visibility: nexus::provider::PUBLIC_POLICY.into(),
         schema_version: 1,
     };
-    DecisionCollector::observe_events(&mut k, &[ev]).unwrap();
+    DecisionCollector::observe_events(&mut k, &[ev.into()]).unwrap();
     assert_eq!(k.agents["agent:a"].memberships, members(&["inst:guild"]));
 }
 

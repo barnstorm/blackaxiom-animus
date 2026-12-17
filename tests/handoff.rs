@@ -149,8 +149,8 @@ fn working() -> (AnimusKernel, String) {
     });
     let step = |id: &str, pre: &str, post: &str| AgentActionDef {
         id: id.into(),
-        preconditions: animus::GoapState::from([(pre.to_string(), true.into())]),
-        predicted_effects: animus::GoapState::from([(post.to_string(), true.into())]),
+        preconditions: animus::GoapState::from([(pre.into(), true.into())]),
+        predicted_effects: animus::GoapState::from([(post.into(), true.into())]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::from(["work".into()]),
@@ -309,7 +309,7 @@ fn after_a_hand_over_an_outcome_that_names_no_executor_is_refused() {
     let send = |inst: &mut AlInstance, message: &Value| -> i32 {
         let mut m = message.as_map().cloned().unwrap();
         m.insert("type".into(), "outcome".into());
-        let text = nexus::json::encode(&Value::Map(m));
+        let text = nexus::json::encode(&Value::Map(m.into()));
         unsafe { al_receive(inst as *mut AlInstance, AlView { data: text.as_ptr(), len: text.len() }) }
     };
 
@@ -569,7 +569,7 @@ fn int_02_t2_applied_outcomes_remember_canonical_payload_hash_and_refuse_conflic
     let send = |inst: &mut AlInstance, message: &Value| -> i32 {
         let mut m = message.as_map().cloned().unwrap();
         m.insert("type".into(), "outcome".into());
-        let text = nexus::json::encode(&Value::Map(m));
+        let text = nexus::json::encode(&Value::Map(m.into()));
         unsafe { al_receive(inst as *mut AlInstance, AlView { data: text.as_ptr(), len: text.len() }) }
     };
     let good = report(&id2, "done:from");

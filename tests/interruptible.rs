@@ -32,11 +32,11 @@ use std::rc::Rc;
 
 // ------------------------------------------------------------------------------------------------------ content
 
-fn state(key: &str) -> BTreeMap<String, Value> {
+fn state(key: &str) -> BTreeMap<nexus::Text, Value> {
     if key.is_empty() {
         BTreeMap::new()
     } else {
-        BTreeMap::from([(key.to_string(), Value::Bool(true))])
+        BTreeMap::from([(key.into(), Value::Bool(true))])
     }
 }
 

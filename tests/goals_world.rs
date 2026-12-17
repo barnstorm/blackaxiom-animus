@@ -253,7 +253,7 @@ impl Provider for GoalWorld {
         assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
         let (events, next_cursor) = {
             let inner = self.0.lock().unwrap();
-            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(), inner.events.len() as u64)
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().map(Into::into).collect(), inner.events.len() as u64)
         };
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
     }
@@ -316,7 +316,7 @@ fn goal(id: &str, priority: i64) -> GoalDef {
         expected_benefit: 0,
         estimated_cost: 0,
         risk: 0,
-        desired_state: GoapState::from([(format!("{id}.reached"), true.into())]),
+        desired_state: GoapState::from([(format!("{id}.reached").into(), true.into())]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
@@ -328,7 +328,7 @@ fn goal(id: &str, priority: i64) -> GoalDef {
 /// A goal an actor may pursue once it believes `fact`.
 fn goal_when(id: &str, priority: i64, fact: &str) -> GoalDef {
     let mut g = goal(id, priority);
-    g.eligibility = GoapState::from([(fact.to_string(), true.into())]);
+    g.eligibility = GoapState::from([(fact.into(), true.into())]);
     g
 }
 
@@ -343,7 +343,7 @@ fn action(id: &str) -> AgentActionDef {
     AgentActionDef {
         id: id.into(),
         preconditions: GoapState::new(),
-        predicted_effects: GoapState::from([(format!("{id}.reached"), true.into())]),
+        predicted_effects: GoapState::from([(format!("{id}.reached").into(), true.into())]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -706,9 +706,9 @@ fn in_the_same_tick_profile_the_projection_is_written_from_the_delivered_events(
         visibility: PUBLIC_POLICY.into(),
         schema_version: 1,
     };
-    DecisionCollector::observe_events(&mut k, &[ev(1, 1, world::GOAL_SET, "goal:patrol")]).unwrap();
+    DecisionCollector::observe_events(&mut k, &[ev(1, 1, world::GOAL_SET, "goal:patrol").into()]).unwrap();
     assert_eq!((current(&k).as_deref(), k.agents["agent:a"].goal_since_tick), (Some("goal:patrol"), 1));
-    DecisionCollector::observe_events(&mut k, &[ev(2, 2, world::GOAL_COMPLETED, "goal:patrol")]).unwrap();
+    DecisionCollector::observe_events(&mut k, &[ev(2, 2, world::GOAL_COMPLETED, "goal:patrol").into()]).unwrap();
     assert_eq!(current(&k), None);
     assert_eq!(logged(&k, event::GOAL_PROJECTED), vec![("goal:patrol".into(), "SET".into()), ("goal:patrol".into(), "COMPLETED".into())]);
 }

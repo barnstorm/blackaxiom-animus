@@ -390,11 +390,11 @@ pub fn builtin_vocabulary() -> Vocabulary {
     };
     for rule in std::iter::once(PerceptionRule::reference_open()).chain(crate::life::affordance_perception()).chain(crate::world_provider::location_perception()) {
         if let PerceptionSource::Literal(Value::Str(predicate)) = &rule.predicate {
-            let mut definition = std::collections::BTreeMap::from([("sensor".to_string(), perception_to_value(&rule))]);
+            let mut definition = std::collections::BTreeMap::from([("sensor".into(), perception_to_value(&rule))]);
             if let Some((query, field, kind)) = asked(predicate) {
-                definition.extend([("query".to_string(), query.into()), ("field".to_string(), field.into()), ("type".to_string(), kind.into())]);
+                definition.extend([("query".into(), query.into()), ("field".into(), field.into()), ("type".into(), kind.into())]);
             }
-            define(SymbolKind::Predicate, predicate, Value::Map(definition));
+            define(SymbolKind::Predicate, predicate, Value::Map(definition.into()));
         }
     }
     // The estimate of a route to a place, which only a query teaches.
@@ -455,7 +455,7 @@ pub fn reference_world_vocabulary() -> Vocabulary {
         (topology::CONDITIONS, "Environmental conditions"),
         (topology::OPPORTUNITIES, "Resource availability and interaction opportunities"),
     ] {
-        let symbol = Symbol::new(SymbolKind::Capability, name, TOPOLOGY_OWNER, VOCABULARY_VERSION, Value::Map(std::collections::BTreeMap::new()))
+        let symbol = Symbol::new(SymbolKind::Capability, name, TOPOLOGY_OWNER, VOCABULARY_VERSION, Value::Map(std::collections::BTreeMap::new().into()))
             .expect("a topology name is a valid symbol")
             .with_label(label);
         v.define(symbol).expect("each name is defined once");
@@ -480,9 +480,9 @@ impl Uses {
 
     /// A fact key (`subject.predicate`): the predicate is the shared name. The subject is one entity, a
     /// parameter, or the agent itself.
-    fn fact<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>, at: &str) {
+    fn fact<'a, K: AsRef<str> + 'a>(&mut self, keys: impl IntoIterator<Item = &'a K>, at: &str) {
         for key in keys {
-            if let Some((_, predicate)) = split_fact(key) {
+            if let Some((_, predicate)) = split_fact(key.as_ref()) {
                 self.name(SymbolKind::Predicate, predicate, at);
             }
         }

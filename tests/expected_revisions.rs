@@ -111,7 +111,7 @@ impl Provider for Keep {
         let w = self.0.borrow();
         let events: Vec<Event> = w.events.iter().filter(|e| e.sequence > after).take(limit).cloned().collect();
         let next_cursor = events.last().map_or(after.max(0), |e| e.sequence);
-        Ok(EventPage { events, next_cursor, frontier: w.frontier() })
+        Ok(EventPage { events: events.into_iter().map(Into::into).collect(), next_cursor, frontier: w.frontier() })
     }
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
         Ok(self.0.borrow_mut().take(intent))

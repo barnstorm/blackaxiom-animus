@@ -111,7 +111,7 @@ fn protected_subjects_retain_attributes_ownership_and_obligations_across_transit
     let protected = BTreeSet::from(["hero:1".to_string()]);
     let attrs = BTreeMap::from([(
         "hero:1".to_string(),
-        BTreeMap::from([("title".to_string(), Value::from("marshal")), ("rank".to_string(), Value::Int(9))]),
+        BTreeMap::from([("title".into(), Value::from("marshal")), ("rank".into(), Value::Int(9))]),
     )]);
 
     // Even under StatisticalRedistribution, the protected subject keeps exact ownership, attributes, and obligations.
@@ -299,7 +299,7 @@ fn a_protected_subject_keeps_what_is_its_own_over_repeated_contraction_and_expan
         ("villager:2".to_string(), BTreeMap::from([("gold".into(), 8), ("food".into(), 2)]), vec![]),
     ];
     let protected = BTreeSet::from(["hero:1".to_string()]);
-    let attributes = BTreeMap::from([("hero:1".to_string(), BTreeMap::from([("title".to_string(), Value::from("marshal")), ("rank".to_string(), Value::Int(9))]))]);
+    let attributes = BTreeMap::from([("hero:1".to_string(), BTreeMap::from([("title".into(), Value::from("marshal")), ("rank".into(), Value::Int(9))]))]);
     let mut seen = BTreeSet::new();
     for seed in 0..5u64 {
         let cohort = AggregateCohort::contract_with_protected("cohort:mixed", &members, AggregationPolicy::StatisticalRedistribution, protected.clone(), attributes.clone()).unwrap();
@@ -362,7 +362,7 @@ fn an_exact_cohort_is_never_redistributed_and_one_that_cannot_be_reconstructed_d
     };
     let Some(Value::Map(ledger)) = ledger else { panic!("the snapshot holds the cohort ledger") };
     assert!(ledger.remove("retained_allocations").is_some());
-    let damaged = Value::Map(BTreeMap::from([("body".to_string(), body.clone()), ("checksum".to_string(), json::hash(&body).into())]));
+    let damaged = Value::Map(BTreeMap::from([("body".into(), body.clone()), ("checksum".into(), json::hash(&body).into())]).into());
     let mut r = AnimusKernel::new(KernelConfig::new("an10-t4", 7));
     let before = r.state_hash();
     let refused = r.restore_snapshot(&damaged).unwrap_err();
@@ -398,7 +398,7 @@ fn a_fidelity_transition_leaves_one_execution_authority_and_fences_the_one_befor
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        desired_state: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         min_commitment_ticks: 0,
         interruptible: true,
         need_trigger: None,
@@ -408,7 +408,7 @@ fn a_fidelity_transition_leaves_one_execution_authority_and_fences_the_one_befor
     k.actions.push(AgentActionDef {
         id: "scout_ridge".into(),
         preconditions: BTreeMap::new(),
-        predicted_effects: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        predicted_effects: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),

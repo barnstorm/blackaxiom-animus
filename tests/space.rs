@@ -22,11 +22,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 fn q(kind: &str, fields: &[(&str, Value)]) -> Value {
-    let mut m = BTreeMap::from([("kind".to_string(), kind.into())]);
+    let mut m = BTreeMap::from([("kind".into(), kind.into())]);
     for (k, v) in fields {
-        m.insert((*k).to_string(), v.clone());
+        m.insert(k.into(), v.clone());
     }
-    Value::Map(m)
+    Value::Map(m.into())
 }
 
 fn strs(v: Option<&Value>) -> Vec<String> {
@@ -138,7 +138,7 @@ fn a_world_says_which_topology_it_serves_and_the_names_are_shared() {
 /// Places whose ids are whatever the world likes, and routes between them, reached only through `nexus::Provider`.
 #[derive(Default)]
 struct SpaceInner {
-    locations: BTreeMap<String, Value>,
+    locations: BTreeMap<nexus::Text, Value>,
     routes: BTreeMap<(String, String), Value>,
     queries: Vec<Value>,
 }
@@ -180,8 +180,8 @@ impl Provider for Space {
 fn space() -> Space {
     let inner = SpaceInner {
         locations: BTreeMap::from([
-            ("north wing".to_string(), Value::map([("id", "north wing".into()), ("hazards", Value::List(vec!["fire".into()])), ("access", Value::List(vec!["person:a".into()]))])),
-            ("mine shaft:2".to_string(), Value::map([("id", "mine shaft:2".into()), ("within", "hill".into()), ("affordances", Value::List(vec!["dig".into()])), ("capacity", 3.into()), ("hazards", Value::List(vec![]))])),
+            ("north wing".into(), Value::map([("id", "north wing".into()), ("hazards", Value::List(vec!["fire".into()])), ("access", Value::List(vec!["person:a".into()]))])),
+            ("mine shaft:2".into(), Value::map([("id", "mine shaft:2".into()), ("within", "hill".into()), ("affordances", Value::List(vec!["dig".into()])), ("capacity", 3.into()), ("hazards", Value::List(vec![]))])),
         ]),
         routes: BTreeMap::from([(("north wing".to_string(), "mine shaft:2".to_string()), Value::map([("cost", 4.into()), ("duration", 6.into()), ("risk", 120.into()), ("path", Value::List(vec!["north wing".into(), "mine shaft:2".into()])), ("restriction", "forbidden".into())]))]),
         queries: vec![],

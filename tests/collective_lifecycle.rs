@@ -903,7 +903,7 @@ impl nexus::Provider for Authority {
     }
     fn read_events(&self, _scope: &str, after: nexus::Cursor, _through: Option<nexus::Cursor>, _filter: &nexus::EventFilter, _o: &nexus::Observer, limit: usize) -> nexus::Result<nexus::provider::EventPage> {
         let events: Vec<nexus::Event> = self.0.borrow().iter().filter(|e| e.sequence > after).take(limit).cloned().collect();
-        Ok(nexus::provider::EventPage { events, next_cursor: self.0.borrow().len() as u64, frontier: self.get_frontier("world")? })
+        Ok(nexus::provider::EventPage { events: events.into_iter().map(Into::into).collect(), next_cursor: self.0.borrow().len() as u64, frontier: self.get_frontier("world")? })
     }
 }
 

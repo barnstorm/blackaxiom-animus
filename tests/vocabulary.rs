@@ -416,7 +416,7 @@ fn a_missing_declaration_is_reported_at_each_place_it_is_used() {
 fn every_place_a_package_can_name_a_symbol_is_collected() {
     // Each edit puts a name nobody declared in one place of the format; exactly that use must be reported.
     let v = project_vocabulary(None);
-    let fact = |key: &str| -> (String, Value) { (key.to_string(), true.into()) };
+    let fact = |key: &str| -> (nexus::Text, Value) { (key.into(), true.into()) };
     type Edit = Box<dyn Fn(&mut AgentPackage)>;
     let cases: Vec<(&str, SymbolKind, &str, Edit)> = vec![
         ("goals/acquire_food", Predicate, "x_desired", Box::new(move |p| { p.goals[0].desired_state.extend([fact("agent.x_desired")]); })),
@@ -563,7 +563,7 @@ fn the_reference_world_declares_exactly_the_commands_it_accepts_and_the_events_i
     for (i, (command, params)) in commands.iter().enumerate() {
         let declared = names(v.get(Action, command).unwrap_or_else(|| panic!("{command} is not declared")).definition.get("parameters"));
         for key in params.as_map().unwrap().keys() {
-            assert!(declared.contains(key), "{command} was sent {key}, which it does not declare");
+            assert!(declared.iter().any(|d| d == key), "{command} was sent {key}, which it does not declare");
         }
         assert_eq!(w.submit(&format!("c{i}"), command, params).unwrap().status, nexus::Status::Completed, "{command}");
         used.insert(*command);
@@ -584,7 +584,7 @@ fn the_reference_world_declares_exactly_the_commands_it_accepts_and_the_events_i
     let mut emitted = std::collections::BTreeSet::new();
     for e in w.poll_events(0, 100).unwrap() {
         let symbol = v.get(Event, &e.event_type).unwrap_or_else(|| panic!("{} is emitted and not declared", e.event_type));
-        let carried: Vec<String> = e.payload.as_map().unwrap().keys().cloned().collect();
+        let carried: Vec<String> = e.payload.as_map().unwrap().keys().map(|k| k.to_string()).collect();
         let mut declared = names(symbol.definition.get("fields"));
         declared.sort();
         assert_eq!(carried, declared, "the payload of {}", e.event_type);

@@ -32,7 +32,7 @@ fn goal(id: &str, fact: &str) -> GoalDef {
         expected_benefit: 0,
         estimated_cost: 0,
         risk: 0,
-        desired_state: GoapState::from([(fact.to_string(), true.into())]),
+        desired_state: GoapState::from([(fact.into(), true.into())]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
@@ -45,7 +45,7 @@ fn action(id: &str, effect: &str) -> AgentActionDef {
     AgentActionDef {
         id: id.into(),
         preconditions: GoapState::new(),
-        predicted_effects: GoapState::from([(effect.to_string(), true.into())]),
+        predicted_effects: GoapState::from([(effect.into(), true.into())]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -143,7 +143,7 @@ fn decided(k: &AnimusKernel, who: &str) -> Vec<(String, String, Option<String>, 
 fn wide_package() -> AgentPackage {
     let mut pkg = AgentPackage::new("wide", "1", 7);
     let mut build = goal("goal:build", "part:1.made");
-    build.desired_state = (1..=4).map(|i| (format!("part:{i}.made"), true.into())).collect();
+    build.desired_state = (1..=4).map(|i| (format!("part:{i}.made").into(), true.into())).collect();
     pkg.goals = vec![build];
     pkg.actions = (1..=6).map(|i| action(&format!("action:step{i}"), &format!("part:{i}.made"))).collect();
     pkg.agents = vec![agent("agent:a", "builder", &[]), agent("agent:b", "builder", &[]), agent("agent:c", "builder", &[])];
@@ -930,7 +930,7 @@ fn checked_package() -> AgentPackage {
     let mut bar = action("action:bar", "{door}.barred");
     bar.parameters = vec![animus::motivation::ActionParam { name: "door".into(), believed: "door".into(), equals: None, rank_by: None, also: vec![] }];
     let mut guard = action("action:guard", "home.safe");
-    guard.preconditions = GoapState::from([("door:front.barred".to_string(), true.into())]);
+    guard.preconditions = GoapState::from([("door:front.barred".into(), true.into())]);
     pkg.actions = vec![action("action:hunt", "quarry.caught"), guard, climb, bar];
     pkg.agents[0].beliefs = vec![animus::content::InitialBelief { subject: "door:front".into(), predicate: "door".into(), value: true.into(), confidence: 1000 }];
     pkg.agents[1].beliefs = pkg.agents[0].beliefs.clone();

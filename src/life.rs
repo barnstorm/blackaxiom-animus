@@ -92,7 +92,12 @@ impl Default for FidelityPolicy {
 
 impl FidelityPolicy {
     pub fn settings(&self, profile: FidelityProfile) -> ProfileSettings {
-        self.profiles.get(profile.as_str()).cloned().unwrap_or_default()
+        self.declared(profile).cloned().unwrap_or_default()
+    }
+
+    /// What the policy says of a profile, when it says anything.
+    fn declared(&self, profile: FidelityProfile) -> Option<&ProfileSettings> {
+        self.profiles.get(profile.as_str())
     }
 
     pub fn to_value(&self) -> Value {
@@ -101,7 +106,7 @@ impl FidelityPolicy {
             .iter()
             .map(|(id, p)| {
                 (
-                    id.clone(),
+                    id.into(),
                     Value::map([
                         ("decision_interval", p.decision_interval.into()),
                         ("observes", if p.observes == ObservationDetail::All { "all" } else { "addressed" }.into()),
@@ -139,7 +144,7 @@ impl FidelityPolicy {
         for (id, p) in v.get("profiles").and_then(Value::as_map).into_iter().flatten() {
             profile(id)?;
             profiles.insert(
-                id.clone(),
+                id.to_string(),
                 ProfileSettings {
                     decision_interval: int(p, "decision_interval", 1),
                     observes: match p.get("observes").and_then(Value::as_str) {
@@ -443,7 +448,7 @@ impl AnimusKernel {
         let demand = self.observation_demand.get(agent_id).copied().unwrap_or(0);
         let significance = agent.current_goal.as_ref().and_then(|g| self.goals.iter().find(|d| &d.id == g)).map_or(0, |g| g.priority_class);
         let room = |profile: FidelityProfile, held: &mut BTreeMap<String, usize>| {
-            let max = policy.settings(profile).max_agents;
+            let max = policy.declared(profile).map_or(0, |s| s.max_agents);
             let n = held.entry(profile.as_str().to_string()).or_insert(0);
             if max == 0 || *n < max {
                 *n += 1;
@@ -510,14 +515,14 @@ impl AnimusKernel {
     /// Whether an agent at its present profile is told about an event that was not addressed to it.
     pub(crate) fn hears_broadcasts(&self, agent_id: &str) -> bool {
         match (&self.fidelity_policy, self.agents.get(agent_id)) {
-            (Some(p), Some(a)) => p.settings(a.fidelity).observes == ObservationDetail::All,
+            (Some(p), Some(a)) => p.declared(a.fidelity).map_or(true, |s| s.observes == ObservationDetail::All),
             _ => true,
         }
     }
 
     pub(crate) fn decision_interval(&self, agent_id: &str) -> Tick {
         match (&self.fidelity_policy, self.agents.get(agent_id)) {
-            (Some(p), Some(a)) => p.settings(a.fidelity).decision_interval.max(1),
+            (Some(p), Some(a)) => p.declared(a.fidelity).map_or(1, |s| s.decision_interval.max(1)),
             _ => 1,
         }
     }
@@ -769,10 +774,10 @@ impl AnimusKernel {
             return Value::Null;
         }
         Value::map([
-            ("demand", Value::Map(self.observation_demand.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("demand", Value::Map(self.observation_demand.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())),
             (
                 "requests",
-                Value::Map(self.fidelity_requests.iter().map(|(k, (p, e))| (k.clone(), Value::map([("profile", p.as_str().into()), ("executor", e.as_str().into())]))).collect()),
+                Value::Map(self.fidelity_requests.iter().map(|(k, (p, e))| (k.into(), Value::map([("profile", p.as_str().into()), ("executor", e.as_str().into())]))).collect()),
             ),
             ("released", Value::List(self.fidelity_released.iter().map(|a| a.as_str().into()).collect())),
             ("assignments", self.assignments_value()),
@@ -787,13 +792,13 @@ impl AnimusKernel {
     /// The part of a snapshot this module owns, read and not yet applied (the kernel's `Restored` reads all of a
     /// snapshot before any of it replaces its state).
     pub(crate) fn parse_life(v: &Value) -> ParsedLife {
-        let observation_demand = v.get("demand").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default();
+        let observation_demand = v.get("demand").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.into(), i))).collect()).unwrap_or_default();
         let fidelity_requests = v
             .get("requests")
             .and_then(Value::as_map)
             .map(|m| {
                 m.iter()
-                    .filter_map(|(k, r)| Some((k.clone(), (FidelityProfile::parse(r.get("profile")?.as_str()?)?, r.get("executor")?.as_str()?.to_string()))))
+                    .filter_map(|(k, r)| Some((k.into(), (FidelityProfile::parse(r.get("profile")?.as_str()?)?, r.get("executor")?.as_str()?.to_string()))))
                     .collect()
             })
             .unwrap_or_default();

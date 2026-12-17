@@ -30,7 +30,7 @@ fn kernel() -> AnimusKernel {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: GoapState::from([("agent.marched".to_string(), true.into())]),
+        desired_state: GoapState::from([("agent.marched".into(), true.into())]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
@@ -39,8 +39,8 @@ fn kernel() -> AnimusKernel {
     });
     k.actions.push(AgentActionDef {
         id: "action:march".into(),
-        preconditions: [("{target}.ordered_to".to_string(), true.into())].into(),
-        predicted_effects: GoapState::from([("agent.marched".to_string(), true.into())]),
+        preconditions: [("{target}.ordered_to".into(), true.into())].into(),
+        predicted_effects: GoapState::from([("agent.marched".into(), true.into())]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -187,7 +187,8 @@ fn a_snapshot_written_before_the_transaction_was_saved_still_loads_and_an_unknow
         let Value::Map(body) = top.get_mut("body").unwrap() else { unreachable!() };
         body.remove("provisional_tx");
     }
-    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let checksum = nexus::json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     let mut old = kernel();
     old.restore_snapshot(&Value::Map(top)).unwrap();
     assert!(old.provisional_tx.is_empty(), "a snapshot from before has no transaction, and loads");
@@ -202,7 +203,8 @@ fn a_snapshot_written_before_the_transaction_was_saved_still_loads_and_an_unknow
         let Value::Map(intent) = intents.get_mut("intent.1").unwrap() else { unreachable!() };
         intent.insert("status".into(), "forgotten".into());
     }
-    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let checksum = nexus::json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     let mut refused = kernel();
     assert_eq!(refused.restore_snapshot(&Value::Map(top)).unwrap_err().code, ErrorCode::InvalidSchema);
 }
@@ -230,7 +232,8 @@ fn a_snapshot_from_before_leases_were_nexus_leases_restores_each_lease_and_its_f
         assert!(fidelity.get("leases").and_then(Value::as_list).is_some(), "the kernel writes the leases as a list");
         fidelity.insert("leases".into(), written_before.clone());
     }
-    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let checksum = nexus::json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     let mut restored = kernel();
     restored.restore_snapshot(&Value::Map(top)).unwrap();
 
@@ -327,7 +330,8 @@ fn damaged(snapshot: &Value, damage: impl FnOnce(&mut Value)) -> Value {
         let Some(body) = top.get_mut("body") else { unreachable!() };
         damage(body);
     }
-    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let checksum = nexus::json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     Value::Map(top)
 }
 

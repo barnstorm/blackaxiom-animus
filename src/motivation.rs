@@ -262,7 +262,7 @@ impl GoalDef {
                 raw = raw.checked_add(*val).ok_or_else(|| ov(label))?;
             }
         }
-        let mut keys: Vec<&str> = self.eligibility.keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = self.eligibility.keys().map(|k| k.as_str()).collect();
         keys.extend(self.terms.iter().filter_map(|t| match &t.input {
             UtilityInput::Belief(k) => Some(k.as_str()),
             _ => None,
@@ -291,7 +291,7 @@ impl GoalDef {
             terms.push((t.input.label(), c));
         }
         let raw = terms.iter().filter_map(|(_, c)| *c).fold(0i64, |a, c| a.saturating_add(c));
-        let mut keys: Vec<&str> = self.eligibility.keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = self.eligibility.keys().map(|k| k.as_str()).collect();
         keys.extend(self.terms.iter().filter_map(|t| match &t.input {
             UtilityInput::Belief(k) => Some(k.as_str()),
             _ => None,
@@ -465,10 +465,10 @@ impl AgentActionDef {
     /// As [`ground_at`](Self::ground_at), each with its place in that order, without those that need what `facts` say
     /// is not so and no action can make so: no search would ever take one.
     fn ground_usable(&self, beliefs: &BeliefStore, location: Option<&str>, facts: &SettledFacts) -> (Vec<(usize, GoapAction)>, bool) {
-        let (bindings, truncated) = if self.parameters.is_empty() { (vec![Vec::new()], false) } else { self.bindings(beliefs, location) };
+        let (bindings, truncated) = if self.parameters.is_empty() { (Bindings::none(), false) } else { self.bindings(beliefs, location) };
         // An action of negative cost is left for the search to refuse.
         let ruled_out = |fact: &str, wanted: &Value| self.cost >= 0 && facts.rule_out(fact, wanted);
-        let usable = |(i, targets): (usize, &Vec<&str>)| {
+        let usable = |(i, targets): (usize, &[&str])| {
             let preconditions = self.filled(&self.preconditions, targets);
             (!preconditions.iter().any(|(fact, wanted)| ruled_out(fact, wanted)))
                 .then(|| (i, GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions, effects: self.filled(&self.predicted_effects, targets) }))
@@ -490,9 +490,9 @@ impl AgentActionDef {
     }
 
     /// The bindings of the action's parameters that the beliefs hold, in the order `ground_at` gives them.
-    fn bindings<'a>(&self, beliefs: &'a BeliefStore, location: Option<&str>) -> (Vec<Vec<&'a str>>, bool) {
+    fn bindings<'a>(&self, beliefs: &'a BeliefStore, location: Option<&str>) -> (Bindings<'a>, bool) {
         let mut truncated = false;
-        let mut bindings: Vec<Vec<&str>> = vec![Vec::new()];
+        let mut bindings = Bindings::none();
         for p in &self.parameters {
             let mut candidates = beliefs.subjects_with(&p.believed, p.equals.as_ref());
             candidates.retain(|c| {
@@ -509,17 +509,17 @@ impl AgentActionDef {
                 // Stable: equal ranks keep canonical order.
                 candidates.sort_by_cached_key(|c| std::cmp::Reverse(rank(c)));
             }
-            let mut next = Vec::new();
-            'outer: for b in &bindings {
+            let width = bindings.width + 1;
+            let mut next = Bindings { targets: Vec::with_capacity(width * (bindings.count * candidates.len()).min(MAX_GROUNDINGS_PER_ACTION)), width, count: 0 };
+            'outer: for b in bindings.iter() {
                 for c in &candidates {
-                    if next.len() >= MAX_GROUNDINGS_PER_ACTION {
+                    if next.count >= MAX_GROUNDINGS_PER_ACTION {
                         truncated = true;
                         break 'outer;
                     }
-                    let mut nb = Vec::with_capacity(self.parameters.len());
-                    nb.extend_from_slice(b);
-                    nb.push(*c);
-                    next.push(nb);
+                    next.targets.extend_from_slice(b);
+                    next.targets.push(*c);
+                    next.count += 1;
                 }
             }
             bindings = next;
@@ -546,8 +546,13 @@ impl AgentActionDef {
 
     /// Facts with each `{parameter}` in them replaced by its target.
     fn filled(&self, facts: &GoapState, targets: &[&str]) -> GoapState {
-        let fill = |text: &str| -> String {
-            let mut out = text.to_string();
+        let mut out = String::new();
+        let mut fill = |text: &nexus::Text| -> nexus::Text {
+            if !text.contains('{') {
+                return text.clone();
+            }
+            out.clear();
+            out.push_str(text);
             for (p, target) in self.parameters.iter().zip(targets) {
                 // Each `{name}` in turn, and nothing inside what took its place.
                 let mut from = 0;
@@ -559,9 +564,27 @@ impl AgentActionDef {
                     }
                 }
             }
-            out
+            out.as_str().into()
         };
         facts.iter().map(|(k, v)| (fill(k), match v { Value::Str(x) => Value::Str(fill(x)), other => other.clone() })).collect()
+    }
+}
+
+/// What an action's first parameters may be bound to: `count` bindings side by side, of `width` targets each.
+struct Bindings<'a> {
+    targets: Vec<&'a str>,
+    width: usize,
+    count: usize,
+}
+
+impl<'a> Bindings<'a> {
+    /// The one binding of no parameters.
+    fn none() -> Self {
+        Bindings { targets: Vec::new(), width: 0, count: 1 }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[&'a str]> {
+        (0..self.count).map(|i| &self.targets[i * self.width..(i + 1) * self.width])
     }
 }
 
@@ -584,12 +607,17 @@ impl SettledFacts<'_> {
     }
 }
 
+/// The action definition id of a grounded planning action id.
+pub(crate) fn grounded_action(step: &str) -> &str {
+    step.split_once('?').map_or(step, |(id, _)| id)
+}
+
 /// Splits a grounded planning action id into the action definition id and its parameter map.
 pub fn split_grounded(step: &str) -> (String, Value) {
     match step.split_once('?') {
-        None => (step.to_string(), Value::Map(BTreeMap::new())),
+        None => (step.to_string(), Value::Map(BTreeMap::new().into())),
         Some((id, q)) => {
-            let params = q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), Value::from(v))).collect();
+            let params = q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.into(), Value::from(v))).collect();
             (id.to_string(), Value::Map(params))
         }
     }
@@ -794,9 +822,9 @@ pub(crate) fn check_steps(
 ) -> std::result::Result<Vec<GoapAction>, &'static str> {
     // The steps so far, whose effects stand over what was believed at first: the latest to say a fact has the last word.
     let mut taken: Vec<GoapAction> = Vec::with_capacity(steps.len());
-    let holds = |taken: &[GoapAction], (k, v): (&String, &Value)| taken.iter().rev().find_map(|g| g.effects.get(k)).or_else(|| state.get(k)) == Some(v);
+    let holds = |taken: &[GoapAction], (k, v): (&nexus::Text, &Value)| taken.iter().rev().find_map(|g| g.effects.get(k.as_str())).or_else(|| state.get(k.as_str())) == Some(v);
     for step in steps {
-        let (action_id, _) = split_grounded(step);
+        let action_id = grounded_action(step);
         let Some(def) = actions.iter().find(|a| a.id == action_id) else { return Err("UNKNOWN_ACTION") };
         if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
             return Err("MISSING_CAPABILITY");
@@ -865,7 +893,7 @@ pub fn plan_for_agent_counted(
     let initial = believed_state(agent, beliefs);
     let able: Vec<&AgentActionDef> = actions.iter().filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c))).collect();
     let mut eligible_actions: Vec<GoapAction> = Vec::new();
-    let facts = SettledFacts { believed: &initial, produced: able.iter().flat_map(|a| a.predicted_effects.keys().map(String::as_str)).collect() };
+    let facts = SettledFacts { believed: &initial, produced: able.iter().flat_map(|a| a.predicted_effects.keys().map(|k| k.as_str())).collect() };
     for a in able {
         let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
         let (grounded, truncated) = a.ground_usable(beliefs, agent.location.as_deref(), &facts);
@@ -885,7 +913,7 @@ pub fn plan_for_agent_counted(
     let result = match outcome {
         GoapOutcome::Solved { plan, cost, .. } => {
             let cost = cost / RANK_SCALE;
-            let deps = plan.iter().filter_map(|step| search.action(step)).flat_map(|g| g.preconditions.keys().cloned()).collect();
+            let deps = plan.iter().filter_map(|step| search.action(step)).flat_map(|g| g.preconditions.keys().map(|k| k.to_string())).collect();
             Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true })
         }
         other => Err(other),
@@ -957,7 +985,7 @@ pub fn suffix_entry_preconditions(
         if excluded.contains(step) {
             return None;
         }
-        let (action_id, _) = split_grounded(step);
+        let action_id = grounded_action(step);
         let def = actions.iter().find(|a| a.id == action_id)?;
         if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
             return None;
@@ -994,7 +1022,7 @@ pub fn plan_duration(steps: &[String], actions: &[AgentActionDef]) -> Tick {
     steps
         .iter()
         .map(|s| {
-            let (id, _) = split_grounded(s);
+            let id = grounded_action(s);
             actions.iter().find(|a| a.id == id).map_or(0, |a| a.duration_ticks.max(0))
         })
         .fold(0i64, |acc, d| acc.saturating_add(d))
@@ -1107,7 +1135,7 @@ pub fn plan_for_agent_temporal(
             let mut deps = BTreeSet::new();
             for step in &plan {
                 if let Some(g) = eligible_actions.iter().find(|a| &a.id == step) {
-                    deps.extend(g.preconditions.keys().cloned());
+                    deps.extend(g.preconditions.keys().map(|k| k.to_string()));
                 }
             }
             Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true })

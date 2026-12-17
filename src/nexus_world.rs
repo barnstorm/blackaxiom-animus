@@ -112,7 +112,7 @@ impl WorldProvider for NexusWorld {
     /// as failed.
     fn poll_page(&self, after_cursor: u64, limit: usize) -> Result<(Vec<nexus::Event>, Option<u64>)> {
         let page = self.borrowed().read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, limit)?;
-        Ok((page.events, Some(page.next_cursor)))
+        Ok((page.events.into_iter().map(nexus::Shared::into_inner).collect(), Some(page.next_cursor)))
     }
 
     /// The world journal's frontier: its cursor and the revision of the world there (NEXUS §8 `get_frontier`).

@@ -33,7 +33,7 @@ fn payload_of(fields: Value, visible_to: &Option<BTreeSet<String>>) -> Value {
         Some(recipients) => {
             let mut m = fields.as_map().cloned().unwrap_or_default();
             m.insert("witnesses".into(), Value::List(recipients.iter().map(|r| Value::from(r.as_str())).collect()));
-            Value::Map(m)
+            Value::Map(m.into())
         }
     }
 }
@@ -193,7 +193,7 @@ impl Provider for Dealings {
         assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
         let (events, next_cursor) = {
             let inner = self.0.lock().unwrap();
-            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(), inner.events.len() as u64)
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().map(Into::into).collect(), inner.events.len() as u64)
         };
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
     }
@@ -253,7 +253,8 @@ fn a_snapshot_written_before_memory_was_saved_still_loads() {
             m.remove("episodes");
         }
     }
-    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let checksum = nexus::json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     let mut old = AnimusKernel::new(KernelConfig::new("memory", 1));
     old.restore_snapshot(&Value::Map(top)).unwrap();
     assert_eq!(old.beliefs["agent:a"].episodes.len(), 0, "a snapshot from before has no memory, and loads");

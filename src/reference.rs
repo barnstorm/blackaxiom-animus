@@ -7,6 +7,7 @@
 use nexus::message::{req_int};
 use nexus::{ErrorCode, NexusError, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 fn bad(message: impl Into<String>) -> NexusError {
     NexusError::new(ErrorCode::InvalidSchema, message)
@@ -99,7 +100,7 @@ impl UtilityEvaluator {
 // Reference GOAP planning
 // ==============================================================================
 
-pub type GoapState = BTreeMap<String, Value>;
+pub type GoapState = BTreeMap<nexus::Text, Value>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoapAction {
@@ -170,8 +171,8 @@ pub struct GoapSearch {
     steps: Vec<Step>,
     goal: Vec<(usize, u32)>,
     /// Priority queue: (f_cost, g_cost, path, state)
-    open: BTreeSet<(i64, i64, Vec<u32>, Vec<u32>)>,
-    best_g: BTreeMap<Vec<u32>, i64>,
+    open: BTreeSet<(i64, i64, Vec<u32>, Arc<[u32]>)>,
+    best_g: BTreeMap<Arc<[u32]>, i64>,
     pub expansions: u64,
     finished: Option<GoapOutcome>,
 }
@@ -207,6 +208,7 @@ impl GoapSearch {
                 start[*place] = *values.entry(value).or_insert(next);
             }
         }
+        let start: Arc<[u32]> = start.into();
         let open = BTreeSet::from([(0, 0, Vec::new(), start.clone())]);
         let best_g = BTreeMap::from([(start, 0)]);
         Ok(GoapSearch { goal: in_numbers, steps, actions, open, best_g, expansions: 0, finished: None })
@@ -240,6 +242,7 @@ impl GoapSearch {
         }
         let holds = |facts: &[(usize, u32)], state: &[u32]| facts.iter().all(|(place, value)| state[*place] == *value);
         let mut used = 0u64;
+        let mut next: Vec<u32> = Vec::new();
         while used < slice_expansions {
             let Some((_, g, path, state)) = self.open.pop_first() else {
                 let res = GoapOutcome::ProvenInfeasible { expansions: self.expansions };
@@ -261,14 +264,17 @@ impl GoapSearch {
                 if !holds(&step.needs, &state) {
                     continue;
                 }
-                let mut next = state.clone();
+                next.clear();
+                next.extend_from_slice(&state);
                 for (place, value) in &step.makes {
                     next[*place] = *value;
                 }
                 let ng = plus(g, &self.actions[i])?;
-                if self.best_g.get(&next).map_or(true, |&bg| ng < bg) {
+                if self.best_g.get(&next[..]).map_or(true, |&bg| ng < bg) {
+                    let next: Arc<[u32]> = Arc::from(&next[..]);
                     self.best_g.insert(next.clone(), ng);
-                    let mut np = path.clone();
+                    let mut np = Vec::with_capacity(path.len() + 1);
+                    np.extend_from_slice(&path);
                     np.push(i as u32);
                     self.open.insert((ng, ng, np, next));
                 }

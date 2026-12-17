@@ -24,7 +24,7 @@ struct Inner {
     facts: Vec<Fact>,
     snapshot_cursor: u64,
     /// What the feed answers to a query, by the query's `kind`.
-    answers: BTreeMap<String, Value>,
+    answers: BTreeMap<nexus::Text, Value>,
 }
 
 impl Feed {
@@ -34,7 +34,7 @@ impl Feed {
             Some(ref names) => {
                 let mut fields = payload.as_map().cloned().unwrap_or_default();
                 fields.insert("witnesses".into(), Value::List(names.iter().map(|n| Value::from(*n)).collect()));
-                Value::Map(fields)
+                Value::Map(fields.into())
             }
             None => payload,
         };
@@ -234,7 +234,7 @@ fn one_event_to_more_agents_than_the_queue_holds_loses_nothing() {
     }
     k.perception_rules = vec![news_rule()];
     k.start().unwrap();
-    DecisionCollector::observe_events(&mut k, &[news_event(7)]).unwrap();
+    DecisionCollector::observe_events(&mut k, &[news_event(7).into()]).unwrap();
     assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
     assert_eq!(k.deferred_observations(), 2, "what did not fit waits as carried work");
     assert_eq!(k.inspect().deferred_observations, 2);
@@ -568,11 +568,11 @@ fn carried_events_stop_at_their_limit_and_nothing_is_lost() {
     k.perception_rules = vec![news_rule()];
     k.start().unwrap();
     let page: Vec<Event> = (1..=10).map(news_event).collect();
-    DecisionCollector::observe_events(&mut k, &page).unwrap();
+    DecisionCollector::observe_events(&mut k, &page.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
     assert_eq!(k.deferred_events(), 2, "three taken, one perceived");
-    DecisionCollector::observe_events(&mut k, &page).unwrap();
+    DecisionCollector::observe_events(&mut k, &page.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
     assert_eq!(k.deferred_events(), 3, "one more, to the limit");
-    DecisionCollector::observe_events(&mut k, &page).unwrap();
+    DecisionCollector::observe_events(&mut k, &page.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
     assert_eq!(k.deferred_events(), 3, "none past it");
     assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("nexus")).and_then(Value::as_int), Some(4), "the cursor stays at the last event taken");
     assert_eq!(k.filter_events(Some("edict:world"), Some(event::OBSERVATION_BACKLOG)).len(), 1, "the refusal is reported");
@@ -593,7 +593,7 @@ impl Provider for BusyWorld {
     }
     fn read_events(&self, _scope: &str, after: nexus::Cursor, _through: Option<nexus::Cursor>, _f: &nexus::EventFilter, _o: &Observer, limit: usize) -> Result<EventPage> {
         let last = self.0.min(after + limit as u64);
-        Ok(EventPage { events: (after + 1..=last).map(news_event).collect(), next_cursor: last, frontier: self.get_frontier("w")? })
+        Ok(EventPage { events: (after + 1..=last).map(news_event).map(Into::into).collect(), next_cursor: last, frontier: self.get_frontier("w")? })
     }
 }
 
@@ -757,7 +757,7 @@ fn unrelated_subjects_decide_and_dispatch_while_a_provider_fails() {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: BTreeMap::from([("agent:a.rested".to_string(), Value::Bool(true))]),
+        desired_state: BTreeMap::from([("agent:a.rested".into(), Value::Bool(true))]),
         min_commitment_ticks: 0,
         interruptible: true,
         need_trigger: None,
@@ -767,7 +767,7 @@ fn unrelated_subjects_decide_and_dispatch_while_a_provider_fails() {
     k.actions.push(AgentActionDef {
         id: "action:rest".into(),
         preconditions: BTreeMap::new(),
-        predicted_effects: BTreeMap::from([("agent:a.rested".to_string(), Value::Bool(true))]),
+        predicted_effects: BTreeMap::from([("agent:a.rested".into(), Value::Bool(true))]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -797,7 +797,7 @@ struct GapFeedInner {
     events: Vec<Event>,
     facts: Vec<Fact>,
     snapshot_cursor: u64,
-    answers: BTreeMap<String, Value>,
+    answers: BTreeMap<nexus::Text, Value>,
     history_gap: bool,
 }
 
@@ -810,7 +810,7 @@ impl GapFeed {
             Some(ref names) => {
                 let mut fields = payload.as_map().cloned().unwrap_or_default();
                 fields.insert("witnesses".into(), Value::List(names.iter().map(|n| Value::from(*n)).collect()));
-                Value::Map(fields)
+                Value::Map(fields.into())
             }
             None => payload,
         };
@@ -1431,7 +1431,7 @@ fn resynchronize_reconciles_pending_pre_gap_and_query_observations() {
         visibility: WITNESSED.into(),
         schema_version: 1,
     };
-    DecisionCollector::observe_events(&mut knx, &[ev]).unwrap();
+    DecisionCollector::observe_events(&mut knx, &[ev.into()]).unwrap();
     assert_eq!(held(&knx, "agent:a", "lantern.open"), Value::Unknown, "queued, not drained yet");
     knx.plans.insert("agent:a".into(), plan_on("lantern.open"));
     let inx = submit_waiting(&mut knx, "intent.nx.pending", "agent:a", "lantern.open");
@@ -1603,7 +1603,7 @@ fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_vi
     // (a) Direct `DecisionCollector::resynchronize` path (both live and restored twins).
     {
         let mut k = make_contract_kernel("gap-nx-direct");
-        DecisionCollector::observe_events(&mut k, &pre_gap_batch()).unwrap();
+        DecisionCollector::observe_events(&mut k, &pre_gap_batch().iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
         assert_eq!(k.deferred_events(), 4, "ev1 fills queue; ev2..ev5 carried in deferred_events");
         assert_eq!(held(&k, "agent:a", "lantern.open"), Value::Unknown);
 
@@ -1697,17 +1697,17 @@ fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_vi
             expected_benefit: 50,
             estimated_cost: 0,
             risk: 0,
-            desired_state: BTreeMap::from([("lantern.relighted".to_string(), Value::Bool(true))]),
+            desired_state: BTreeMap::from([("lantern.relighted".into(), Value::Bool(true))]),
             min_commitment_ticks: 0,
             interruptible: true,
             need_trigger: None,
-            eligibility: BTreeMap::from([("lantern.open".to_string(), Value::Bool(false))]),
+            eligibility: BTreeMap::from([("lantern.open".into(), Value::Bool(false))]),
             terms: vec![],
         });
         k.actions.push(AgentActionDef {
             id: "action:relight".into(),
-            preconditions: BTreeMap::from([("lantern.open".to_string(), Value::Bool(false))]),
-            predicted_effects: BTreeMap::from([("lantern.relighted".to_string(), Value::Bool(true))]),
+            preconditions: BTreeMap::from([("lantern.open".into(), Value::Bool(false))]),
+            predicted_effects: BTreeMap::from([("lantern.relighted".into(), Value::Bool(true))]),
             cost: 1,
             duration_ticks: 1,
             required_capabilities: BTreeSet::new(),
@@ -1715,7 +1715,7 @@ fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_vi
             interruptible: true,
             parameters: vec![],
         });
-        DecisionCollector::observe_events(&mut k, &pre_gap_batch()).unwrap();
+        DecisionCollector::observe_events(&mut k, &pre_gap_batch().iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
         assert_eq!(k.deferred_events(), 4);
         k.plans.insert("agent:a".into(), plan_on("lantern.open"));
         submit_waiting(&mut k, "intent.nx.col", "agent:a");

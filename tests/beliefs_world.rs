@@ -157,7 +157,7 @@ impl BeliefWorld {
             };
             let mut payload = record.to_value().as_map().cloned().unwrap_or_default();
             payload.insert("confidence".into(), new.into());
-            self.push_event(world::BELIEF_UPDATED, vec![&record.holder, &record.subject], Value::Map(payload), &world::belief_policy(&record.holder));
+            self.push_event(world::BELIEF_UPDATED, vec![&record.holder, &record.subject], Value::Map(payload.into()), &world::belief_policy(&record.holder));
         }
     }
 
@@ -223,7 +223,7 @@ impl Provider for BeliefWorld {
         assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
         let (events, next_cursor) = {
             let inner = self.0.lock().unwrap();
-            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(), inner.events.len() as u64)
+            (inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| event_readable(e, o) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().map(Into::into).collect(), inner.events.len() as u64)
         };
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.frontier() })
     }
@@ -360,11 +360,11 @@ fn observer_policies_are_granted_by_the_host_and_saved_with_the_agent() {
 
     // `agent.create` takes an optional `observer_policies` list, through the contract and through the C ABI.
     let create = |operation_id: &str, agent_id: &str, policies: Option<Vec<&str>>| {
-        let mut parameters = BTreeMap::from([("agent_id".to_string(), agent_id.into()), ("archetype".to_string(), "trader".into())]);
+        let mut parameters = BTreeMap::from([("agent_id".into(), agent_id.into()), ("archetype".into(), "trader".into())]);
         if let Some(p) = policies {
-            parameters.insert("observer_policies".to_string(), Value::List(p.into_iter().map(Value::from).collect()));
+            parameters.insert("observer_policies".into(), Value::List(p.into_iter().map(Value::from).collect()));
         }
-        Intent { operation_id: operation_id.into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::Map(parameters) }
+        Intent { operation_id: operation_id.into(), issuer_id: "host".into(), actor_ref: None, action_type: "agent.create".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::Map(parameters.into()) }
     };
     assert_eq!(Provider::submit(&mut k, &create("op:create", "agent:n", Some(vec!["guild:inner"]))).unwrap().status, Status::Completed);
     assert_eq!(k.agents["agent:n"].observer_policies, BTreeSet::from(["guild:inner".to_string()]));
@@ -403,7 +403,8 @@ fn observer_policies_are_granted_by_the_host_and_saved_with_the_agent() {
             a.remove("observer_policies");
         }
     }
-    top.insert("checksum".into(), nexus::json::hash(top.get("body").unwrap()).into());
+    let checksum = nexus::json::hash(top.get("body").unwrap());
+    top.insert("checksum".into(), checksum.into());
     let mut old = AnimusKernel::new(KernelConfig::new("policies", 1));
     old.restore_snapshot(&Value::Map(top)).unwrap();
     for id in ["agent:a", "agent:n"] {
@@ -692,7 +693,7 @@ fn in_the_same_tick_profile_the_projection_is_written_from_the_delivered_events(
         visibility: world::belief_policy("person:a"),
         schema_version: 1,
     };
-    DecisionCollector::observe_events(&mut k, &[ev]).unwrap();
+    DecisionCollector::observe_events(&mut k, &[ev.into()]).unwrap();
     assert_eq!(held(&k, "market:1", "stock").confidence, 650);
     // The payload of EDICT today carries no sources: the actor keeps what it had, and the rest is the world's.
     assert!(held(&k, "market:1", "stock").sources.is_empty());

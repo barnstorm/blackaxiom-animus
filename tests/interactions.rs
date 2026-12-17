@@ -135,14 +135,14 @@ fn a_capability_the_world_revokes_after_planning_stops_the_step_that_needs_it() 
         action("action:sell", GoapState::from([("goods.fetched".into(), true.into())]), GoapState::from([("goods.sold".into(), true.into())]), &["trade"], vec![]),
     ];
     k.goals = vec![goal("goal:sell", GoapState::from([("goods.sold".into(), true.into())]))];
-    DecisionCollector::observe_events(&mut k, &[grant_event(1, world::AUTHORITY_GRANTED, &["person:a"], "trade")]).unwrap();
+    DecisionCollector::observe_events(&mut k, &[grant_event(1, world::AUTHORITY_GRANTED, &["person:a"], "trade").into()]).unwrap();
     assert!(k.agents["agent:a"].capabilities.contains("trade"));
     k.start().unwrap();
     k.step(1, 10).unwrap();
     assert_eq!(k.plans["agent:a"].steps, vec!["action:fetch", "action:sell"]);
     assert_eq!(k.take_dispatched().iter().map(|i| i.action_type.clone()).collect::<Vec<_>>(), vec!["action:fetch"]);
     settle(&mut k, 1);
-    DecisionCollector::observe_events(&mut k, &[grant_event(2, world::AUTHORITY_REVOKED, &["grant:1", "person:a"], "trade")]).unwrap();
+    DecisionCollector::observe_events(&mut k, &[grant_event(2, world::AUTHORITY_REVOKED, &["grant:1", "person:a"], "trade").into()]).unwrap();
     assert!(!k.agents["agent:a"].capabilities.contains("trade"), "the world ended the grant");
     for t in 2..5 {
         k.step(t, 10).unwrap();

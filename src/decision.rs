@@ -100,7 +100,7 @@ impl GoalCandidate {
             ("goal_id", self.goal_id.as_str().into()),
             ("utility", self.utility.into()),
             ("eligible", self.eligible.into()),
-            ("terms", Value::Map(self.terms.iter().map(|(k, v)| (k.clone(), v.map_or(Value::Null, Value::from))).collect())),
+            ("terms", Value::Map(self.terms.iter().map(|(k, v)| (k.into(), v.map_or(Value::Null, Value::from))).collect())),
             ("beliefs", Value::List(self.beliefs.clone())),
             ("memory", Value::List(self.memory.clone())),
         ])
@@ -140,7 +140,7 @@ impl DecisionRequest {
 
     /// The request as data any host can read, with no kernel types.
     pub fn to_value(&self) -> Value {
-        let relationships = |r: &RelationshipSummaries| Value::Map(r.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+        let relationships = |r: &RelationshipSummaries| Value::Map(r.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect());
         match self {
             DecisionRequest::SelectGoal { agent_id, tick, current_goal, candidates, relationships: summaries } => Value::map([
                 ("kind", "select_goal".into()),
@@ -237,7 +237,7 @@ impl GoalRequest {
             ("budget", (self.budget as i64).into()),
             ("current_goal", self.current_goal.as_deref().map_or(Value::Null, Value::from)),
             ("candidates", Value::List(self.candidates.iter().map(GoalCandidate::to_value).collect())),
-            ("relationships", Value::Map(self.relationships.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("relationships", Value::Map(self.relationships.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())),
             ("beliefs", self.beliefs.to_value()),
         ])
     }
@@ -284,7 +284,7 @@ impl PlanRequest {
         if let Some(t) = self.temporal {
             m.insert("temporal".into(), t.to_value());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// The input revision, as [`GoalRequest::revision`] gives it.

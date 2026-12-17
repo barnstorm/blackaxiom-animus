@@ -32,8 +32,8 @@ fn kernel() -> AnimusKernel {
     });
     let step = |id: &str, pre: &str, post: &str| AgentActionDef {
         id: id.into(),
-        preconditions: GoapState::from([(pre.to_string(), true.into())]),
-        predicted_effects: GoapState::from([(post.to_string(), true.into())]),
+        preconditions: GoapState::from([(pre.into(), true.into())]),
+        predicted_effects: GoapState::from([(post.into(), true.into())]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::from(["work".into()]),

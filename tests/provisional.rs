@@ -43,7 +43,7 @@ fn content(k: &mut AnimusKernel) {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        desired_state: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         min_commitment_ticks: 0,
         interruptible: true,
         need_trigger: None,
@@ -53,7 +53,7 @@ fn content(k: &mut AnimusKernel) {
     k.actions.push(AgentActionDef {
         id: "scout_ridge".into(),
         preconditions: BTreeMap::new(),
-        predicted_effects: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        predicted_effects: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),

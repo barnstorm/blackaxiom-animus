@@ -50,7 +50,7 @@ fn facts(d: &mut Draw, parameters: &[ActionParam], most: u64) -> GoapState {
     (0..d.below(most + 1))
         .map(|_| {
             let wanted = if parameters.is_empty() || d.one_in(2) { d.value() } else { format!("{{{}}}", parameters[0].name).into() };
-            (fact(d, parameters), wanted)
+            (fact(d, parameters).into(), wanted)
         })
         .collect()
 }
@@ -169,7 +169,7 @@ fn the_planner_answers_as_the_plain_way_does() {
         cuts += usize::from(!cut.is_empty());
         match (answer, outcome) {
             (Ok(plan), GoapOutcome::Solved { plan: steps, cost, expansions }) => {
-                let rests_on: BTreeSet<String> = steps.iter().flat_map(|id| all.iter().find(|a| &a.id == id).unwrap().preconditions.keys().cloned()).collect();
+                let rests_on: BTreeSet<String> = steps.iter().flat_map(|id| all.iter().find(|a| &a.id == id).unwrap().preconditions.keys().map(|k| k.to_string())).collect();
                 assert_eq!((plan.steps, plan.cost, plan.dependencies, work), (steps.clone(), cost / RANK_SCALE, rests_on, expansions), "seed {seed}");
                 solved += 1;
                 long += usize::from(steps.len() > 1);

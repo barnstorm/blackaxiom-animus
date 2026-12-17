@@ -35,7 +35,7 @@ fn content(k: &mut AnimusKernel) {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        desired_state: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         min_commitment_ticks: 0,
         interruptible: true,
         need_trigger: None,
@@ -45,7 +45,7 @@ fn content(k: &mut AnimusKernel) {
     k.actions.push(AgentActionDef {
         id: "scout_ridge".into(),
         preconditions: BTreeMap::new(),
-        predicted_effects: BTreeMap::from([("ridge.scouted".to_string(), Value::Bool(true))]),
+        predicted_effects: BTreeMap::from([("ridge.scouted".into(), Value::Bool(true))]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -83,7 +83,7 @@ fn applied(k: &AnimusKernel) -> Vec<String> {
 }
 
 fn receipts(k: &AnimusKernel) -> Vec<String> {
-    saved(k).get("nexus_receipts").and_then(Value::as_map).unwrap().keys().cloned().collect()
+    saved(k).get("nexus_receipts").and_then(Value::as_map).unwrap().keys().map(|k| k.to_string()).collect()
 }
 
 /// "outstanding requests" are the intents whose outcome is not yet known: the limit holds back new work while

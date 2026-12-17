@@ -50,7 +50,7 @@ fn package_round_trips_and_rejects_tampering() {
 
     let mut m = v.as_map().cloned().unwrap();
     m.insert("seed".into(), 8.into());
-    assert!(AgentPackage::from_value(&Value::Map(m)).unwrap_err().message.contains("hash mismatch"));
+    assert!(AgentPackage::from_value(&Value::Map(m.into())).unwrap_err().message.contains("hash mismatch"));
     assert!(AgentPackage::from_value(&Value::map([("format", "something.else".into())])).is_err());
 }
 
@@ -111,7 +111,7 @@ fn validation_names_the_definition_and_separates_errors_from_dead_content() {
     assert!(issues(|p| p.actions[0].cost = -1).contains(&(true, "actions/travel_to_market".to_string())));
 
     // Content that loads but cannot take effect is a warning, at the part that causes it.
-    assert_eq!(issues(|p| p.goals[0].desired_state = [("agent.is_rich".to_string(), Value::Bool(true))].into()), vec![(false, "goals/acquire_food/desired_state".to_string())]);
+    assert_eq!(issues(|p| p.goals[0].desired_state = [("agent.is_rich".into(), Value::Bool(true))].into()), vec![(false, "goals/acquire_food/desired_state".to_string())]);
     assert_eq!(issues(|p| { p.actions[2].required_capabilities.insert("climb".into()); }), vec![(false, "actions/forage_in_forest/required_capabilities".to_string())]);
     assert_eq!(issues(|p| { p.actions[2].preconditions.insert("forest.is_safe".into(), true.into()); }), vec![(false, "actions/forage_in_forest/preconditions".to_string())]);
 
@@ -249,7 +249,7 @@ fn action_executors_and_retry_policy_round_trip_and_govern_dispatch() {
         intent_id: "intent:bad-exec".into(),
         agent_id: "agent:1".into(),
         action_type: "forage_in_forest".into(),
-        parameters: Value::Map(std::collections::BTreeMap::new()),
+        parameters: Value::Map(std::collections::BTreeMap::new().into()),
         requested_tick: 1,
         deadline_tick: None,
         expected_revisions: std::collections::BTreeMap::new(),

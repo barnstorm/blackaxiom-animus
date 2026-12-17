@@ -52,7 +52,7 @@ impl OutcomeSummary {
             *entry = entry.checked_add(1).ok_or_else(|| ov("code count"))?;
             for (k, v) in r.get("measures").and_then(Value::as_map).into_iter().flatten() {
                 if let Some(i) = v.as_int() {
-                    let e = sums.entry(k.clone()).or_insert((0, 0));
+                    let e = sums.entry(k.to_string()).or_insert((0, 0));
                     e.0 = e.0.checked_add(i).ok_or_else(|| ov("measure sum"))?;
                     e.1 = e.1.checked_add(1).ok_or_else(|| ov("measure count"))?;
                 }
@@ -98,7 +98,7 @@ impl OutcomeSummary {
             *codes.entry(code.to_string()).or_insert(0) += 1;
             for (k, v) in r.get("measures").and_then(Value::as_map).into_iter().flatten() {
                 if let Some(i) = v.as_int() {
-                    let e = sums.entry(k.clone()).or_insert((0, 0));
+                    let e = sums.entry(k.to_string()).or_insert((0, 0));
                     e.0 += i as i128;
                     e.1 += 1;
                 }
@@ -116,7 +116,7 @@ impl OutcomeSummary {
     }
 
     pub fn to_value(&self) -> Value {
-        let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect());
+        let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect());
         Value::map([
             ("action", self.action.as_str().into()),
             ("samples", (self.samples as i64).into()),
@@ -157,7 +157,7 @@ impl CalibrationCheck {
             max_success_delta: int("max_success_delta", 0),
             max_duration_delta: int("max_duration_delta", 0),
             max_code_delta: v.get("max_code_delta").and_then(Value::as_int),
-            measures: v.get("measures").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default(),
+            measures: v.get("measures").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.into(), i))).collect()).unwrap_or_default(),
             exact: v.get("exact").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         })
     }
@@ -170,7 +170,7 @@ impl CalibrationCheck {
             ("max_success_delta", self.max_success_delta.into()),
             ("max_duration_delta", self.max_duration_delta.into()),
             ("max_code_delta", self.max_code_delta.map_or(Value::Null, Value::from)),
-            ("measures", Value::Map(self.measures.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect())),
+            ("measures", Value::Map(self.measures.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect())),
             ("exact", Value::List(self.exact.iter().map(|m| m.as_str().into()).collect())),
         ])
     }

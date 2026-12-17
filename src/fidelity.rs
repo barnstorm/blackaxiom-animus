@@ -68,7 +68,7 @@ pub struct AggregateCohort {
     /// Exact per-member allocations retained for `ExactPreservation` cohorts and for all `protected_members`.
     pub retained_allocations: BTreeMap<String, BTreeMap<String, i64>>,
     /// Individual attributes retained for protected subjects across contraction/expansion cycles (AN-10.T2).
-    pub protected_attributes: BTreeMap<String, BTreeMap<String, Value>>,
+    pub protected_attributes: BTreeMap<String, BTreeMap<nexus::Text, Value>>,
     /// Each member's profile and executor before the contraction (spec 12.2: "If conversion fails ... restore the
     /// previous profile with a new lease"): what `AnimusKernel::revert_contraction` gives back. Filled by
     /// `AnimusKernel::contract_cohort`; a member it does not name goes back to `Individual` under the default executor.
@@ -104,7 +104,7 @@ impl AggregateCohort {
         members: &[(String, BTreeMap<String, i64>, Vec<String>)],
         policy: AggregationPolicy,
         protected_members: BTreeSet<String>,
-        protected_attributes: BTreeMap<String, BTreeMap<String, Value>>,
+        protected_attributes: BTreeMap<String, BTreeMap<nexus::Text, Value>>,
     ) -> Result<Self> {
         let mut member_ids = Vec::new();
         let mut conserved_totals: BTreeMap<String, i64> = BTreeMap::new();
@@ -142,10 +142,10 @@ impl AggregateCohort {
         let mut m = BTreeMap::new();
         m.insert("cohort_id".into(), self.cohort_id.as_str().into());
         m.insert("member_ids".into(), Value::List(self.member_ids.iter().map(|s| s.as_str().into()).collect()));
-        m.insert("conserved_totals".into(), Value::Map(self.conserved_totals.iter().map(|(r, q)| (r.clone(), (*q).into())).collect()));
+        m.insert("conserved_totals".into(), Value::Map(self.conserved_totals.iter().map(|(r, q)| (r.into(), (*q).into())).collect()));
         m.insert(
             "member_obligations".into(),
-            Value::Map(self.member_obligations.iter().map(|(id, obligations)| (id.clone(), Value::List(obligations.iter().map(|s| s.as_str().into()).collect()))).collect()),
+            Value::Map(self.member_obligations.iter().map(|(id, obligations)| (id.into(), Value::List(obligations.iter().map(|s| s.as_str().into()).collect()))).collect()),
         );
         m.insert("policy".into(), self.policy.as_str().into());
         if !self.protected_members.is_empty() {
@@ -157,7 +157,7 @@ impl AggregateCohort {
                 Value::Map(
                     self.retained_allocations
                         .iter()
-                        .map(|(id, alloc)| (id.clone(), Value::Map(alloc.iter().map(|(r, q)| (r.clone(), (*q).into())).collect())))
+                        .map(|(id, alloc)| (id.into(), Value::Map(alloc.iter().map(|(r, q)| (r.into(), (*q).into())).collect())))
                         .collect(),
                 ),
             );
@@ -165,7 +165,7 @@ impl AggregateCohort {
         if !self.previous.is_empty() {
             m.insert(
                 "previous".into(),
-                Value::Map(self.previous.iter().map(|(id, (p, e))| (id.clone(), Value::map([("profile", p.as_str().into()), ("executor", e.as_str().into())]))).collect()),
+                Value::Map(self.previous.iter().map(|(id, (p, e))| (id.into(), Value::map([("profile", p.as_str().into()), ("executor", e.as_str().into())]))).collect()),
             );
         }
         if !self.protected_attributes.is_empty() {
@@ -174,12 +174,12 @@ impl AggregateCohort {
                 Value::Map(
                     self.protected_attributes
                         .iter()
-                        .map(|(id, attrs)| (id.clone(), Value::Map(attrs.clone())))
+                        .map(|(id, attrs)| (id.into(), Value::Map(attrs.clone().into())))
                         .collect(),
                 ),
             );
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Option<Self> {
@@ -190,8 +190,8 @@ impl AggregateCohort {
             .map(|m| {
                 m.iter()
                     .filter_map(|(id, av)| {
-                        let alloc = av.as_map()?.iter().filter_map(|(r, q)| q.as_int().map(|q| (r.clone(), q))).collect();
-                        Some((id.clone(), alloc))
+                        let alloc = av.as_map()?.iter().filter_map(|(r, q)| q.as_int().map(|q| (r.into(), q))).collect();
+                        Some((id.into(), alloc))
                     })
                     .collect()
             })
@@ -204,27 +204,27 @@ impl AggregateCohort {
             .and_then(Value::as_list)
             .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        let protected_attributes: BTreeMap<String, BTreeMap<String, Value>> = v
+        let protected_attributes: BTreeMap<String, BTreeMap<nexus::Text, Value>> = v
             .get("protected_attributes")
             .and_then(Value::as_map)
-            .map(|m| m.iter().filter_map(|(id, av)| Some((id.clone(), av.as_map()?.clone()))).collect())
+            .map(|m| m.iter().filter_map(|(id, av)| Some((id.into(), av.as_map()?.clone()))).collect())
             .unwrap_or_default();
         // A ledger from before it kept the previous profiles names none; one that names a profile this kernel does not
         // know does not read.
         let mut previous = BTreeMap::new();
         for (id, p) in v.get("previous").and_then(Value::as_map).into_iter().flatten() {
             let profile = FidelityProfile::parse(p.get("profile")?.as_str()?)?;
-            previous.insert(id.clone(), (profile, p.get("executor")?.as_str()?.to_string()));
+            previous.insert(id.to_string(), (profile, p.get("executor")?.as_str()?.to_string()));
         }
         Some(AggregateCohort {
             previous,
             cohort_id: v.get("cohort_id")?.as_str()?.to_string(),
             member_ids: strings("member_ids"),
-            conserved_totals: v.get("conserved_totals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(r, q)| q.as_int().map(|q| (r.clone(), q))).collect()).unwrap_or_default(),
+            conserved_totals: v.get("conserved_totals").and_then(Value::as_map).map(|m| m.iter().filter_map(|(r, q)| q.as_int().map(|q| (r.into(), q))).collect()).unwrap_or_default(),
             member_obligations: v
                 .get("member_obligations")
                 .and_then(Value::as_map)
-                .map(|m| m.iter().filter_map(|(id, l)| l.as_list().map(|l| (id.clone(), l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))).collect())
+                .map(|m| m.iter().filter_map(|(id, l)| l.as_list().map(|l| (id.into(), l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))).collect())
                 .unwrap_or_default(),
             policy,
             protected_members,
@@ -446,7 +446,7 @@ impl FidelityManager {
         ]);
         if !self.cohorts.is_empty() {
             if let Value::Map(m) = &mut v {
-                m.insert("cohorts".into(), Value::Map(self.cohorts.iter().map(|(id, c)| (id.clone(), c.to_value())).collect()));
+                m.insert("cohorts".into(), Value::Map(self.cohorts.iter().map(|(id, c)| (id.into(), c.to_value())).collect()));
             }
         }
         v

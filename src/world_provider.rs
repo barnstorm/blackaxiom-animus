@@ -123,7 +123,7 @@ impl Location {
 
     /// The record as the world exposes it.
     pub fn to_value(&self) -> Value {
-        let mut m = BTreeMap::from([("id".to_string(), self.id.as_str().into())]);
+        let mut m = BTreeMap::from([("id".into(), self.id.as_str().into())]);
         for (field, value) in [
             ("within", self.within.as_ref().map(|w| w.as_str().into())),
             ("affordances", (!self.affordances.is_empty()).then(|| Value::List(self.affordances.iter().map(|s| s.as_str().into()).collect()))),
@@ -132,10 +132,10 @@ impl Location {
             ("hazards", (!self.hazards.is_empty()).then(|| Value::List(self.hazards.iter().map(|s| s.as_str().into()).collect()))),
         ] {
             if let Some(v) = value {
-                m.insert(field.to_string(), v);
+                m.insert(field.into(), v);
             }
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// Reads a record as `to_value` wrote it; a field that is absent is a field not set.
@@ -581,7 +581,7 @@ impl ReferenceGraphWorld {
                 // A witnessed event's payload is a map: it carries `witnesses`.
                 let mut fields = payload.as_map().cloned().unwrap_or_default();
                 fields.insert("witnesses".into(), Value::List(recipients.iter().map(|r| Value::from(r.as_str())).collect()));
-                (WITNESSED.to_string(), Value::Map(fields))
+                (WITNESSED.to_string(), Value::Map(fields.into()))
             }
         };
         self.events.push(Event {

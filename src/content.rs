@@ -29,7 +29,7 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
 fn state(v: &Value, key: &str) -> Result<GoapState> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(GoapState::new()),
-        Some(Value::Map(m)) => Ok(m.clone()),
+        Some(Value::Map(m)) => Ok(m.clone().into_inner()),
         Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{key} must be a map of fact to value"))),
     }
 }
@@ -65,14 +65,14 @@ impl GoalDef {
             ("expected_benefit", self.expected_benefit.into()),
             ("estimated_cost", self.estimated_cost.into()),
             ("risk", self.risk.into()),
-            ("desired_state", Value::Map(self.desired_state.clone())),
+            ("desired_state", Value::Map(self.desired_state.clone().into())),
             ("min_commitment_ticks", self.min_commitment_ticks.into()),
             ("interruptible", self.interruptible.into()),
             ("need_trigger", self.need_trigger.as_ref().map_or(Value::Null, |(n, min)| Value::map([("need", n.as_str().into()), ("min", (*min).into())]))),
         ]);
         if let Value::Map(m) = &mut v {
             if !self.eligibility.is_empty() {
-                m.insert("eligibility".into(), Value::Map(self.eligibility.clone()));
+                m.insert("eligibility".into(), Value::Map(self.eligibility.clone().into()));
             }
             if !self.terms.is_empty() {
                 let terms = self
@@ -137,8 +137,8 @@ impl AgentActionDef {
     pub fn to_value(&self) -> Value {
         let mut v = Value::map([
             ("id", self.id.as_str().into()),
-            ("preconditions", Value::Map(self.preconditions.clone())),
-            ("predicted_effects", Value::Map(self.predicted_effects.clone())),
+            ("preconditions", Value::Map(self.preconditions.clone().into())),
+            ("predicted_effects", Value::Map(self.predicted_effects.clone().into())),
             ("cost", self.cost.into()),
             ("duration_ticks", self.duration_ticks.into()),
             ("required_capabilities", str_list(&self.required_capabilities)),
@@ -158,7 +158,7 @@ impl AgentActionDef {
                         f.push(("rank_by", r.as_str().into()));
                     }
                     if !p.also.is_empty() {
-                        f.push(("also", Value::Map(p.also.iter().cloned().collect())));
+                        f.push(("also", Value::Map(p.also.iter().map(|(k, v)| (k.into(), v.clone())).collect())));
                     }
                     Value::map(f)
                 })
@@ -171,7 +171,7 @@ impl AgentActionDef {
     pub fn from_value(v: &Value) -> Result<Self> {
         let mut parameters = Vec::new();
         for p in v.get("parameters").and_then(Value::as_list).unwrap_or(&[]) {
-            parameters.push(ActionParam { name: req_str(p, "name")?, believed: req_str(p, "believed")?, equals: p.get("equals").cloned(), rank_by: p.get("rank_by").and_then(Value::as_str).map(str::to_string), also: p.get("also").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default() });
+            parameters.push(ActionParam { name: req_str(p, "name")?, believed: req_str(p, "believed")?, equals: p.get("equals").cloned(), rank_by: p.get("rank_by").and_then(Value::as_str).map(str::to_string), also: p.get("also").and_then(Value::as_map).map(|m| m.iter().map(|(k, v)| (k.into(), v.clone())).collect()).unwrap_or_default() });
         }
         Ok(AgentActionDef {
             parameters,
@@ -233,12 +233,12 @@ pub struct AgentSpec {
 }
 
 fn int_map(v: &Value, key: &str) -> BTreeMap<String, i64> {
-    v.get(key).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.clone(), i))).collect()).unwrap_or_default()
+    v.get(key).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|i| (k.into(), i))).collect()).unwrap_or_default()
 }
 
 impl AgentSpec {
     pub fn to_value(&self) -> Value {
-        let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect());
+        let ints = |m: &BTreeMap<String, i64>| Value::Map(m.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect());
         Value::map([
             ("id", self.id.as_str().into()),
             ("archetype", self.archetype.as_str().into()),
@@ -457,7 +457,7 @@ impl AgentPackage {
                             let mut gv = g.to_value();
                             if let Value::Map(m) = &mut gv {
                                 if let Some(pred) = self.goal_completion_predicates.get(&g.id).filter(|p| !p.is_empty()) {
-                                    m.insert("completion_predicate".into(), Value::Map(pred.clone()));
+                                    m.insert("completion_predicate".into(), Value::Map(pred.clone().into()));
                                 }
                                 if let Some(rp) = self.goal_retry_policies.get(&g.id) {
                                     m.insert("retry_policy".into(), rp.to_value());
@@ -509,7 +509,7 @@ impl AgentPackage {
                 m.insert("profiles".into(), Value::List(ps));
             }
             if !self.action_failure_cooldowns.is_empty() {
-                m.insert("action_failure_cooldowns".into(), Value::Map(self.action_failure_cooldowns.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect()));
+                m.insert("action_failure_cooldowns".into(), Value::Map(self.action_failure_cooldowns.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect()));
             }
             if !self.perception_rules.is_empty() {
                 m.insert("perception_rules".into(), Value::List(self.perception_rules.iter().map(perception_to_value).collect()));
@@ -530,7 +530,7 @@ impl AgentPackage {
                 m.insert("routines".into(), Value::List(self.routines.iter().map(RoutineSpec::to_value).collect()));
             }
             if !self.profile_overrides.is_empty() {
-                m.insert("profile_overrides".into(), Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.clone(), p.as_str().into())).collect()));
+                m.insert("profile_overrides".into(), Value::Map(self.profile_overrides.iter().map(|(a, p)| (a.into(), p.as_str().into())).collect()));
             }
             if !self.decision_profiles.is_empty() {
                 m.insert("decision_profiles".into(), Value::List(self.decision_profiles.iter().map(DecisionProfile::to_value).collect()));
@@ -548,7 +548,7 @@ impl AgentPackage {
         m.insert("format".into(), PACKAGE_FORMAT.into());
         m.insert("format_version".into(), PACKAGE_FORMAT_VERSION.into());
         m.insert("package_hash".into(), self.package_hash().into());
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// Reads a package, rejecting another format, another version, or content that does not match its hash.
@@ -561,9 +561,9 @@ impl AgentPackage {
                 parse(v).map_err(|e| {
                     let mut details = match e.details {
                         Value::Map(m) => m,
-                        _ => std::collections::BTreeMap::new(),
+                        _ => std::collections::BTreeMap::new().into(),
                     };
-                    details.insert("path".to_string(), format!("{key}/{i}").into());
+                    details.insert("path".into(), format!("{key}/{i}").into());
                     NexusError { code: e.code, message: e.message, details: Value::Map(details) }
                 })
             }).collect()
@@ -659,12 +659,12 @@ impl AgentPackage {
             action_failure_cooldowns: v
                 .get("action_failure_cooldowns")
                 .and_then(Value::as_map)
-                .map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|t| (k.clone(), t.max(0)))).collect())
+                .map(|m| m.iter().filter_map(|(k, x)| x.as_int().map(|t| (k.into(), t.max(0)))).collect())
                 .unwrap_or_default(),
             profile_overrides: v
                 .get("profile_overrides")
                 .and_then(Value::as_map)
-                .map(|m| m.iter().filter_map(|(a, p)| p.as_str().map(|p| (a.clone(), p.to_string()))).collect())
+                .map(|m| m.iter().filter_map(|(a, p)| p.as_str().map(|p| (a.into(), p.to_string()))).collect())
                 .unwrap_or_default(),
         };
         if let Some(stored) = v.get("package_hash").and_then(Value::as_str) {
@@ -1105,19 +1105,19 @@ pub struct AmbiguousProfile {
 impl DecisionProfile {
     pub fn to_value(&self) -> Value {
         let mut m = std::collections::BTreeMap::new();
-        m.insert("id".to_string(), self.id.as_str().into());
-        m.insert("version".to_string(), (self.version as i64).into());
+        m.insert("id".into(), self.id.as_str().into());
+        m.insert("version".into(), (self.version as i64).into());
         for (key, binding) in [("archetype", &self.archetype), ("agent", &self.agent), ("group", &self.group), ("fidelity", &self.fidelity)] {
             if let Some(b) = binding {
-                m.insert(key.to_string(), b.as_str().into());
+                m.insert(key.into(), b.as_str().into());
             }
         }
         for (key, stage) in [("goal", &self.goal), ("plan", &self.plan)] {
             if let Some(s) = stage {
-                m.insert(key.to_string(), s.to_value());
+                m.insert(key.into(), s.to_value());
             }
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -1251,7 +1251,7 @@ impl ActivityDefinition {
     }
 
     pub fn to_value(&self) -> Value {
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         m.insert("id".into(), self.id.as_str().into());
         m.insert("version".into(), (self.version as i64).into());
         let strs = |v: &[String]| Value::List(v.iter().map(|s| s.as_str().into()).collect());
@@ -1271,7 +1271,7 @@ impl ActivityDefinition {
         if !self.interruptible {
             m.insert("interruptible".into(), false.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -1314,7 +1314,7 @@ pub struct RoutineSpec {
 
 impl RoutineSpec {
     pub fn to_value(&self) -> Value {
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<nexus::Text, Value> = BTreeMap::new();
         m.insert("id".into(), self.id.as_str().into());
         if let Some(a) = &self.archetype {
             m.insert("archetype".into(), a.as_str().into());
@@ -1336,7 +1336,7 @@ impl RoutineSpec {
         if let Some(s) = &self.conflict_scope {
             m.insert("conflict_scope".into(), s.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {

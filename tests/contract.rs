@@ -62,7 +62,7 @@ impl Provider for TinyWorld {
         if after < gone {
             return Err(NexusError::new(ErrorCode::HistoryGap, format!("history before {gone} is gone")));
         }
-        let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect();
+        let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().map(Into::into).collect();
         Ok(nexus::provider::EventPage { events, next_cursor: self.events.len() as u64, frontier: self.frontier() })
     }
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
@@ -199,7 +199,7 @@ fn an_intent_of_a_catch_up_collection_is_effective_at_the_collection_tick() {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: GoapState::from([("agent.marched".to_string(), true.into())]),
+        desired_state: GoapState::from([("agent.marched".into(), true.into())]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
@@ -208,8 +208,8 @@ fn an_intent_of_a_catch_up_collection_is_effective_at_the_collection_tick() {
     });
     k.actions.push(AgentActionDef {
         id: "action:march".into(),
-        preconditions: [("{target}.ordered_to".to_string(), true.into())].into(),
-        predicted_effects: GoapState::from([("agent.marched".to_string(), true.into())]),
+        preconditions: [("{target}.ordered_to".into(), true.into())].into(),
+        predicted_effects: GoapState::from([("agent.marched".into(), true.into())]),
         cost: 1,
         duration_ticks: 1,
         required_capabilities: BTreeSet::new(),
@@ -415,7 +415,7 @@ fn a_page_larger_than_the_observation_queue_is_carried_forward_and_nothing_is_dr
             schema_version: 1,
         })
         .collect();
-    DecisionCollector::observe_events(&mut k, &events).unwrap();
+    DecisionCollector::observe_events(&mut k, &events.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
     assert_eq!(k.backpressure_rejections, 0, "nothing was refused");
     assert!(k.deferred_events() > 0, "more than the queue holds: {} carried", k.deferred_events());
     let state = Provider::query_at(&k, None, &Value::map([("kind", "state".into())]), &Observer::unrestricted("animus")).unwrap().items[0].clone();
@@ -488,7 +488,7 @@ fn committed_world_events_address_the_bound_actor_after_restore() {
     world.events[0].sequence = 2;
     world.events[0].visibility = "restricted".into();
     world.events[0].payload = Value::map([("recipient", "person:listener".into()), ("message", "private".into())]);
-    DecisionCollector::observe_events(&mut restored, &world.events).unwrap();
+    DecisionCollector::observe_events(&mut restored, &world.events.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
     restored.step(2, 100).unwrap();
     assert_eq!(restored.beliefs["agent:listener"].get("person:listener", "heard"), &"news".into());
 }
@@ -651,7 +651,7 @@ fn a_witnessed_event_reaches_only_its_witnesses_through_the_contract() {
         note(2, WITNESSED, &["y"], "private", "y alone saw"),
         note(3, PUBLIC_POLICY, &[], "public", "out loud"),
     ];
-    DecisionCollector::observe_events(&mut kernel, &events).unwrap();
+    DecisionCollector::observe_events(&mut kernel, &events.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
     kernel.step(1, 100).unwrap();
 
     let heard = |agent: &str, kind: &str| kernel.beliefs[agent].get("party:x", kind).clone();
@@ -1149,7 +1149,7 @@ fn nx_r01_t3_committed_decision_journal_events_retain_causal_event_ids_across_pa
         ev(6, "goal.set", vec!["person:alice"], Value::map([("individual", "person:alice".into()), ("name", "goal:unknown_demo".into())])),
         ev(7, "world:alert", vec!["site:gate"], Value::map([("site", "site:gate".into())])),
     ];
-    DecisionCollector::observe_events(&mut k, &world_events).unwrap();
+    DecisionCollector::observe_events(&mut k, &world_events.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
 
     // 2. Step to evaluate observation -> inference -> goal.selected -> plan.generated -> intent dispatch.
     k.step(1, 100).unwrap();
@@ -1172,7 +1172,7 @@ fn nx_r01_t3_committed_decision_journal_events_retain_causal_event_ids_across_pa
         role_id: Some("scout".into()),
         actor_id: Some("agent:alice".into()),
         action_type: "action:check_gate".into(),
-        parameters: Value::Map(BTreeMap::new()),
+        parameters: Value::Map(BTreeMap::new().into()),
         expiry_tick: Some(10),
         correlation_id: "corr:watch:1".into(),
     }

@@ -24,7 +24,7 @@ fn goal(id: &str, wants: (&str, Value)) -> GoalDef {
         expected_benefit: 100,
         estimated_cost: 0,
         risk: 0,
-        desired_state: GoapState::from([(wants.0.to_string(), wants.1)]),
+        desired_state: GoapState::from([(wants.0.into(), wants.1)]),
         min_commitment_ticks: 1,
         interruptible: true,
         need_trigger: None,
@@ -179,7 +179,7 @@ struct Space(Arc<Mutex<SpaceInner>>);
 
 #[derive(Default)]
 struct SpaceInner {
-    locations: BTreeMap<String, Value>,
+    locations: BTreeMap<nexus::Text, Value>,
     queries: Vec<Value>,
 }
 

@@ -111,7 +111,7 @@ impl Provider for Places {
         let (events, next_cursor) = {
             let inner = self.0.lock().unwrap();
             (
-                inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().collect(),
+                inner.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e) && through.map_or(true, |t| e.sequence <= t)).cloned().map(Into::into).collect(),
                 inner.events.len() as u64,
             )
         };
@@ -185,7 +185,7 @@ fn an_actor_follows_its_own_arrival_whatever_others_may_see_and_nothing_is_guess
     let mut payload = Value::map([("individual", "person:a".into()), ("place", "harbour".into())]).as_map().cloned().unwrap();
     payload.insert("witnesses".into(), Value::List(vec!["person:z".into()]));
     world.place("person:a", "harbour");
-    world.push_event(world::INDIVIDUAL_ARRIVED, vec!["person:a", "harbour"], Value::Map(payload), WITNESSED);
+    world.push_event(world::INDIVIDUAL_ARRIVED, vec!["person:a", "harbour"], Value::Map(payload.into()), WITNESSED);
     // An arrival that does not say where: nothing is written.
     world.arrive_unsaid("person:c");
     k.start().unwrap();
