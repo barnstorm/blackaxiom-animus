@@ -504,6 +504,12 @@ always was, and nothing is put anywhere.
   `goal.expired` for the actor's current goal clear it: the world's word is final for whether the actor still
   pursues the goal. Each marks the plan for validation and wakes the actor, and is logged `goal.projected` with
   `SET`, `CANCELLED`, `COMPLETED` or `EXPIRED`.
+- Ended, or only left: a goal the world ended for an actor, its current one or not, is kept on the actor's record
+  (`AgentRecord::ended_goals`, saved) and is not the actor's own choice again until the world sets it. A goal the
+  actor left for another is not ended: the `goal.cancelled` that answers the kernel's own `...:cancel:<tick>` put
+  is known by its correlation id (NEXUS §10), and the actor may come back to that goal, so a day of rest, work and
+  rest again goes round. A world must therefore name the operation on the events it commits for it: where it does
+  not, every cancel counts as the world's word.
 - Taken up beside the stream (spec 6.3): when such a world is registered, when an actor with a world entity is
   created while one is registered, and on a restore with one present, the actor's goal is read from the world's
   answer to `SharedQuery::Goals` through the kernel's registered observer: the first goal listed active, among

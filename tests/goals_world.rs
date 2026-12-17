@@ -100,6 +100,11 @@ impl GoalWorld {
     }
 
     fn push_event(&self, event_type: &str, r: &GoalRecord, visibility: &str) {
+        self.push_event_for(event_type, r, visibility, None);
+    }
+
+    /// The same, naming the operation it was committed for, as every event of an operation does (NEXUS §10).
+    fn push_event_for(&self, event_type: &str, r: &GoalRecord, visibility: &str, operation: Option<&str>) {
         let mut inner = self.0.lock().unwrap();
         let (seq, tick) = (inner.events.len() as u64 + 1, inner.tick);
         inner.events.push(Event {
@@ -112,7 +117,7 @@ impl GoalWorld {
             subject_ids: vec![r.individual.clone()],
             payload: r.payload(),
             cause_event_ids: Vec::new(),
-            correlation_id: None,
+            correlation_id: operation.map(str::to_string),
             visibility: visibility.into(),
             schema_version: 1,
         });
@@ -145,14 +150,23 @@ impl GoalWorld {
         self.end(individual, name, "cancelled", world::GOAL_CANCELLED);
     }
 
+    /// The same, for an operation of the test's choosing.
+    fn cancel_for(&self, individual: &str, name: &str, operation: &str) {
+        self.end_for(individual, name, "cancelled", world::GOAL_CANCELLED, Some(operation));
+    }
+
     fn end(&self, individual: &str, name: &str, status: &str, event_type: &str) {
+        self.end_for(individual, name, status, event_type, None);
+    }
+
+    fn end_for(&self, individual: &str, name: &str, status: &str, event_type: &str, operation: Option<&str>) {
         let r = {
             let mut inner = self.0.lock().unwrap();
             let r = inner.goals.get_mut(&(individual.to_string(), name.to_string())).expect("a goal the world holds");
             r.status = status.into();
             r.clone()
         };
-        self.push_event(event_type, &r, PUBLIC_POLICY);
+        self.push_event_for(event_type, &r, PUBLIC_POLICY, operation);
     }
 
     /// A goal the world held before the kernel knew: the record is written, no event is committed.
@@ -162,10 +176,10 @@ impl GoalWorld {
     }
 
     /// Commits every `core:set_goal` taken since the last commit, as the command does: a goal is set active, or
-    /// one that is held is cancelled. Each commits its event under the individual.
+    /// one that is held is cancelled. Each commits its event under the individual, for the operation that asked.
     fn commit(&self) {
         let pending = std::mem::take(&mut self.0.lock().unwrap().pending);
-        for (_command_id, p) in pending {
+        for (command_id, p) in pending {
             let cancelled = p.get("status").and_then(Value::as_str) == Some("cancelled");
             let r = {
                 let mut inner = self.0.lock().unwrap();
@@ -173,7 +187,7 @@ impl GoalWorld {
                 r.status = if cancelled { "cancelled".into() } else { "active".into() };
                 r.clone()
             };
-            self.push_event(if cancelled { world::GOAL_CANCELLED } else { world::GOAL_SET }, &r, PUBLIC_POLICY);
+            self.push_event_for(if cancelled { world::GOAL_CANCELLED } else { world::GOAL_SET }, &r, PUBLIC_POLICY, Some(&command_id));
         }
     }
 
@@ -341,7 +355,12 @@ fn action(id: &str) -> AgentActionDef {
 
 /// The actor comes to believe it is in danger, which makes `goal_when(.., "agent:a.danger")` eligible.
 fn danger(k: &mut AnimusKernel) {
-    k.push_observation(Observation { recipient: "agent:a".into(), subject: "agent:a".into(), predicate: "danger".into(), value: true.into(), tick: 0, source: "self".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
+    believes_danger(k, true, 0);
+}
+
+/// The actor learns at `tick` whether it is in danger.
+fn believes_danger(k: &mut AnimusKernel, value: bool, tick: Tick) {
+    k.push_observation(Observation { recipient: "agent:a".into(), subject: "agent:a".into(), predicate: "danger".into(), value: value.into(), tick, source: "self".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null }).unwrap();
 }
 
 /// The id under which the kernel puts an actor's goal to the world at `tick`: one a replay resubmits, so the
@@ -815,6 +834,174 @@ fn a_goal_the_world_ended_is_not_selected_again_until_the_world_sets_it() {
     k.step(7, 100).unwrap();
     assert_eq!(current(&k), None);
     assert_eq!(world.submitted().len(), 1);
+}
+
+/// A goal the actor left for another is still its own to choose: the world's `goal.cancelled` for the put the
+/// kernel made when the actor left it is the record of that choice, not the world's word against the goal. The
+/// actor goes back and forth as its reasons do, each time through the world, and the goal it returns to is set
+/// there again.
+#[test]
+fn a_goal_the_actor_left_for_another_is_its_own_to_take_up_again() {
+    let (mut world, mut k) = with_world("return");
+    k.goals = vec![goal("goal:eat", 1), goal_when("goal:flee", 2, "agent:a.danger")];
+    k.actions = vec![action("goal:eat"), action("goal:flee")];
+    k.start().unwrap();
+    let mut tick = 0;
+    for round in 1..=3 {
+        for (in_danger, goal, left) in [(false, "goal:eat", "goal:flee"), (true, "goal:flee", "goal:eat")] {
+            tick += 1;
+            believes_danger(&mut k, in_danger, tick);
+            k.step(tick, 100).unwrap();
+            assert_eq!(current(&k).as_deref(), Some(goal), "round {round}: taken up at {tick}");
+            assert!(k.goal_receipts.contains_key(&goal_command("return", "agent:a", goal, "set", tick)), "round {round}: put to the world");
+            // The world commits both puts, and the actor perceives them.
+            Advance::advance_to(&mut world, tick, 100).unwrap();
+            tick += 1;
+            k.step(tick, 100).unwrap();
+            assert_eq!(current(&k).as_deref(), Some(goal));
+            assert!(k.agents["agent:a"].ended_goals.is_empty(), "round {round}: nobody ended a goal");
+            let left_status = world.records().into_iter().find(|r| r.name == left).map(|r| r.status);
+            assert!(left_status.map_or(round == 1, |s| s == "cancelled"), "round {round}: the world holds the one left as cancelled");
+        }
+    }
+    assert_eq!(logged(&k, event::GOAL_PROJECTED).iter().filter(|(_, r)| r == "CANCELLED").count(), 5, "each goal left is still projected");
+}
+
+/// The same over a save: the goal is left, the kernel is saved and loaded, and only then does the world commit the
+/// cancel. The loaded kernel knows the put for its own.
+#[test]
+fn a_goal_left_before_a_save_is_taken_up_again_after_the_load() {
+    let (mut world, mut k) = with_world("saved");
+    let content = |k: &mut AnimusKernel| {
+        k.goals = vec![goal("goal:eat", 1), goal_when("goal:flee", 2, "agent:a.danger")];
+        k.actions = vec![action("goal:eat"), action("goal:flee")];
+    };
+    content(&mut k);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    Advance::advance_to(&mut world, 1, 100).unwrap();
+    k.step(2, 100).unwrap();
+    believes_danger(&mut k, true, 3);
+    k.step(3, 100).unwrap();
+    assert_eq!(current(&k).as_deref(), Some("goal:flee"));
+    let snapshot = k.export_snapshot();
+    drop(k);
+    assert!(!world.events().iter().any(|e| e.event_type == world::GOAL_CANCELLED), "not committed before the save");
+    Advance::advance_to(&mut world, 3, 100).unwrap();
+
+    let mut again = AnimusKernel::new(KernelConfig::new("saved", 1));
+    content(&mut again);
+    again.restore_snapshot(&snapshot).unwrap();
+    again.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    again.start().unwrap();
+    again.step(4, 100).unwrap();
+    assert_eq!(logged(&again, event::GOAL_PROJECTED).iter().filter(|(g, r)| g == "goal:eat" && r == "CANCELLED").count(), 1, "perceived after the load");
+    assert!(again.agents["agent:a"].ended_goals.is_empty());
+    believes_danger(&mut again, false, 5);
+    again.step(5, 100).unwrap();
+    assert_eq!(current(&again).as_deref(), Some("goal:eat"));
+}
+
+/// A cancel that is not the put the kernel made when this actor left this goal is somebody else's word, and final
+/// until the world sets the goal again (NEXUS 7): one that names no operation, the host's own, the kernel's put
+/// for another actor, and what a rule of the world does in answer to the actor's own `set`, which carries that
+/// put's id.
+#[test]
+fn a_goal_somebody_else_cancelled_is_not_taken_up_again() {
+    let others = [
+        None,
+        Some("host:op:7".to_string()),
+        Some(goal_command("others", "agent:b", "goal:patrol", "cancel", 1)),
+        Some(goal_command("others", "agent:a", "goal:patrol", "set", 1)),
+        Some(format!("{}:again", goal_command("others", "agent:a", "goal:patrol", "cancel", 1))),
+    ];
+    for operation in others {
+        let (mut world, mut k) = with_world("others");
+        k.goals = vec![goal_while("goal:patrol", 1, "duty", 500)];
+        k.actions = vec![action("goal:patrol")];
+        k.agents.get_mut("agent:a").unwrap().needs.insert("duty".into(), 1000);
+        k.start().unwrap();
+        k.step(1, 100).unwrap();
+        Advance::advance_to(&mut world, 1, 100).unwrap();
+        k.step(2, 100).unwrap();
+        assert_eq!(current(&k).as_deref(), Some("goal:patrol"));
+        world.at(3);
+        match &operation {
+            Some(id) => world.cancel_for("person:a", "goal:patrol", id),
+            None => world.cancel("person:a", "goal:patrol"),
+        }
+        for tick in 3..=5 {
+            k.agents.get_mut("agent:a").unwrap().next_decision_tick = tick;
+            k.step(tick, 100).unwrap();
+            assert_eq!(current(&k), None, "{operation:?}: not taken up again at {tick}");
+        }
+        assert!(k.agents["agent:a"].ended_goals.contains("goal:patrol"), "{operation:?}: remembered as ended");
+        assert_eq!(world.submitted().len(), 1, "{operation:?}: nothing more is put");
+    }
+}
+
+/// When the world ends a goal as the actor leaves it, the world's word stands, whichever of the two is committed
+/// first: the actor's own cancel neither ends the goal for the actor nor takes back that it was ended.
+#[test]
+fn a_goal_the_world_ended_as_the_actor_left_it_stays_ended() {
+    for world_first in [true, false] {
+        let (mut world, mut k) = with_world("crossed");
+        k.goals = vec![goal("goal:eat", 1), goal_when("goal:flee", 2, "agent:a.danger")];
+        k.actions = vec![action("goal:eat"), action("goal:flee")];
+        k.start().unwrap();
+        k.step(1, 100).unwrap();
+        Advance::advance_to(&mut world, 1, 100).unwrap();
+        k.step(2, 100).unwrap();
+        believes_danger(&mut k, true, 3);
+        k.step(3, 100).unwrap();
+        assert_eq!(current(&k).as_deref(), Some("goal:flee"));
+        world.at(3);
+        if world_first {
+            world.complete("person:a", "goal:eat");
+        }
+        Advance::advance_to(&mut world, 3, 100).unwrap();
+        if !world_first {
+            world.complete("person:a", "goal:eat");
+        }
+        k.step(4, 100).unwrap();
+        assert_eq!(k.agents["agent:a"].ended_goals.iter().collect::<Vec<_>>(), vec!["goal:eat"], "world first: {world_first}");
+        believes_danger(&mut k, false, 5);
+        k.step(5, 100).unwrap();
+        assert_ne!(current(&k).as_deref(), Some("goal:eat"), "world first: {world_first}: not the actor's to take back");
+        // Until the world sets it.
+        world.at(6);
+        world.publish_set("person:a", "goal:eat");
+        k.step(6, 100).unwrap();
+        assert_eq!(current(&k).as_deref(), Some("goal:eat"));
+        assert!(k.agents["agent:a"].ended_goals.is_empty());
+    }
+}
+
+/// Through the composition, the way a session runs, a goal the actor left is taken up again just the same: the
+/// cancel is an intent the composition submits at B3, and the event that comes back names it.
+#[test]
+fn through_the_composition_a_goal_the_actor_left_is_taken_up_again() {
+    let mut world = GoalWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new("composedr", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.goals = vec![goal("goal:eat", 1), goal_when("goal:flee", 2, "agent:a.danger")];
+    k.actions = vec![action("goal:eat"), action("goal:flee")];
+    k.start().unwrap();
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:composedr".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:r", &slots, &[&world]).unwrap();
+    let mut taken_up = Vec::new();
+    for tick in 1..=12 {
+        // Two ticks of danger after every two without.
+        believes_danger(&mut k, (tick - 1) / 2 % 2 == 1, tick);
+        comp.step_tick(&mut world, Some(&mut k), None, &Observer::unrestricted("coord"), tick, 100).unwrap();
+        let now = current(&k).unwrap_or_default();
+        if taken_up.last() != Some(&now) {
+            taken_up.push(now);
+        }
+    }
+    assert_eq!(taken_up, ["goal:eat", "goal:flee", "goal:eat", "goal:flee", "goal:eat", "goal:flee"]);
+    assert!(k.agents["agent:a"].ended_goals.is_empty());
+    assert_eq!(world.events().iter().filter(|e| e.event_type == world::GOAL_CANCELLED).count(), 5, "each goal left was cancelled in the world");
 }
 
 /// Through the composition (no world of the kernel's own) a goal the kernel selects for an actor is returned as a

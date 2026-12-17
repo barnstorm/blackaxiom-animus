@@ -4209,8 +4209,11 @@ impl AnimusKernel {
     /// kernel has no definition for is not adopted, since it cannot plan a goal it has no definition for (spec
     /// 9.2), and is logged as unknown. `goal.cancelled`, `goal.completed` and `goal.expired` for the actor's
     /// current goal clear it, mark the plan for validation and wake the actor: the world's word is final for
-    /// whether the actor still pursues the goal. An end for a goal that is not the actor's current one, another
-    /// individual's goal, or one the actor may not see writes nothing.
+    /// whether the actor still pursues the goal. An end for another individual's goal, or one the actor may not
+    /// see, writes nothing. A goal so ended, current or not, is kept as ended (`AgentRecord::ended_goals`) and is
+    /// not the actor's own choice again until the world sets it (NEXUS 7). The one end that is not kept is the
+    /// world's record of the actor's own choice to leave a goal for another: the actor ended nothing but its
+    /// pursuit, and may come back to it (spec 9.2: the goal is selected among the eligible ones).
     fn project_goal(&mut self, ev: &nexus::Event) {
         let status = if ev.event_type == world::GOAL_SET {
             "SET"
@@ -4242,10 +4245,14 @@ impl AnimusKernel {
             }
         } else {
             // Ended by the world's word, current or not: the actor's own selection does not choose it again until
-            // the world sets it (NEXUS 7).
+            // the world sets it (NEXUS 7). The actor's own cancel, as the world committed it, is not such a word:
+            // it takes nothing from what the actor may choose, and gives back nothing the world has ended.
+            let own_cancel = status == "CANCELLED" && self.is_own_cancel(ev, &id, &name);
             let is_current = self.agents.get(&id).and_then(|a| a.current_goal.as_deref()) == Some(name.as_str());
             if let Some(a) = self.agents.get_mut(&id) {
-                a.ended_goals.insert(name.clone());
+                if !own_cancel {
+                    a.ended_goals.insert(name.clone());
+                }
                 if is_current {
                     a.current_goal = None;
                 }
@@ -4558,6 +4565,21 @@ impl AnimusKernel {
         })
     }
 
+    /// The id of a goal put the kernel makes for an actor: the same for a replay of the same decision (NEXUS §9).
+    fn goal_put_id(&self, agent_id: &str, name: &str, set: bool, tick: Tick) -> String {
+        format!("{}:goal:{}:{}:{}:{}", self.cfg.instance_id, agent_id, name, if set { "set" } else { "cancel" }, tick)
+    }
+
+    /// Whether the world committed `ev` for the cancel the kernel itself put when the actor left goal `name`: the
+    /// event's correlation id is that put's operation id (NEXUS §10: each event identifies its correlation ID). It
+    /// is read from the id alone, so it holds after a load and however many puts were answered since. An event
+    /// that names no operation, or another's, is somebody else's word.
+    fn is_own_cancel(&self, ev: &nexus::Event, agent_id: &str, name: &str) -> bool {
+        let Some(operation) = ev.correlation_id.as_deref() else { return false };
+        let tick = operation.rsplit(':').next().and_then(|t| t.parse::<Tick>().ok());
+        tick.map_or(false, |t| operation == self.goal_put_id(agent_id, name, false, t))
+    }
+
     /// Puts a goal the actor now pursues (`set`), or one it leaves (`cancel`), to the world that owns goals, as
     /// the actor's own `core:set_goal` under the id a replay would resubmit (NEXUS §9), and records the world's
     /// answer and logs it (`goal.put`, with the receipt's code). An actor with no world entity has no goals in
@@ -4567,8 +4589,7 @@ impl AnimusKernel {
         if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
             return;
         }
-        let verb = if set { "set" } else { "cancel" };
-        let command_id = format!("{}:goal:{}:{}:{}:{}", self.cfg.instance_id, agent_id, name, verb, tick);
+        let command_id = self.goal_put_id(agent_id, name, set, tick);
         if self.goal_receipts.contains_key(&command_id) || self.offered_ids.contains_key(&command_id) {
             return;
         }
