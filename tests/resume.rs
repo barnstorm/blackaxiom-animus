@@ -24,11 +24,13 @@ struct Inner {
     events: VecDeque<Event>,
     next_seq: u64,
     watermark: Tick,
+    /// It reports the last event it committed as its cursor, read or not, as EDICT does.
+    at_its_end: bool,
 }
 
 impl Feed {
     fn new(watermark: Tick) -> Self {
-        Feed(Arc::new(Mutex::new(Inner { events: VecDeque::new(), next_seq: 1, watermark })))
+        Feed(Arc::new(Mutex::new(Inner { events: VecDeque::new(), next_seq: 1, watermark, at_its_end: false })))
     }
 
     /// The world commits an event: it goes to the feed under the next sequence number.
@@ -75,7 +77,7 @@ impl WorldProvider for Feed {
         let f = self.0.lock().unwrap();
         Ok(WorldSnapshot {
             revision: f.watermark.to_string(),
-            cursor: f.events.front().map_or(f.next_seq - 1, |e| e.sequence - 1),
+            cursor: f.events.front().filter(|_| !f.at_its_end).map_or(f.next_seq - 1, |e| e.sequence - 1),
             watermark: f.watermark,
             facts: vec![],
         })
@@ -184,6 +186,26 @@ fn a_restored_kernel_resumes_its_providers_stream_after_the_cursor_it_committed(
     assert_eq!(k2.state_hash(), k.state_hash());
 }
 
+
+/// The kernel's content loaded as a snapshot made with no world, as a host loads an actor package, over a world that is
+/// already registered (spec 5.2 step 7): what the world commits between the load and the start reaches the actors at
+/// their first step, and what it committed before the load does not.
+#[test]
+fn what_a_world_commits_between_the_load_and_the_start_reaches_the_actors() {
+    let package = kernel().export_snapshot();
+    let raid = |leader: &str| Value::map([("place", "place:square".into()), ("leader", leader.into())]);
+    let feed = Feed::new(0);
+    feed.0.lock().unwrap().at_its_end = true;
+    feed.commit("example:raid", "place:square", raid("voss"), 0);
+    let mut k = kernel();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    k.restore_snapshot(&package).unwrap();
+    feed.commit("example:raid", "place:square", raid("hale"), 1);
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    assert_eq!(raids(&k.beliefs["agent:a"]), vec![("hale".to_string(), 1)]);
+    assert_eq!(k.resync_count, 0, "nothing was taken for a gap in the stream");
+}
 
 /// A company that sends its two watchmen where its captain believes there is unrest (A5).
 const WATCH: &str = r#"{
