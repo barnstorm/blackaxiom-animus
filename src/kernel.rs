@@ -3330,7 +3330,7 @@ impl AnimusKernel {
     pub fn sync_host_adapter(&mut self, adapter: &mut dyn HostAdapter) -> Result<()> {
         for (agent_id, demand) in adapter.publish_interest() {
             if self.agents.contains_key(&agent_id) {
-                self.set_observation_demand(&agent_id, demand);
+                self.set_observation_demand(&agent_id, demand)?;
             }
         }
         for obs in adapter.observe() {
@@ -3364,7 +3364,7 @@ impl AnimusKernel {
     pub fn step_with_adapter(&mut self, target_tick: Tick, work_budget: usize, adapter: &mut dyn HostAdapter) -> Result<Tick> {
         for (agent_id, demand) in adapter.publish_interest() {
             if self.agents.contains_key(&agent_id) {
-                self.set_observation_demand(&agent_id, demand);
+                self.set_observation_demand(&agent_id, demand)?;
             }
         }
         for obs in adapter.observe() {
