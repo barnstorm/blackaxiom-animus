@@ -111,8 +111,8 @@ pub struct AgentRecord {
     /// grants none.
     pub observer_policies: BTreeSet<String>,
     /// Goals the world ended for this actor (completed, expired or cancelled: NEXUS 7, the world's word is final),
-    /// which its own selection does not choose again until the world sets one of them afresh. Saved with the
-    /// agent; a snapshot from before holds none.
+    /// which its own selection does not choose again until the world sets one of them afresh. A goal the actor
+    /// itself left for another is not among them. Saved with the agent; a snapshot from before holds none.
     pub ended_goals: BTreeSet<String>,
     pub current_goal: Option<String>,
     /// The current goal, when it is uninterruptible and its plan stage proved that no plan reaches it: a failed goal,
