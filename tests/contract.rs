@@ -828,7 +828,9 @@ fn a_narrative_request_naming_an_actor_reaches_the_world_only_when_the_actors_po
     let deliver = &world.intents[0];
     assert_eq!((deliver.actor_ref.as_deref(), deliver.issuer_id.as_str()), (Some("person:a"), "sess:narrative:narrative"));
     assert_eq!(routing(&rep, "req:deliver"), "queued".into());
-    assert!(narrative.inputs.is_empty(), "nothing to tell yet: the final receipt comes at a later B4");
+    // It is told the request was sent (OMEN 16.2: `dispatched`) and not how it ended: the final receipt comes at a later B4.
+    let told: Vec<(&str, &str)> = narrative.inputs.iter().map(|(op, ty, _)| (op.as_str(), ty.as_str())).collect();
+    assert_eq!(told, vec![("sess:narrative:request:req:deliver:dispatched", nexus::contract::INPUT_RECORD_REQUEST_DISPATCHED)]);
     let logged = kernel.filter_events(Some("agent:a"), Some(event::NARRATIVE_REQUEST));
     assert_eq!(logged.iter().map(|e| (e.correlation_id.as_str(), e.reason_code.as_str())).collect::<Vec<_>>(), vec![("req:deliver", "accepted")]);
 

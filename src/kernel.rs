@@ -6862,6 +6862,13 @@ impl AnimusKernel {
         Restored::read(&body)?.apply(&mut scratch);
         given_back(&body, &scratch.snapshot_body(), "")?;
         Restored::read(&body)?.apply(self);
+        // A world registered here that the snapshot holds no cursor for is read from now on, as one registered after the
+        // restore would be: what it commits before the kernel starts reaches the actors (spec 5.2 step 7, 6.3).
+        for (pid, provider) in &self.providers {
+            if !self.provider_cursors.contains_key(pid) {
+                self.provider_cursors.insert(pid.clone(), provider.snapshot().map(|s| s.cursor).unwrap_or(0));
+            }
+        }
         // A world that owns beliefs or goals, present at the restore, holds what the actors believe or pursue beyond
         // the snapshot: it is taken up beside the stream (spec 6.3; addendum A11).
         if let Some(pid) = self.beliefs_provider().map(str::to_string) {

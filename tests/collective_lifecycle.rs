@@ -695,10 +695,10 @@ fn a_restored_kernel_goes_on_with_the_collectives_work_as_the_uninterrupted_one_
 fn a_cohort_the_kernel_contracts_and_expands_conserves_quantities_and_keeps_the_protected_subject() {
     use animus::fidelity::AggregationPolicy;
     use animus::types::FidelityProfile;
-    let mut cfg = KernelConfig::new("an10-cohort", 42);
-    cfg.max_outstanding_requests = 0;
-    let mut k = AnimusKernel::new(cfg);
+    let mut k = AnimusKernel::new(KernelConfig::new("an10-cohort", 42));
     k.start().unwrap();
+    // A kernel does not start with room for no request at all (spec 5.2 step 1); one that is running can have none left.
+    k.cfg.max_outstanding_requests = 0;
     for id in ["agent:guard_a", "agent:guard_b"] {
         let mut a = make_agent(id, &["patrol", "bar"]);
         a.preferences.insert("caution".into(), 300);
