@@ -648,7 +648,7 @@ impl AnimusKernel {
             let sources = self.collective_sources(&def);
             let empty = BeliefStore::default();
             let targets: BTreeSet<String> =
-                sources.iter().flat_map(|s| self.beliefs.get(s).unwrap_or(&empty).subjects_with(&def.target_believed, def.target_equals.as_ref())).collect();
+                sources.iter().flat_map(|s| self.beliefs.get(s).unwrap_or(&empty).subjects_with(&def.target_believed, def.target_equals.as_ref())).map(str::to_string).collect();
             let candidates: Vec<UtilityCandidate> = targets
                 .iter()
                 .filter(|t| self.collective_cooldowns.get(&(def.id.clone(), (*t).clone())).map_or(true, |until| now >= *until))
@@ -743,7 +743,7 @@ impl AnimusKernel {
             .into_iter()
             .map(|s| {
                 Value::map([
-                    ("id", s.as_str().into()),
+                    ("id", s.into()),
                     ("available", bs.get(&s, AFFORDANCE_AVAILABLE).clone()),
                     ("offers", bs.get(&s, AFFORDANCE_OFFERS).clone()),
                     ("at", bs.get(&s, AFFORDANCE_AT).clone()),

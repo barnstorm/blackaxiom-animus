@@ -468,7 +468,7 @@ impl AgentActionDef {
         let (bindings, truncated) = if self.parameters.is_empty() { (vec![Vec::new()], false) } else { self.bindings(beliefs, location) };
         // An action of negative cost is left for the search to refuse.
         let ruled_out = |fact: &str, wanted: &Value| self.cost >= 0 && facts.rule_out(fact, wanted);
-        let usable = |(i, targets): (usize, &Vec<String>)| {
+        let usable = |(i, targets): (usize, &Vec<&str>)| {
             let preconditions = self.filled(&self.preconditions, targets);
             (!preconditions.iter().any(|(fact, wanted)| ruled_out(fact, wanted)))
                 .then(|| (i, GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions, effects: self.filled(&self.predicted_effects, targets) }))
@@ -490,9 +490,9 @@ impl AgentActionDef {
     }
 
     /// The bindings of the action's parameters that the beliefs hold, in the order `ground_at` gives them.
-    fn bindings(&self, beliefs: &BeliefStore, location: Option<&str>) -> (Vec<Vec<String>>, bool) {
+    fn bindings<'a>(&self, beliefs: &'a BeliefStore, location: Option<&str>) -> (Vec<Vec<&'a str>>, bool) {
         let mut truncated = false;
-        let mut bindings: Vec<Vec<String>> = vec![Vec::new()];
+        let mut bindings: Vec<Vec<&str>> = vec![Vec::new()];
         for p in &self.parameters {
             let mut candidates = beliefs.subjects_with(&p.believed, p.equals.as_ref());
             candidates.retain(|c| {
@@ -505,9 +505,9 @@ impl AgentActionDef {
                 })
             });
             if let Some(r) = &p.rank_by {
-                let rank = |c: &String| beliefs.cite(&format!("{c}.{r}")).get("value").and_then(Value::as_int);
+                let rank = |c: &str| format!("{c}.{r}").rsplit_once('.').and_then(|(s, p)| beliefs.belief(s, p)).and_then(|b| b.value.as_int());
                 // Stable: equal ranks keep canonical order.
-                candidates.sort_by(|a, b| rank(b).cmp(&rank(a)));
+                candidates.sort_by_cached_key(|c| std::cmp::Reverse(rank(c)));
             }
             let mut next = Vec::new();
             'outer: for b in &bindings {
@@ -518,7 +518,7 @@ impl AgentActionDef {
                     }
                     let mut nb = Vec::with_capacity(self.parameters.len());
                     nb.extend_from_slice(b);
-                    nb.push(c.clone());
+                    nb.push(*c);
                     next.push(nb);
                 }
             }
@@ -528,7 +528,7 @@ impl AgentActionDef {
     }
 
     /// The id of the grounding that binds the parameters, in order, to `targets`: `id?name=value&...`.
-    fn bound_id(&self, targets: &[String]) -> String {
+    fn bound_id(&self, targets: &[&str]) -> String {
         let mut id = self.id.clone();
         for (i, (p, target)) in self.parameters.iter().zip(targets).enumerate() {
             id.push(if i == 0 { '?' } else { '&' });
@@ -540,19 +540,24 @@ impl AgentActionDef {
     }
 
     /// The planning action with the parameters bound, in order, to `targets`.
-    fn bound(&self, targets: &[String]) -> GoapAction {
+    fn bound(&self, targets: &[&str]) -> GoapAction {
         GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions: self.filled(&self.preconditions, targets), effects: self.filled(&self.predicted_effects, targets) }
     }
 
     /// Facts with each `{parameter}` in them replaced by its target.
-    fn filled(&self, facts: &GoapState, targets: &[String]) -> GoapState {
+    fn filled(&self, facts: &GoapState, targets: &[&str]) -> GoapState {
         let fill = |text: &str| -> String {
             let mut out = text.to_string();
             for (p, target) in self.parameters.iter().zip(targets) {
-                if !out.contains('{') {
-                    break;
+                // Each `{name}` in turn, and nothing inside what took its place.
+                let mut from = 0;
+                while let Some(at) = out[from..].find('{').map(|i| from + i) {
+                    from = at + 1;
+                    if out[from..].strip_prefix(p.name.as_str()).map_or(false, |rest| rest.starts_with('}')) {
+                        out.replace_range(at..=from + p.name.len(), target);
+                        from = at + target.len();
+                    }
                 }
-                out = out.replace(&format!("{{{}}}", p.name), target);
             }
             out
         };

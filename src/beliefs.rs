@@ -456,11 +456,11 @@ impl BeliefStore {
 
     /// Subjects for which a belief about `predicate` is held (with exactly `equals`, if given), in canonical order.
     /// An unknown value never counts as a candidate.
-    pub fn subjects_with(&self, predicate: &str, equals: Option<&Value>) -> Vec<String> {
+    pub fn subjects_with(&self, predicate: &str, equals: Option<&Value>) -> Vec<&str> {
         self.beliefs
             .iter()
             .filter(|((_, p), b)| p == predicate && b.value != Value::Unknown && equals.map_or(true, |e| &b.value == e))
-            .map(|((s, _), _)| s.clone())
+            .map(|((s, _), _)| s.as_str())
             .collect()
     }
 
