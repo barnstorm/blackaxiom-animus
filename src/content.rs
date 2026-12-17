@@ -993,6 +993,8 @@ impl AgentPackage {
         cfg.max_planning_expansions = self.max_planning_expansions;
         cfg.max_agents = cfg.max_agents.max(self.agents.len());
         cfg.max_queue_depth = cfg.max_queue_depth.max(self.agents.iter().map(|a| a.beliefs.len()).sum::<usize>() + 64);
+        // However many the package brings to life, each tick they perceive what the world did by then.
+        cfg.catch_up = true;
         let mut kernel = AnimusKernel::new(cfg);
         // What the kernel was instantiated from (A12: "Save content and provider hashes"): saved with the snapshot.
         kernel.content = Some(crate::kernel::ContentIdentity { package_id: self.package_id.clone(), version: self.version.clone(), hash: self.package_hash() });

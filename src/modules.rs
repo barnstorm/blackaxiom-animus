@@ -121,13 +121,14 @@ pub struct TaskAssignment {
 /// Deterministic matching of faction tasks to eligible members scored by reward, travel cost,
 /// and existing obligations (spec 14.2). A member's existing obligations are the intents it has open, as the
 /// kernel counts them (`AnimusKernel::open_intent_counts`): each costs it 50.
-pub fn assign_tasks(
+pub fn assign_tasks<'a>(
     tasks: &[FactionTask],
-    agents: &BTreeMap<String, AgentRecord>,
+    agents: impl IntoIterator<Item = (&'a String, &'a AgentRecord)>,
     travel_costs: &BTreeMap<(String, String), i64>,
     open_intents: &BTreeMap<String, usize>,
     now: Tick,
 ) -> Vec<TaskAssignment> {
+    let agents: Vec<&AgentRecord> = agents.into_iter().map(|(_, a)| a).collect();
     let mut assignments = Vec::new();
     let mut assigned_agents: BTreeSet<String> = BTreeSet::new();
     let mut sorted_tasks: Vec<&FactionTask> = tasks.iter().collect();
@@ -135,7 +136,7 @@ pub fn assign_tasks(
 
     for task in sorted_tasks {
         let mut candidates: Vec<(i64, String)> = agents
-            .values()
+            .iter()
             .filter(|a| {
                 !assigned_agents.contains(&a.agent_id)
                     && a.memberships.contains(&task.faction_id)

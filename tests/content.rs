@@ -86,6 +86,7 @@ fn loaded_content_plans_from_beliefs_like_hand_built_content() {
     // The same package always produces the same kernel state.
     let mut a = pkg.instantiate().unwrap();
     let mut b = foraging().instantiate().unwrap();
+    assert!(a.cfg.catch_up, "a kernel made from a package perceives each tick all its world did");
     a.step(5, 100).unwrap();
     b.step(5, 100).unwrap();
     assert_eq!(a.state_hash(), b.state_hash());

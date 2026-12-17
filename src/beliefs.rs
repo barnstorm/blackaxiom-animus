@@ -1,7 +1,7 @@
 //! Agent perception, knowledge, beliefs, inference rules, and episodic memory (spec 8, V-005).
 //! Separates authoritative world facts from agent-accessible beliefs.
 
-use nexus::{Tick, Value};
+use nexus::{Shared, SharedMap, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,10 +184,13 @@ impl BeliefDecayRule {
 /// (addendum A8: the world owns them). The key is `<other>.<dimension>`; the value is the dimension's value as
 /// the world last committed it. The kernel writes it from the world's committed events and never from a local
 /// estimate; the agent asks the world to change one (`AnimusKernel::request_relationship_update`).
+///
+/// A copy shares the beliefs and the episodes with the store it was made from: a decision is put its subject's whole
+/// store (spec 10.2: "an immutable belief snapshot"), and each tick keeps every store to go back to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BeliefStore {
-    pub beliefs: BTreeMap<(String, String), Belief>,
-    pub episodes: VecDeque<Observation>,
+    pub beliefs: SharedMap<(String, String), Belief>,
+    pub episodes: VecDeque<Shared<Observation>>,
     pub max_episodes: usize,
     pub relationships: BTreeMap<String, i64>,
 }
@@ -195,7 +198,7 @@ pub struct BeliefStore {
 impl BeliefStore {
     pub fn new(max_episodes: usize) -> Self {
         BeliefStore {
-            beliefs: BTreeMap::new(),
+            beliefs: SharedMap::new(),
             episodes: VecDeque::new(),
             max_episodes: max_episodes.max(1),
             relationships: BTreeMap::new(),
@@ -210,7 +213,7 @@ impl BeliefStore {
         if self.episodes.len() >= self.max_episodes {
             self.episodes.pop_front();
         }
-        self.episodes.push_back(obs);
+        self.episodes.push_back(obs.into());
     }
 
     pub fn observe(&mut self, obs: Observation) {
@@ -281,24 +284,39 @@ impl BeliefStore {
     /// fact keys (`subject.predicate`) that were removed, so plans resting on them can be invalidated. Inferred
     /// beliefs are left alone (they stand on their premises), and so is a belief confirmed this tick.
     pub fn fade(&mut self, tick: Tick, archetype: &str, rules: &[BeliefDecayRule]) -> Vec<String> {
-        let mut gone = Vec::new();
-        self.beliefs.retain(|(s, p), b| {
+        // Only a belief that fades is written, or it would be copied for every tick that only looks at it.
+        let mut faded: Vec<((String, String), Option<i64>)> = Vec::new();
+        for (key, b) in &self.beliefs {
             if b.expiry_tick.map_or(false, |exp| tick >= exp) {
-                gone.push(format!("{s}.{p}"));
-                return false;
+                faded.push((key.clone(), None));
+                continue;
             }
             if b.inferred || b.updated_tick >= tick {
-                return true;
+                continue;
             }
-            if let Some(r) = BeliefDecayRule::select(rules, archetype, p).filter(|r| r.per_tick > 0) {
-                b.confidence = (b.confidence - r.per_tick).max(0);
-                if b.confidence <= r.forget_at.max(0) {
-                    gone.push(format!("{s}.{p}"));
-                    return false;
+            if let Some(r) = BeliefDecayRule::select(rules, archetype, &key.1).filter(|r| r.per_tick > 0) {
+                let left = (b.confidence - r.per_tick).max(0);
+                if left <= r.forget_at.max(0) {
+                    faded.push((key.clone(), None));
+                } else if left != b.confidence {
+                    faded.push((key.clone(), Some(left)));
                 }
             }
-            true
-        });
+        }
+        let mut gone = Vec::new();
+        for (key, left) in faded {
+            match left {
+                None => {
+                    self.beliefs.remove(&key);
+                    gone.push(format!("{}.{}", key.0, key.1));
+                }
+                Some(left) => {
+                    if let Some(b) = self.beliefs.get_mut(&key) {
+                        b.confidence = left;
+                    }
+                }
+            }
+        }
         gone
     }
 
@@ -383,12 +401,12 @@ impl BeliefStore {
     /// Converts beliefs to a flat symbolic map (`subject.predicate -> value`) for GOAP planning.
     /// What the agent remembers about `subject.predicate`: each episode, oldest first, as data.
     pub fn recall(&self, subject: &str, predicate: &str) -> Vec<Value> {
-        self.episodes.iter().filter(|e| e.subject == subject && e.predicate == predicate).map(Observation::to_value).collect()
+        self.episodes.iter().filter(|e| e.subject == subject && e.predicate == predicate).map(|o| o.to_value()).collect()
     }
 
     /// Everything the agent remembers about `subject`, whatever the predicate, oldest first.
     pub fn recall_about(&self, subject: &str) -> Vec<Value> {
-        self.episodes.iter().filter(|e| e.subject == subject).map(Observation::to_value).collect()
+        self.episodes.iter().filter(|e| e.subject == subject).map(|o| o.to_value()).collect()
     }
 
     /// Subjects for which a belief about `predicate` is held (with exactly `equals`, if given), in canonical order.
@@ -443,7 +461,7 @@ impl BeliefStore {
         }
         // Written only when there is any, so a snapshot from before memory was saved keeps its hash.
         if !self.episodes.is_empty() {
-            m.insert("episodes".to_string(), Value::List(self.episodes.iter().map(Observation::to_value).collect()));
+            m.insert("episodes".to_string(), Value::List(self.episodes.iter().map(|o| o.to_value()).collect()));
         }
         Value::Map(m)
     }

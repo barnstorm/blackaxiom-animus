@@ -578,6 +578,78 @@ fn carried_events_stop_at_their_limit_and_nothing_is_lost() {
     assert_eq!(k.filter_events(Some("edict:world"), Some(event::OBSERVATION_BACKLOG)).len(), 1, "the refusal is reported");
 }
 
+/// A world whose journal holds `0` events, read a page at a time.
+struct BusyWorld(u64);
+
+impl Provider for BusyWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        ServiceDescriptor::new("edict:world", "facts", "1")
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(Frontier { revision: Revision(format!("r{}", self.0)), cursor: self.0, tick: 0 })
+    }
+    fn query_at(&self, _f: Option<&Frontier>, _q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+        Ok(ProjectionPage { frontier: self.get_frontier("w")?, items: vec![] })
+    }
+    fn read_events(&self, _scope: &str, after: nexus::Cursor, _through: Option<nexus::Cursor>, _f: &nexus::EventFilter, _o: &Observer, limit: usize) -> Result<EventPage> {
+        let last = self.0.min(after + limit as u64);
+        Ok(EventPage { events: (after + 1..=last).map(news_event).collect(), next_cursor: last, frontier: self.get_frontier("w")? })
+    }
+}
+
+/// Spec 13: "Expose separate budgets for ... event processing". How much there is to perceive grows with the actors
+/// there are to act and to see it. With one pass of the queue a tick, an instance past some size fell behind for good:
+/// its actors decided from a world many ticks old, and stopped living. Told to catch up, a tick delivers all its worlds
+/// have committed, by either feed, in order, with no more waiting than the queue and the carried limit hold; a kernel
+/// made from a package does so unless its host says otherwise.
+#[test]
+fn a_kernel_told_to_catch_up_perceives_in_one_tick_all_its_world_did() {
+    let crowd = |catch_up: bool| {
+        let mut cfg = KernelConfig::new("busy", 1);
+        cfg.max_queue_depth = 4;
+        cfg.max_carried_events = 300;
+        cfg.catch_up = catch_up;
+        let mut k = AnimusKernel::new(cfg);
+        for i in 0..6 {
+            k.create_agent(AgentRecord::new(&format!("agent:{i}"), "watcher")).unwrap();
+        }
+        k.perception_rules = vec![news_rule()];
+        k
+    };
+    let newest = |k: &AnimusKernel| -> Vec<Value> { k.agents.keys().map(|id| held(k, id, "counter.news")).collect() };
+    let in_order = |k: &AnimusKernel| {
+        let notes: Vec<i64> = k.beliefs["agent:5"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+        assert_eq!(notes, (937..=1000).collect::<Vec<i64>>(), "every event, in order");
+        assert_eq!((k.backpressure_rejections, k.deferred_events(), k.deferred_observations()), (0, 0, 0));
+        assert_eq!(k.filter_events(None, Some(event::OBSERVATION_BACKLOG)).len(), 0);
+    };
+
+    // A world behind the NEXUS contract.
+    let observer = Observer::unrestricted("animus");
+    let mut k = crowd(true);
+    k.start().unwrap();
+    DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &BusyWorld(1000), &observer, 100).unwrap();
+    assert_eq!(newest(&k), vec![Value::Int(1000); 6]);
+    in_order(&k);
+    let mut k = crowd(false);
+    k.start().unwrap();
+    DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &BusyWorld(1000), &observer, 100).unwrap();
+    assert!(k.deferred_events() > 200, "one pass: {} carried", k.deferred_events());
+
+    // A provider of the kernel's own.
+    let mut k = crowd(true);
+    let feed = Feed::default();
+    k.register_provider(Box::new(feed.clone())).unwrap();
+    for i in 1..=1000u64 {
+        feed.commit(i, "x", Value::map([("note", (i as i64).into())]), None);
+    }
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert_eq!(newest(&k), vec![Value::Int(1000); 6]);
+    assert_eq!(cursor_of(&k), 1000);
+    in_order(&k);
+}
+
 /// A world behind the NEXUS contract that holds facts, and whose journal can answer that the kernel's cursor is past
 /// its head (`STALE_CURSOR`) or that the history after it is gone.
 struct FactWorld {

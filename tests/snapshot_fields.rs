@@ -122,6 +122,7 @@ fn configure(k: &mut AnimusKernel) {
     k.cfg.max_planning_expansions = 500;
     k.cfg.max_outstanding_requests = 77;
     k.cfg.max_queue_depth = 2;
+    k.cfg.catch_up = false;
     k.cfg.min_fidelity_residence_ticks = 4;
     k.cfg.goal_hysteresis = 33;
     k.cfg.failure_cooldown_ticks = 7;
