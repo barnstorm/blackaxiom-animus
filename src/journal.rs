@@ -1,7 +1,11 @@
-//! The operation journal: every intent the kernel issued, and which of them are open (spec 11.1, 11.3).
+//! The operation journal: every intent the kernel issued, and which of them are open (spec 11.1, 11.3); and the
+//! decision journal (spec 19).
 
+use crate::kernel::KernelEvent;
 use crate::types::ActionIntent;
-use nexus::SharedMap;
+use crate::vocabulary::event;
+use nexus::{Shared, SharedMap};
+use std::collections::VecDeque;
 use std::ops::Deref;
 
 /// Every intent by its id, as a map of them reads, kept so that asking for the open ones costs what is open and not
@@ -94,3 +98,59 @@ impl PartialEq for IntentJournal {
 }
 
 impl Eq for IntentJournal {}
+
+/// The decision journal's kept events, oldest first, and where the latest word on each actor's goals and plans is among
+/// them, so that an event can name what caused it without the journal being read back.
+#[derive(Clone, Debug, Default)]
+pub struct EventLog {
+    events: VecDeque<Shared<KernelEvent>>,
+    /// Entity, event type and correlation id of each goal and plan event, and how many events had been kept with it.
+    latest: SharedMap<(String, String, String), u64>,
+    kept: u64,
+}
+
+impl EventLog {
+    pub fn push(&mut self, event: KernelEvent) {
+        self.kept += 1;
+        if matches!(event.event_type.as_str(), event::GOAL_SELECTED | event::PLAN_GENERATED) {
+            self.latest.insert((event.entity.clone(), event.event_type.clone(), event.correlation_id.clone()), self.kept);
+        }
+        self.events.push_back(event.into());
+    }
+
+    pub fn pop_front(&mut self) {
+        self.events.pop_front();
+    }
+
+    pub fn clear(&mut self) {
+        *self = EventLog::default();
+    }
+
+    /// The newest event, to say more of; who it is about, its type and what it answers stay as they were pushed.
+    pub fn last_mut(&mut self) -> Option<&mut KernelEvent> {
+        self.events.back_mut().map(|e| &mut **e)
+    }
+
+    /// Which of the kept events is the latest goal or plan event of `entity` that answers `correlation_id`.
+    pub fn latest(&self, entity: &str, event_type: &str, correlation_id: &str) -> Option<usize> {
+        let at = *self.latest.get(&(entity.to_string(), event_type.to_string(), correlation_id.to_string()))?;
+        let gone = self.kept - self.events.len() as u64;
+        (at > gone).then(|| (at - gone - 1) as usize)
+    }
+}
+
+impl Deref for EventLog {
+    type Target = VecDeque<Shared<KernelEvent>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+impl FromIterator<KernelEvent> for EventLog {
+    fn from_iter<I: IntoIterator<Item = KernelEvent>>(events: I) -> EventLog {
+        let mut log = EventLog::default();
+        events.into_iter().for_each(|e| log.push(e));
+        log
+    }
+}

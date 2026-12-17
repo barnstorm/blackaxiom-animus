@@ -9,7 +9,7 @@ use crate::agency::{
 use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
-use crate::journal::IntentJournal;
+use crate::journal::{EventLog, IntentJournal};
 use crate::fidelity::{AggregateCohort, AggregationPolicy, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
 use crate::motivation::{held_goal, held_goal_with_completion, predicate_met, select_goal, select_goal_by_score, suffix_entry_preconditions, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityBreakdown};
@@ -363,7 +363,7 @@ fn collect_cited_belief_events(cited: &[Value], out: &mut Vec<String>) {
 fn collect_belief_key_events<'a>(bs: &BeliefStore, keys: impl IntoIterator<Item = &'a str>, out: &mut Vec<String>) {
     for key in keys {
         if let Some((subject, predicate)) = crate::content::split_fact(key) {
-            if let Some(b) = bs.beliefs.get(&(subject.to_string(), predicate.to_string())) {
+            if let Some(b) = bs.belief(subject, predicate) {
                 collect_evidence_events(&b.evidence, out);
             }
         }
@@ -488,11 +488,62 @@ enum PlanInput {
 
 impl PlanInput {
     /// The input revision kept with the plan.
-    fn revision_of(self, request: &crate::decision::PlanRequest) -> String {
+    fn revision_of(self, request: crate::decision::PlanRequest) -> InputRevision {
         match self {
-            PlanInput::Revision(r) => r,
-            PlanInput::Request | PlanInput::Stale => request.revision(),
+            PlanInput::Revision(r) => r.into(),
+            PlanInput::Request | PlanInput::Stale => request.into(),
         }
+    }
+}
+
+/// The input revision of a plan an actor holds (spec 10.2): as a provider or a snapshot gave it, or of the request the
+/// kernel's own search answered, hashed when somebody first asks for it. Most plans are replaced before anyone does,
+/// and a request shares the beliefs it holds with the actor, so keeping one costs less than hashing it.
+#[derive(Clone, Debug)]
+struct InputRevision {
+    request: Option<Shared<crate::decision::PlanRequest>>,
+    hash: std::sync::OnceLock<String>,
+}
+
+impl InputRevision {
+    fn as_str(&self) -> &str {
+        self.hash.get_or_init(|| self.request.as_ref().map(|r| r.revision()).unwrap_or_default())
+    }
+}
+
+impl From<String> for InputRevision {
+    fn from(hash: String) -> InputRevision {
+        InputRevision { request: None, hash: hash.into() }
+    }
+}
+
+impl From<crate::decision::PlanRequest> for InputRevision {
+    fn from(request: crate::decision::PlanRequest) -> InputRevision {
+        InputRevision { request: Some(request.into()), hash: std::sync::OnceLock::new() }
+    }
+}
+
+impl PartialEq for InputRevision {
+    fn eq(&self, other: &InputRevision) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+/// Who the actors are in their worlds' words, as they stand now: made once for a batch of events, so that each event
+/// finds whom it concerns by name instead of asking every actor.
+#[derive(Default)]
+struct Embodied {
+    /// For each world an actor has an entity in, that entity and the actor's id.
+    by_world: BTreeMap<String, BTreeMap<String, String>>,
+    /// The actors, in id order, whose entity (`AgentRecord::entity_id`: their own id when they have none) this is.
+    by_entity: BTreeMap<String, Vec<String>>,
+    /// The actors the host let read something besides.
+    granted: Vec<String>,
+}
+
+impl Embodied {
+    fn as_entity(&self, entity: &str) -> &[String] {
+        self.by_entity.get(entity).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -583,7 +634,7 @@ struct CycleState {
     agents: SharedMap<String, AgentRecord>,
     beliefs: SharedMap<String, BeliefStore>,
     plans: SharedMap<String, ActivePlan>,
-    plan_input_revisions: SharedMap<String, String>,
+    plan_input_revisions: SharedMap<String, InputRevision>,
     goal_choices: SharedMap<String, Vec<UtilityBreakdown>>,
     intent_basis: SharedMap<String, Value>,
     intent_basis_order: VecDeque<String>,
@@ -607,7 +658,7 @@ struct CycleState {
     scheduled_events: SharedMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
     executed_scheduled: Vec<ScheduledEvent>,
-    event_log: VecDeque<Shared<KernelEvent>>,
+    event_log: EventLog,
     decision_records: Vec<DecisionRecord>,
     journal_seq: u64,
     activities: BTreeMap<String, ActivityInstance>,
@@ -844,7 +895,7 @@ pub struct AnimusKernel {
     pub beliefs: SharedMap<String, BeliefStore>,
     pub plans: SharedMap<String, ActivePlan>,
     /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
-    plan_input_revisions: SharedMap<String, String>,
+    plan_input_revisions: SharedMap<String, InputRevision>,
     pub need_rules: Vec<NeedRule>,
     pub goals: Vec<GoalDef>,
     pub actions: Vec<AgentActionDef>,
@@ -942,7 +993,7 @@ pub struct AnimusKernel {
     pub executed_scheduled: Vec<ScheduledEvent>,
     /// The decision journal (spec 19; `nexus::journal::DECISION`): the bounded structured events the kernel serves
     /// through `read_events`, saved in the snapshot (`/journal/events`) and left out of the state hash ([`UNHASHED`]).
-    pub event_log: VecDeque<Shared<KernelEvent>>,
+    pub event_log: EventLog,
     pub max_event_log: usize,
     /// Every event ever recorded, past what the bound keeps: the journal's head (NEXUS §10), so the frontier
     /// and the ids of its entries stay monotone when the log is full. Saved with the journal (`/journal/head`,
@@ -1096,7 +1147,7 @@ impl AnimusKernel {
             scheduled_events: SharedMap::new(),
             cancelled_tokens: BTreeSet::new(),
             executed_scheduled: Vec::new(),
-            event_log: VecDeque::new(),
+            event_log: EventLog::default(),
             max_event_log: 4096,
             journal_seq: 0,
             activities: BTreeMap::new(),
@@ -2866,7 +2917,7 @@ impl AnimusKernel {
             self.event_log.pop_front();
         }
         self.journal_seq += 1;
-        self.event_log.push_back(Shared::new(KernelEvent {
+        self.event_log.push(KernelEvent {
             tick: self.tick,
             instance_id: self.cfg.instance_id.clone(),
             entity: entity.into(),
@@ -2877,14 +2928,14 @@ impl AnimusKernel {
             work,
             detail: Value::Null,
             cause_event_ids: Vec::new(),
-        }));
+        });
     }
 
     /// Attaches deduplicated, acyclic causal event identifiers to the event just recorded (NEXUS §10; NX-R01.T3).
     /// Drops empty identifiers and any self/forward `animus:ev:<n>` reference (`n >= self.journal_seq`).
     fn attach_causes_to_last_event(&mut self, causes: Vec<String>) {
         let current_seq = self.journal_seq;
-        let Some(last) = self.event_log.back_mut() else { return };
+        let Some(last) = self.event_log.last_mut() else { return };
         for c in causes {
             if c.is_empty() {
                 continue;
@@ -2901,15 +2952,10 @@ impl AnimusKernel {
     }
 
     /// The `animus:ev:<seq>` identifier of the most recent kept decision-journal event matching
-    /// `(entity, event_type, correlation_id)`, if still retained in `event_log`.
+    /// `(entity, event_type, correlation_id)`, if still retained in `event_log`: a goal or plan event.
     fn last_decision_event_id(&self, entity: &str, event_type: &str, correlation_id: &str) -> Option<String> {
         let first_kept = self.journal_seq.saturating_sub(self.event_log.len() as u64);
-        self.event_log
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, e)| e.entity == entity && e.event_type == event_type && e.correlation_id == correlation_id)
-            .map(|(i, _)| format!("animus:ev:{}", first_kept + i as u64 + 1))
+        self.event_log.latest(entity, event_type, correlation_id).map(|i| format!("animus:ev:{}", first_kept + i as u64 + 1))
     }
 
     /// Causal event identifiers behind a dispatched intent (decision-journal `plan.generated` / `goal.selected`
@@ -2943,7 +2989,7 @@ impl AnimusKernel {
 
     /// Attaches what a decision rested on to the event just recorded (`KernelEvent::detail`).
     fn detail_last_event(&mut self, detail: Value) {
-        if let Some(e) = self.event_log.back_mut() {
+        if let Some(e) = self.event_log.last_mut() {
             e.detail = detail;
         }
     }
@@ -3044,7 +3090,7 @@ impl AnimusKernel {
 
     /// Returns the input revision (SHA-256 of `PlanRequest`) recorded on `agent_id`'s active plan (spec §10.2, tw 406).
     pub fn plan_input_revision(&self, agent_id: &str) -> Option<&str> {
-        self.plan_input_revisions.get(agent_id).map(String::as_str)
+        self.plan_input_revisions.get(agent_id).map(InputRevision::as_str)
     }
 
     /// Configures a separate completion predicate for `goal_id` (spec §9.2, tw 408).
@@ -3138,8 +3184,7 @@ impl AnimusKernel {
                 let (action_id, _) = crate::motivation::split_grounded(step);
                 if let Some(def) = request.actions.iter().find(|a| a.id == action_id) {
                     cost = cost.saturating_add(def.cost);
-                    let (grounded, _) = def.ground_at(&request.beliefs, request.agent.location.as_deref());
-                    if let Some(g) = grounded.into_iter().find(|c| &c.id == step) {
+                    if let Some(g) = def.ground_step(&request.beliefs, request.agent.location.as_deref(), step) {
                         deps.extend(g.preconditions.keys().cloned());
                     }
                 }
@@ -3147,9 +3192,10 @@ impl AnimusKernel {
             ActivePlan { goal_id: request.goal.id.clone(), steps, next_step: 0, cost, dependencies: deps, valid: true }
         };
         // Case A: a remaining suffix is directly valid from current beliefs (e.g., an intermediate fact already holds).
+        let state = crate::motivation::believed_state(&request.agent, &request.beliefs);
         for k in 0..rem.len() {
             let suffix = &rem[k..];
-            if crate::motivation::check_plan(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, suffix).is_ok()
+            if crate::motivation::check_steps(&request.agent, &request.beliefs, &state, &request.goal, &request.actions, &request.excluded, suffix).is_ok()
                 && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(suffix, &request.actions)))
             {
                 return Some(build_plan(suffix.to_vec()));
@@ -3913,15 +3959,34 @@ impl AnimusKernel {
     /// The observations the perception rules yield for one event, to the agents it may reach. Visibility bounds
     /// every sensor (V-005): only existing agents the event may reach. A public event reaches every agent that
     /// hears broadcasts, and no observer is built for it. `pid` is the source each observation is named under.
-    fn observations_of(&self, pid: &str, ev: &nexus::Event, now: Tick) -> Vec<Observation> {
+    fn observations_of(&self, pid: &str, ev: &nexus::Event, who: &Embodied, now: Tick) -> Vec<Observation> {
+        // Who may see it is asked only of an event some rule makes something of: most of what a world commits back are
+        // the echoes of the actors' own beliefs, one for each belief put, and asking every actor about each of them
+        // costs the square of how many there are.
+        let rules: Vec<&PerceptionRule> = self.perception_rules.iter().filter(|rule| rule.event_type == "*" || rule.event_type == ev.event_type).collect();
+        if rules.is_empty() {
+            return Vec::new();
+        }
         let public = ev.visibility == PUBLIC_POLICY;
         let visible: Vec<String> = if public {
             self.agents.keys().filter(|id| self.hears_broadcasts(id)).cloned().collect()
+        } else if ev.visibility == WITNESSED {
+            let mut seen_by = BTreeSet::new();
+            for witness in ev.witnesses() {
+                seen_by.extend(who.as_entity(&witness).iter().cloned());
+                if self.agents.contains_key(&witness) {
+                    seen_by.insert(witness);
+                }
+            }
+            seen_by.into_iter().collect()
+        } else if let Some(holder) = ev.visibility.strip_prefix(world::BELIEF_POLICY_PREFIX) {
+            let may = who.as_entity(holder).iter().chain(&who.granted).filter(|id| may_see(ev, id, &self.agents[*id]));
+            may.cloned().collect::<BTreeSet<String>>().into_iter().collect()
         } else {
             self.agents.iter().filter(|(id, a)| may_see(ev, id, a)).map(|(id, _)| id.clone()).collect()
         };
-        self.perception_rules
-            .iter()
+        rules
+            .into_iter()
             .flat_map(|rule| rule.observe(&ev.event_type, &subject_of(ev), &ev.payload, &visible, now, pid))
             .map(|mut obs| {
                 if !ev.event_id.is_empty() {
@@ -3940,43 +4005,51 @@ impl AnimusKernel {
     ///
     /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
     /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
-    fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, now: Tick) {
-        let observed = self.observations_of(pid, ev, now);
-        self.perceive_with(ev, observed);
+    fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, who: &Embodied, now: Tick) {
+        let observed = self.observations_of(pid, ev, who, now);
+        self.perceive_with(ev, who, observed);
     }
 
     /// Applies an event whose observations are computed: the projections from the event (spec 5.3 step 2), then
     /// each observation carried to the queue (step 3). Neither depends on the other: the projections write where
     /// an actor is and what it holds, and visibility reads what an actor is.
-    fn perceive_with(&mut self, ev: &nexus::Event, observed: Vec<Observation>) {
-        self.project_location(ev);
-        self.project_relationship(ev);
-        self.project_membership(ev);
-        self.project_capability(ev);
-        self.project_belief(ev);
-        self.project_goal(ev);
+    fn perceive_with(&mut self, ev: &nexus::Event, who: &Embodied, observed: Vec<Observation>) {
+        self.project_location(ev, who);
+        self.project_relationship(ev, who);
+        self.project_membership(ev, who);
+        self.project_capability(ev, who);
+        self.project_belief(ev, who);
+        self.project_goal(ev, who);
         for obs in observed {
             self.carry_observation(obs);
         }
     }
 
-    /// Who the actors are in the world's own words: for each world an actor of this kernel has an entity in, that
-    /// entity and the actor's id.
-    fn actor_bindings(&self) -> BTreeMap<String, BTreeMap<String, String>> {
-        let mut bindings = BTreeMap::<String, BTreeMap<String, String>>::new();
-        for agent in self.agents.values() {
+    fn embodied(&self) -> Embodied {
+        let mut who = Embodied::default();
+        for (id, agent) in &self.agents {
+            let named = agent.entity_id();
             if let Some(entity) = &agent.world_entity {
-                bindings.entry(entity.instance_id.clone()).or_default().insert(agent.entity_id(), agent.agent_id.clone());
+                who.by_world.entry(entity.instance_id.clone()).or_default().insert(named.clone(), agent.agent_id.clone());
             }
+            if !agent.observer_policies.is_empty() {
+                who.granted.push(id.clone());
+            }
+            who.by_entity.entry(named).or_default().push(id.clone());
         }
-        bindings
+        who
+    }
+
+    /// The actors whose entity is `entity` and that may see `ev`, in id order.
+    fn concerned(&self, ev: &nexus::Event, who: &Embodied, entity: &str) -> Vec<String> {
+        who.as_entity(entity).iter().filter(|id| may_see(ev, id, &self.agents[*id])).cloned().collect()
     }
 
     /// The event as the composition delivers it: as it was committed, with the actor ids of the entities it names
     /// added under `agents` for the perception rules. Its payload, its parties and its visibility are its own.
-    fn nexus_view(&self, event: &nexus::Event, bindings: &BTreeMap<String, BTreeMap<String, String>>) -> nexus::Event {
+    fn nexus_view(&self, event: &nexus::Event, who: &Embodied) -> nexus::Event {
         let mut view = event.clone();
-        if let Some(actors) = bindings.get(&event.source) {
+        if let Some(actors) = who.by_world.get(&event.source) {
             let fields = event.actor_fields(|entity| actors.get(entity).cloned());
             if !fields.is_empty() {
                 let mut payload = view.payload.as_map().cloned().unwrap_or_default();
@@ -4034,18 +4107,17 @@ impl AnimusKernel {
     /// event is not asked: an actor's own whereabout is not information it may lack (5.3 applies events to
     /// the projections in step 2 and sorts observations by visibility in step 3). An event that does not say
     /// where writes nothing: nothing is guessed.
-    fn project_location(&mut self, ev: &nexus::Event) {
+    fn project_location(&mut self, ev: &nexus::Event, who: &Embodied) {
         if ev.event_type != world::INDIVIDUAL_ARRIVED {
             return;
         }
         let Some(individual) = ev.payload.get("individual").and_then(Value::as_str) else { return };
         let Some(place) = ev.payload.get("place").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
-        let written: Vec<String> = self.agents.iter().filter(|(_, a)| a.entity_id() == individual).map(|(id, _)| id.clone()).collect();
-        for id in written {
-            if let Some(a) = self.agents.get_mut(&id) {
+        for id in who.as_entity(individual) {
+            if let Some(a) = self.agents.get_mut(id) {
                 a.location = Some(place.to_string());
             }
-            self.record_caused_event(&id, event::LOCATION_PROJECTED, place, "COMMITTED", vec![ev.event_id.clone()]);
+            self.record_caused_event(id, event::LOCATION_PROJECTED, place, "COMMITTED", vec![ev.event_id.clone()]);
         }
     }
 
@@ -4054,7 +4126,7 @@ impl AnimusKernel {
     /// `value`. Only an actor that is `from`, and that may see the event, writes `<to>.<dimension>`; what
     /// others feel about the actor, a stranger's relationship, and a concealed dealing (addendum A8) are not
     /// its summary. Nothing is estimated: the value is the world's.
-    fn project_relationship(&mut self, ev: &nexus::Event) {
+    fn project_relationship(&mut self, ev: &nexus::Event, who: &Embodied) {
         if ev.event_type != world::RELATIONSHIP_DIMENSION_CHANGED {
             return;
         }
@@ -4062,14 +4134,9 @@ impl AnimusKernel {
         let Some(value) = ev.payload.get("value").and_then(Value::as_int) else { return };
         let parties = subjects_of(ev);
         let [from, to] = parties.as_slice() else { return };
-        // (actor, the key its summary is written under)
-        let written: Vec<(String, String)> = self
-            .agents
-            .iter()
-            .filter(|(id, a)| a.entity_id() == *from && may_see(ev, id, a))
-            .map(|(id, _)| (id.clone(), format!("{to}.{dimension}")))
-            .collect();
-        for (id, key) in written {
+        // The key the actor's summary is written under.
+        let key = format!("{to}.{dimension}");
+        for id in self.concerned(ev, who, from) {
             if let Some(bs) = self.beliefs.get_mut(&id) {
                 bs.relationships.insert(key.clone(), value);
             }
@@ -4082,7 +4149,7 @@ impl AnimusKernel {
     /// A5.1: membership is the world's). The institution and the individual are the event's subjects, in that
     /// order. Only an actor that is the individual, and that may see the event, takes up or lays down the
     /// institution. Nothing is inferred: who else is a member is not the actor's projection.
-    fn project_membership(&mut self, ev: &nexus::Event) {
+    fn project_membership(&mut self, ev: &nexus::Event, who: &Embodied) {
         let joined = match ev.event_type.as_str() {
             world::MEMBERSHIP_STARTED => true,
             world::MEMBERSHIP_ENDED => false,
@@ -4090,13 +4157,7 @@ impl AnimusKernel {
         };
         let parties = subjects_of(ev);
         let [institution, individual] = parties.as_slice() else { return };
-        let written: Vec<String> = self
-            .agents
-            .iter()
-            .filter(|(id, a)| a.entity_id() == *individual && may_see(ev, id, a))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in written {
+        for id in self.concerned(ev, who, individual) {
             if let Some(a) = self.agents.get_mut(&id) {
                 if joined {
                     a.memberships.insert(institution.clone());
@@ -4115,7 +4176,7 @@ impl AnimusKernel {
     /// `action` is the capability. An `allow` adds it; a `deny`, and a revocation, remove it. The event must
     /// say which action it is about: the kernel reads no grant record and does not guess. A grant to an
     /// institution or an office is not the actor's; who inherits a grant is the world's rule (AN-A005).
-    fn project_capability(&mut self, ev: &nexus::Event) {
+    fn project_capability(&mut self, ev: &nexus::Event, who: &Embodied) {
         let subject = subject_of(ev);
         let (subject, allowed, reason) = match ev.event_type.as_str() {
             world::AUTHORITY_GRANTED => match ev.payload.get("effect").and_then(Value::as_str) {
@@ -4126,13 +4187,7 @@ impl AnimusKernel {
             _ => return,
         };
         let Some(action) = ev.payload.get("action").and_then(Value::as_str).map(str::to_string) else { return };
-        let written: Vec<String> = self
-            .agents
-            .iter()
-            .filter(|(id, a)| !subject.is_empty() && a.entity_id() == subject && may_see(ev, id, a))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in written {
+        for id in if subject.is_empty() { Vec::new() } else { self.concerned(ev, who, &subject) } {
             if let Some(a) = self.agents.get_mut(&id) {
                 if allowed {
                     a.capabilities.insert(action.clone());
@@ -4162,18 +4217,13 @@ impl AnimusKernel {
     /// sources (when given; else what the actor had), the tick, and not inferred. Nothing is estimated and
     /// nothing is guessed: an event that does not say what the belief now is writes nothing, and another
     /// holder's belief is not the actor's.
-    fn project_belief(&mut self, ev: &nexus::Event) {
+    fn project_belief(&mut self, ev: &nexus::Event, who: &Embodied) {
         // A batch (beliefs.updated) carries each committed belief under `beliefs`; each is projected as the single
         // event's would be.
         if ev.event_type == world::BELIEFS_UPDATED {
             if let Some(entries) = ev.payload.get("beliefs").and_then(Value::as_list) {
                 for entry in entries {
-                    let mut payload = entry.as_map().cloned().unwrap_or_default();
-                    if let Some(h) = ev.payload.get("holder") {
-                        payload.insert("holder".into(), h.clone());
-                    }
-                    let one = nexus::Event { payload: Value::Map(payload), ..ev.clone() };
-                    self.project_one_belief(&one);
+                    self.project_one_belief(ev, ev.payload.get("holder").or_else(|| entry.get("holder")), entry, who);
                 }
             }
             return;
@@ -4181,22 +4231,19 @@ impl AnimusKernel {
         if ev.event_type != world::BELIEF_UPDATED {
             return;
         }
-        self.project_one_belief(ev);
+        self.project_one_belief(ev, ev.payload.get("holder"), &ev.payload, who);
     }
 
-    fn project_one_belief(&mut self, ev: &nexus::Event) {
-        let text = |k: &str| ev.payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        let (holder, subject, predicate) = match (text("holder"), text("subject"), text("predicate")) {
-            (Some(h), Some(s), Some(p)) => (h, s, p),
-            _ => return,
-        };
-        let Some(value) = ev.payload.get("value").filter(|v| **v != Value::Null).cloned() else { return };
-        let Some(confidence) = ev.payload.get("confidence").and_then(Value::as_int) else { return };
-        let sources = ev.payload.get("sources").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<BTreeSet<_>>());
+    /// One committed belief: `said` is what the event says of it, and `holder` whose it is.
+    fn project_one_belief(&mut self, ev: &nexus::Event, holder: Option<&Value>, said: &Value, who: &Embodied) {
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let (Some(holder), Some(subject), Some(predicate)) = (text(holder), text(said.get("subject")), text(said.get("predicate"))) else { return };
+        let Some(value) = said.get("value").filter(|v| **v != Value::Null).cloned() else { return };
+        let Some(confidence) = said.get("confidence").and_then(Value::as_int) else { return };
+        let sources = said.get("sources").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<BTreeSet<_>>());
         let (confidence, tick) = (confidence.clamp(0, 1000), ev.tick);
         let fact_key = format!("{subject}.{predicate}");
-        let written: Vec<String> = self.agents.iter().filter(|(id, a)| a.entity_id() == holder && may_see(ev, id, a)).map(|(id, _)| id.clone()).collect();
-        for id in written {
+        for id in self.concerned(ev, who, &holder) {
             let belief = Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources: sources.clone().unwrap_or_default(), updated_tick: tick, expiry_tick: None, inferred: false, evidence: Value::map([("event", ev.event_id.as_str().into())]) };
             let changed = self.write_belief(&id, belief, sources.clone());
             self.record_caused_event(&id, event::BELIEF_PROJECTED, &fact_key, if changed { "CHANGED" } else { "CONFIRMED" }, vec![ev.event_id.clone()]);
@@ -4253,7 +4300,7 @@ impl AnimusKernel {
     /// not the actor's own choice again until the world sets it (NEXUS 7). The one end that is not kept is the
     /// world's record of the actor's own choice to leave a goal for another: the actor ended nothing but its
     /// pursuit, and may come back to it (spec 9.2: the goal is selected among the eligible ones).
-    fn project_goal(&mut self, ev: &nexus::Event) {
+    fn project_goal(&mut self, ev: &nexus::Event, who: &Embodied) {
         let status = if ev.event_type == world::GOAL_SET {
             "SET"
         } else if ev.event_type == world::GOAL_CANCELLED {
@@ -4267,8 +4314,7 @@ impl AnimusKernel {
         };
         let text = |k: &str| ev.payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         let (Some(individual), Some(name)) = (text("individual"), text("name")) else { return };
-        let Some((id, _)) = self.agents.iter().find(|(id, a)| a.entity_id() == individual && may_see(ev, id, a)) else { return };
-        let id = id.clone();
+        let Some(id) = self.concerned(ev, who, &individual).into_iter().next() else { return };
         if status == "SET" {
             // The kernel cannot plan a goal it has no definition for (spec 9.2), so it does not adopt the name: the
             // world's record stands, and the actor's does not move.
@@ -4740,6 +4786,7 @@ impl AnimusKernel {
         // perceive them now (applying `nexus_view` on composition events, matching `perceive_deferred`) so their
         // facts are reconciled with the snapshot and cannot replay stale pre-gap values on a later tick, leaving
         // other providers' carried events untouched (V-017).
+        let who = self.embodied();
         if !self.deferred_events.is_empty() {
             let mut kept = VecDeque::with_capacity(self.deferred_events.len());
             let mut pre_gap = Vec::new();
@@ -4751,19 +4798,14 @@ impl AnimusKernel {
                 }
             }
             self.deferred_events = kept;
-            let mut bindings: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
             for d in &pre_gap {
-                let composition = d.source.is_none();
-                if composition && bindings.is_none() {
-                    bindings = Some(self.actor_bindings());
-                }
-                let view = composition.then(|| self.nexus_view(&d.event, bindings.as_ref().expect("built above")));
+                let view = d.source.is_none().then(|| self.nexus_view(&d.event, &who));
                 let ev = view.as_ref().unwrap_or(&d.event);
-                self.perceive_event(pid, ev, now);
+                self.perceive_event(pid, ev, &who, now);
             }
         }
         for ev in before {
-            self.perceive_event(pid, ev, now);
+            self.perceive_event(pid, ev, &who, now);
         }
         // The snapshot's word goes only to an actor this world told of the fact before — through a stored belief or
         // a pending observation in `observation_queue` / `deferred_observations` whose source is the world, its
@@ -4824,7 +4866,7 @@ impl AnimusKernel {
                 let in_beliefs = self
                     .beliefs
                     .get(agent_id)
-                    .and_then(|bs| bs.beliefs.get(&(s.to_string(), p.to_string())))
+                    .and_then(|bs| bs.belief(s, p))
                     .is_some_and(|b| belief_from_provider(b, pid));
                 let in_pending = self.observation_queue.iter().chain(self.deferred_observations.iter()).any(|obs| {
                     obs.recipient == *agent_id && obs.subject == s && obs.predicate == p && source_matches_provider(&obs.source, pid)
@@ -5343,7 +5385,7 @@ impl AnimusKernel {
                 // What a rule formed or changed goes to the world as the actor's belief, with the rule as its source
                 // (addendum A6.2: inference proposes belief updates with provenance).
                 for (rule, subject, predicate) in &inferred {
-                    let formed = self.beliefs.get(aid).and_then(|bs| bs.beliefs.get(&(subject.clone(), predicate.clone()))).map(|b| (b.value.clone(), b.confidence));
+                    let formed = self.beliefs.get(aid).and_then(|bs| bs.belief(&subject, &predicate)).map(|b| (b.value.clone(), b.confidence));
                     if let Some((value, confidence)) = formed {
                         self.offer_belief(pid, aid, subject, predicate, value, confidence, rule, "inference", now);
                     }
@@ -5652,16 +5694,12 @@ impl AnimusKernel {
                 .get(&aid)
                 .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
             if needs_plan && !actions.is_empty() {
-                let mut cooling: BTreeSet<String> = self.failure_cooldowns.iter().filter(|((ag, _), until)| ag == &aid && **until > now).map(|((_, s), _)| s.clone()).collect();
+                let mut cooling: BTreeSet<String> = self.failure_cooldowns.range((aid.clone(), String::new())..).take_while(|((ag, _), _)| ag == &aid).filter(|(_, until)| **until > now).map(|((_, s), _)| s.clone()).collect();
                 // Steps whose action retry_policy max_retries is exhausted stay excluded (spec §10.1, tw 407).
-                for ((ag, step), &count) in &self.action_retry_counts {
-                    if ag == &aid {
-                        let action_id = crate::motivation::split_grounded(step).0;
-                        if let Some(rp) = self.action_retry_policies.get(&action_id) {
-                            if count >= rp.max_retries {
-                                cooling.insert(step.clone());
-                            }
-                        }
+                for ((_, step), &count) in self.action_retry_counts.range((aid.clone(), String::new())..).take_while(|((ag, _), _)| ag == &aid) {
+                    let action_id = crate::motivation::split_grounded(step).0;
+                    if self.action_retry_policies.get(&action_id).is_some_and(|rp| count >= rp.max_retries) {
+                        cooling.insert(step.clone());
                     }
                 }
                 // The plan stage (spec 10.2): by the profile's provider when the subject resolves to one, and else the
@@ -5699,7 +5737,7 @@ impl AnimusKernel {
                         collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
                     }
                     self.plans.insert(aid.clone(), plan);
-                    self.plan_input_revisions.insert(aid.clone(), request.revision());
+                    self.plan_input_revisions.insert(aid.clone(), InputRevision::from(request));
                     self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, "SUFFIX_REUSED", named, None);
                     self.attach_causes_to_last_event(causes);
                     self.note_goal_failure(&aid, &goal, Some("PLANNED"));
@@ -5743,7 +5781,7 @@ impl AnimusKernel {
                                             collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
                                         }
                                         self.plans.insert(aid.clone(), plan);
-                                        self.plan_input_revisions.insert(aid.clone(), input.revision_of(&request));
+                                        self.plan_input_revisions.insert(aid.clone(), input.revision_of(request));
                                         let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
                                         self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
                                         self.attach_causes_to_last_event(causes);
@@ -6106,7 +6144,7 @@ impl AnimusKernel {
         let Some(bs) = self.beliefs.get(agent_id) else { return Ok(expected) };
         for key in Self::step_fact_keys(actions, step) {
             let Some((subject, predicate)) = crate::content::split_fact(&key) else { continue };
-            let Some(belief) = bs.beliefs.get(&(subject.to_string(), predicate.to_string())) else { continue };
+            let Some(belief) = bs.belief(subject, predicate) else { continue };
             for source in &belief.sources {
                 let world = source_provider(source);
                 if self.pending_revisions.contains_key(world) {
@@ -7245,7 +7283,7 @@ struct Restored {
     handed_over: BTreeSet<String>,
     journal_closed: SharedMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
-    plan_input_revisions: SharedMap<String, String>,
+    plan_input_revisions: SharedMap<String, InputRevision>,
     failure_cooldowns: SharedMap<(String, String), Tick>,
     action_retry_counts: SharedMap<(String, String), u32>,
     goal_retry_state: SharedMap<(String, String), (u32, Tick)>,
@@ -7298,7 +7336,7 @@ impl Restored {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("plan_input_revisions[{agent}] must be non-empty text")))?;
-                plan_input_revisions.insert(agent.clone(), rev.to_string());
+                plan_input_revisions.insert(agent.clone(), InputRevision::from(rev.to_string()));
             }
         }
         let mut action_retry_counts = SharedMap::new();
@@ -7748,7 +7786,7 @@ impl Restored {
         match journal {
             Some((head, events)) => {
                 k.journal_seq = head;
-                k.event_log = events.into_iter().map(Shared::new).collect();
+                k.event_log = events.into_iter().collect();
             }
             None => k.event_log.clear(),
         }
@@ -8707,23 +8745,22 @@ impl AnimusKernel {
     /// again. Nothing newer is perceived ahead of carried observations (`admit_deferred` fills the queue first).
     fn perceive_deferred(&mut self, mut events: VecDeque<DeferredEvent>, now: Tick) {
         self.admit_deferred();
-        let mut bindings: Option<BTreeMap<String, BTreeMap<String, String>>> = None;
+        if events.is_empty() {
+            return;
+        }
+        let who = self.embodied();
         let depth = self.cfg.max_queue_depth.max(1);
         while let Some(d) = events.pop_front() {
-            let composition = d.source.is_none();
-            if composition && bindings.is_none() {
-                bindings = Some(self.actor_bindings());
-            }
-            let view = composition.then(|| self.nexus_view(&d.event, bindings.as_ref().expect("built above")));
+            let view = d.source.is_none().then(|| self.nexus_view(&d.event, &who));
             let ev = view.as_ref().unwrap_or(&d.event);
             let pid = d.source.as_deref().unwrap_or(&d.event.source);
-            let observed = self.observations_of(pid, ev, now);
+            let observed = self.observations_of(pid, ev, &who, now);
             if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() + observed.len() > depth) {
                 self.deferred_events.push_back(d);
                 self.deferred_events.extend(events);
                 return;
             }
-            self.perceive_with(ev, observed);
+            self.perceive_with(ev, &who, observed);
         }
     }
 

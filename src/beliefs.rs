@@ -2,7 +2,52 @@
 //! Separates authoritative world facts from agent-accessible beliefs.
 
 use nexus::{Shared, SharedMap, Tick, Value};
+use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// A belief's key, as a store holds it or as a lookup names it, so that a lookup copies neither name.
+trait FactKey {
+    fn fact(&self) -> (&str, &str);
+}
+
+impl FactKey for (String, String) {
+    fn fact(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl FactKey for (&str, &str) {
+    fn fact(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn FactKey + 'a> for (String, String) {
+    fn borrow(&self) -> &(dyn FactKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn FactKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.fact() == other.fact()
+    }
+}
+
+impl Eq for dyn FactKey + '_ {}
+
+impl PartialOrd for dyn FactKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn FactKey + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.fact().cmp(&other.fact())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observation {
@@ -267,15 +312,16 @@ impl BeliefStore {
 
     /// Queries a belief; unknown facts remain `Value::Unknown` (never fabricated from world state).
     pub fn get(&self, subject: &str, predicate: &str) -> &Value {
-        self.beliefs
-            .get(&(subject.to_string(), predicate.to_string()))
-            .map(|b| &b.value)
-            .unwrap_or(&Value::Unknown)
+        self.belief(subject, predicate).map(|b| &b.value).unwrap_or(&Value::Unknown)
+    }
+
+    /// What the agent believes of `subject`'s `predicate`, when it holds such a belief.
+    pub fn belief(&self, subject: &str, predicate: &str) -> Option<&Belief> {
+        self.beliefs.get(&(subject, predicate) as &dyn FactKey)
     }
 
     pub fn confidence(&self, subject: &str, predicate: &str) -> i64 {
-        self.beliefs
-            .get(&(subject.to_string(), predicate.to_string()))
+        self.belief(subject, predicate)
             .map_or(0, |b| b.confidence)
     }
 
@@ -331,7 +377,7 @@ impl BeliefStore {
             let mut ok = true;
             let mut premise_events: Vec<String> = Vec::new();
             for (subj, pred, expected) in &r.premises {
-                match self.beliefs.get(&(subj.clone(), pred.clone())) {
+                match self.belief(subj, pred) {
                     Some(b) if &b.value == expected => {
                         min_conf = min_conf.min(b.confidence);
                         for key in ["event", "event_id"] {
@@ -427,7 +473,7 @@ impl BeliefStore {
     /// A belief as an explanation cites it: `subject.predicate`, value, confidence, tick and evidence. An unheld
     /// belief is cited as unknown, so an explanation can say the actor did not know.
     pub fn cite(&self, key: &str) -> Value {
-        let found = key.rsplit_once('.').and_then(|(s, p)| self.beliefs.get(&(s.to_string(), p.to_string())));
+        let found = key.rsplit_once('.').and_then(|(s, p)| self.belief(s, p));
         match found {
             Some(b) => Value::map([
                 ("belief", key.into()),

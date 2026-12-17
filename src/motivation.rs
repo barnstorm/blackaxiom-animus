@@ -153,7 +153,7 @@ impl UtilityInput {
             UtilityInput::Preference(n) => Some(agent.preferences.get(n).copied().unwrap_or(0)),
             UtilityInput::Belief(k) => {
                 let (subject, predicate) = k.rsplit_once('.')?;
-                beliefs.beliefs.get(&(subject.to_string(), predicate.to_string())).and_then(|b| b.value.as_int())
+                beliefs.belief(subject, predicate).and_then(|b| b.value.as_int())
             }
         }
     }
@@ -227,7 +227,7 @@ impl GoalDef {
         need_ok
             && self.eligibility.iter().all(|(k, want)| {
                 k.rsplit_once('.')
-                    .and_then(|(s, p)| beliefs.beliefs.get(&(s.to_string(), p.to_string())))
+                    .and_then(|(s, p)| beliefs.belief(s, p))
                     .map_or(false, |b| b.value != Value::Unknown && &b.value == want)
             })
     }
@@ -308,7 +308,7 @@ impl GoalDef {
     /// it names. A goal with no desired state is met at once (the planner finds it already met).
     pub fn met(&self, beliefs: &BeliefStore) -> bool {
         self.desired_state.iter().all(|(k, want)| {
-            k.rsplit_once('.').and_then(|(s, p)| beliefs.beliefs.get(&(s.to_string(), p.to_string()))).map_or(false, |b| b.value != Value::Unknown && &b.value == want)
+            k.rsplit_once('.').and_then(|(s, p)| beliefs.belief(s, p)).map_or(false, |b| b.value != Value::Unknown && &b.value == want)
         })
     }
 }
@@ -324,7 +324,7 @@ impl GoalDef {
 pub fn predicate_met(predicate: &GoapState, beliefs: &BeliefStore) -> bool {
     predicate.iter().all(|(k, want)| {
         k.rsplit_once('.')
-            .and_then(|(s, p)| beliefs.beliefs.get(&(s.to_string(), p.to_string())))
+            .and_then(|(s, p)| beliefs.belief(s, p))
             .map_or(false, |b| b.value != Value::Unknown && &b.value == want)
     })
 }
@@ -458,8 +458,22 @@ impl AgentActionDef {
         if self.parameters.is_empty() {
             return (vec![self.to_goap()], false);
         }
+        let (bindings, truncated) = self.bindings(beliefs, location);
+        (bindings.iter().map(|b| self.bound(b)).collect(), truncated)
+    }
+
+    /// The one planning action of [`ground_at`](Self::ground_at) whose id is `step`, when it is among them.
+    pub fn ground_step(&self, beliefs: &BeliefStore, location: Option<&str>, step: &str) -> Option<GoapAction> {
+        if self.parameters.is_empty() {
+            return (self.id == step).then(|| self.to_goap());
+        }
+        self.bindings(beliefs, location).0.iter().find(|b| self.bound_id(b) == step).map(|b| self.bound(b))
+    }
+
+    /// The bindings of the action's parameters that the beliefs hold, in the order `ground_at` gives them.
+    fn bindings(&self, beliefs: &BeliefStore, location: Option<&str>) -> (Vec<Vec<String>>, bool) {
         let mut truncated = false;
-        let mut bindings: Vec<Vec<(String, String)>> = vec![Vec::new()];
+        let mut bindings: Vec<Vec<String>> = vec![Vec::new()];
         for p in &self.parameters {
             let mut candidates = beliefs.subjects_with(&p.believed, p.equals.as_ref());
             candidates.retain(|c| {
@@ -483,32 +497,41 @@ impl AgentActionDef {
                         truncated = true;
                         break 'outer;
                     }
-                    let mut nb = b.clone();
-                    nb.push((p.name.clone(), c.clone()));
+                    let mut nb = Vec::with_capacity(self.parameters.len());
+                    nb.extend_from_slice(b);
+                    nb.push(c.clone());
                     next.push(nb);
                 }
             }
             bindings = next;
         }
-        let grounded: Vec<GoapAction> = bindings
-            .into_iter()
-            .map(|b| {
-                let subst = |text: &str| b.iter().fold(text.to_string(), |acc, (n, v)| acc.replace(&format!("{{{n}}}"), v));
-                let state = |st: &GoapState| -> GoapState {
-                    st.iter()
-                        .map(|(k, v)| (subst(k), match v { Value::Str(x) => Value::Str(subst(x)), other => other.clone() }))
-                        .collect()
-                };
-                let query: Vec<String> = b.iter().map(|(n, v)| format!("{n}={v}")).collect();
-                GoapAction {
-                    id: format!("{}?{}", self.id, query.join("&")),
-                    cost: self.cost,
-                    preconditions: state(&self.preconditions),
-                    effects: state(&self.predicted_effects),
-                }
-            })
-            .collect();
-        (grounded, truncated)
+        (bindings, truncated)
+    }
+
+    /// The id of the grounding that binds the parameters, in order, to `targets`: `id?name=value&...`.
+    fn bound_id(&self, targets: &[String]) -> String {
+        let mut id = self.id.clone();
+        for (i, (p, target)) in self.parameters.iter().zip(targets).enumerate() {
+            id.push(if i == 0 { '?' } else { '&' });
+            id.push_str(&p.name);
+            id.push('=');
+            id.push_str(target);
+        }
+        id
+    }
+
+    /// The planning action with the parameters bound, in order, to `targets`.
+    fn bound(&self, targets: &[String]) -> GoapAction {
+        let fill = |text: &str| -> String {
+            if !text.contains('{') {
+                return text.to_string();
+            }
+            self.parameters.iter().zip(targets).fold(text.to_string(), |acc, (p, target)| acc.replace(&format!("{{{}}}", p.name), target))
+        };
+        let state = |st: &GoapState| -> GoapState {
+            st.iter().map(|(k, v)| (fill(k), match v { Value::Str(x) => Value::Str(fill(x)), other => other.clone() })).collect()
+        };
+        GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions: state(&self.preconditions), effects: state(&self.predicted_effects) }
     }
 }
 
@@ -691,9 +714,6 @@ pub fn plan_for_agent_excluding(
     Ok((result, cut))
 }
 
-/// As [`plan_for_agent_excluding`], and the third value is the work the search spent: its node expansions, whether
-/// it found a plan, ran out or proved there is none (addendum A12: "budget use"; A6.3: "A decision result must
-/// identify ... work used").
 /// Whether a plan a provider other than the kernel's own gave is one the subject could carry out toward its goal
 /// (addendum A6.3: "Before a result enters arbitration, validate its schema ... Reject incompatible or stale results";
 /// BA-CAR-001 AN-05.T2: no invalid decision is committed). Each step must be an action the subject's profile offers it,
@@ -701,10 +721,31 @@ pub fn plan_for_agent_excluding(
 /// failure (`excluded`); each step's preconditions must hold where the steps before leave the subject, from what it
 /// believes; and the last must leave the goal's desired state. The reason code says which failed.
 pub fn check_plan(agent: &AgentRecord, beliefs: &BeliefStore, goal: &GoalDef, actions: &[AgentActionDef], excluded: &BTreeSet<String>, steps: &[String]) -> std::result::Result<(), &'static str> {
+    check_steps(agent, beliefs, &believed_state(agent, beliefs), goal, actions, excluded, steps).map(|_| ())
+}
+
+/// What the subject takes to be so before it acts: its beliefs, and where it is.
+pub(crate) fn believed_state(agent: &AgentRecord, beliefs: &BeliefStore) -> GoapState {
     let mut state = beliefs.to_symbolic_state();
     if let Some(loc) = &agent.location {
         state.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
     }
+    state
+}
+
+/// [`check_plan`] from `state`, the subject's [`believed_state`]; the steps, grounded, when the plan holds.
+pub(crate) fn check_steps(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    state: &GoapState,
+    goal: &GoalDef,
+    actions: &[AgentActionDef],
+    excluded: &BTreeSet<String>,
+    steps: &[String],
+) -> std::result::Result<Vec<GoapAction>, &'static str> {
+    // The steps so far, whose effects stand over what was believed at first: the latest to say a fact has the last word.
+    let mut taken: Vec<GoapAction> = Vec::with_capacity(steps.len());
+    let holds = |taken: &[GoapAction], (k, v): (&String, &Value)| taken.iter().rev().find_map(|g| g.effects.get(k)).or_else(|| state.get(k)) == Some(v);
     for step in steps {
         let (action_id, _) = split_grounded(step);
         let Some(def) = actions.iter().find(|a| a.id == action_id) else { return Err("UNKNOWN_ACTION") };
@@ -714,15 +755,14 @@ pub fn check_plan(agent: &AgentRecord, beliefs: &BeliefStore, goal: &GoalDef, ac
         if excluded.contains(step) {
             return Err("COOLING_DOWN");
         }
-        let grounded = def.ground_at(beliefs, agent.location.as_deref()).0;
-        let Some(action) = grounded.into_iter().find(|g| &g.id == step) else { return Err("UNBELIEVED_BINDING") };
-        if !action.applicable(&state) {
+        let Some(action) = def.ground_step(beliefs, agent.location.as_deref(), step) else { return Err("UNBELIEVED_BINDING") };
+        if !action.preconditions.iter().all(|fact| holds(&taken, fact)) {
             return Err("PRECONDITION");
         }
-        state = action.apply(&state);
+        taken.push(action);
     }
-    if goal.desired_state.iter().all(|(k, v)| state.get(k) == Some(v)) {
-        Ok(())
+    if goal.desired_state.iter().all(|fact| holds(&taken, fact)) {
+        Ok(taken)
     } else {
         Err("GOAL_NOT_REACHED")
     }
@@ -759,6 +799,9 @@ pub fn check_step(agent: &AgentRecord, beliefs: &BeliefStore, actions: &[AgentAc
     Ok(())
 }
 
+/// As [`plan_for_agent_excluding`], and the third value is the work the search spent: its node expansions, whether
+/// it found a plan, ran out or proved there is none (addendum A12: "budget use"; A6.3: "A decision result must
+/// identify ... work used").
 pub fn plan_for_agent_counted(
     agent: &AgentRecord,
     beliefs: &BeliefStore,
@@ -767,10 +810,6 @@ pub fn plan_for_agent_counted(
     excluded: &BTreeSet<String>,
     max_expansions: u64,
 ) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>, u64)> {
-    let mut initial = beliefs.to_symbolic_state();
-    if let Some(loc) = &agent.location {
-        initial.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
-    }
     // Ranked parameters break ties between equally good plans: costs are scaled by RANK_SCALE and a ranked
     // grounding adds its position (below RANK_SCALE), so a base cost difference always outweighs rank.
     let mut cut: Vec<String> = Vec::new();
@@ -790,6 +829,11 @@ pub fn plan_for_agent_counted(
         })
         .filter(|g| !excluded.contains(&g.id))
         .collect();
+    // The search starts from what the goal and the actions speak of: any other belief holds in every state alike, so
+    // it decides nothing, and would be copied into each.
+    let spoken_of: BTreeSet<&str> = goal.desired_state.keys().chain(eligible_actions.iter().flat_map(|a| a.preconditions.keys().chain(a.effects.keys()))).map(String::as_str).collect();
+    let mut initial = believed_state(agent, beliefs);
+    initial.retain(|fact, _| spoken_of.contains(fact.as_str()));
     let outcome = plan_goap(initial, goal.desired_state.clone(), eligible_actions.clone(), max_expansions)?;
     let work = match &outcome {
         GoapOutcome::Solved { expansions, .. } | GoapOutcome::ProvenInfeasible { expansions } | GoapOutcome::BudgetExhausted { expansions } => *expansions,
@@ -879,8 +923,7 @@ pub fn suffix_entry_preconditions(
         if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
             return None;
         }
-        let (candidates, _) = def.ground_at(beliefs, agent.location.as_deref());
-        let g = candidates.into_iter().find(|c| &c.id == step)?;
+        let g = def.ground_step(beliefs, agent.location.as_deref(), step)?;
         grounded_steps.push(g);
     }
     let mut needed = goal.desired_state.clone();

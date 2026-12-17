@@ -33,7 +33,7 @@ pub use decision::{ActionCandidate, DecisionAnswer, DecisionPoint, DecisionReque
 pub use reference::{plan_goap, GoapAction, GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator, UtilityRanking};
 pub use fidelity::{AggregateCohort, FidelityCheckpoint, FidelityManager};
 pub use life::{affordance_perception, CollectiveDef, FidelityPolicy, FidelityRule, ObservationDetail, ProfileSettings, DEFAULT_EXECUTOR};
-pub use journal::IntentJournal;
+pub use journal::{EventLog, IntentJournal};
 pub use kernel::{AnimusKernel, ContentIdentity, HostAdapter, KernelConfig, KernelEvent, KernelInspector, ScheduledEvent, TradeCoordinator, CHECKPOINT_VERSION, SCHEMA_VERSION};
 pub use modules::{assign_tasks, FactionTask, KernelModule, KernelModuleLoader, KernelModuleManifest, TaskAssignment};
 pub use motivation::{plan_verdict, split_grounded, validate_action_dag, PlanVerdict, ActionParam, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, UtilityBreakdown, UtilityInput, UtilityTerm};
