@@ -1705,6 +1705,7 @@ impl AnimusKernel {
             if let Some(p) = self.plans.get_mut(&aid) {
                 p.valid = false;
             }
+            self.wake(&aid);
             if let Some(a) = self.agents.get_mut(&aid) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
@@ -1735,6 +1736,7 @@ impl AnimusKernel {
         if let Some(p) = self.plans.get_mut(agent_id) {
             p.valid = false;
         }
+        self.wake(&agent_id);
         if let Some(a) = self.agents.get_mut(agent_id) {
             a.next_decision_tick = a.next_decision_tick.min(now);
         }
@@ -1906,6 +1908,7 @@ impl AnimusKernel {
             if let Some(plan) = self.plans.get_mut(&owner) {
                 plan.valid = false;
             }
+            self.wake(&owner);
             if let Some(agent) = self.agents.get_mut(&owner) {
                 agent.next_decision_tick = agent.next_decision_tick.min(now);
             }
@@ -2042,6 +2045,7 @@ impl AnimusKernel {
         act.transition(ActivityStatus::Active)?;
         act.interruption_cause = None;
         // The actor takes the work up again at its next decision, from the plan step after the last committed one.
+        self.wake(&subj);
         if let Some(a) = self.agents.get_mut(&subj) {
             a.next_decision_tick = a.next_decision_tick.min(now);
         }
@@ -2117,6 +2121,7 @@ impl AnimusKernel {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("collective {} already registered", collective.subject_id)));
         }
         if collective.autonomous {
+            self.wake(&collective.subject_id);
             self.beliefs.get_or_insert_with(collective.subject_id.clone(), || BeliefStore::new(64));
         }
         self.collectives.insert(collective.subject_id.clone(), collective);
@@ -2295,6 +2300,7 @@ impl AnimusKernel {
                 goals.retain(|g| !a.ended_goals.contains(&g.id));
             }
             let empty = BeliefStore::default();
+            self.wake(member);
             let bs = self.beliefs.get(member).unwrap_or(&empty);
             let own = self.agents.get(member).and_then(|a| select_goal(a, bs, &goals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class)).unwrap_or(i64::MIN);
             (own, self.agents.get(member).map_or(false, |a| held_goal(a, bs, &goals).is_some()))
@@ -2346,6 +2352,7 @@ impl AnimusKernel {
             }
             // Work taken on is a decision event for the recipient (spec 13): its next turn is not put off.
             let now = self.tick;
+            self.wake(&recipient_id);
             if let Some(a) = self.agents.get_mut(&recipient_id) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
@@ -3446,6 +3453,7 @@ impl AnimusKernel {
             }
             for (fact, evidence) in stale_keys {
                 let key = format!("{}.{}", fact.0, fact.1);
+                self.wake(&aid);
                 if let Some(belief) = self.beliefs.get_mut(&aid).and_then(|bs| bs.beliefs.get_mut(&fact)) {
                     belief.evidence = evidence;
                 }
@@ -3735,7 +3743,9 @@ impl AnimusKernel {
                 }
             }
             // Step 6: Ensure initial kernel state consistency for existing agents.
-            for aid in self.agents.keys() {
+            let ids: Vec<String> = self.agents.keys().cloned().collect();
+            for aid in &ids {
+                self.wake(aid);
                 self.beliefs.get_or_insert_with(aid.clone(), || BeliefStore::new(64));
             }
             // Step 7: Establish world snapshots and event cursors for registered providers.
@@ -3900,6 +3910,7 @@ impl AnimusKernel {
         if agent.lifecycle == AgentLifecycle::Retired || self.open_intents_of(agent_id) != 0 || self.cohort_of(agent_id).is_some() {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot retire {agent_id}: already retired or still executing")));
         }
+        self.wake(&agent_id);
         self.agents.get_mut(agent_id).expect("validated actor").lifecycle = AgentLifecycle::Retired;
         self.retired_ids.insert(agent_id.into());
         Ok(())
@@ -4133,6 +4144,7 @@ impl AnimusKernel {
         let Some(individual) = ev.payload.get("individual").and_then(Value::as_str) else { return };
         let Some(place) = ev.payload.get("place").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
         for id in who.as_entity(individual) {
+            self.wake(&id);
             if let Some(a) = self.agents.get_mut(id) {
                 a.location = Some(place.to_string());
             }
@@ -4156,6 +4168,7 @@ impl AnimusKernel {
         // The key the actor's summary is written under.
         let key = format!("{to}.{dimension}");
         for id in self.concerned(ev, who, from) {
+            self.wake(&id);
             if let Some(bs) = self.beliefs.get_mut(&id) {
                 bs.relationships.insert(key.clone(), value);
             }
@@ -4177,6 +4190,7 @@ impl AnimusKernel {
         let parties = subjects_of(ev);
         let [institution, individual] = parties.as_slice() else { return };
         for id in self.concerned(ev, who, individual) {
+            self.wake(&id);
             if let Some(a) = self.agents.get_mut(&id) {
                 if joined {
                     a.memberships.insert(institution.clone());
@@ -4207,6 +4221,7 @@ impl AnimusKernel {
         };
         let Some(action) = ev.payload.get("action").and_then(Value::as_str).map(str::to_string) else { return };
         for id in if subject.is_empty() { Vec::new() } else { self.concerned(ev, who, &subject) } {
+            self.wake(&id);
             if let Some(a) = self.agents.get_mut(&id) {
                 if allowed {
                     a.capabilities.insert(action.clone());
@@ -4276,6 +4291,7 @@ impl AnimusKernel {
     /// are kept (a world whose event does not say them). `evidence` is what a belief the actor did not hold rests on.
     /// Returns whether the value changed.
     fn write_belief(&mut self, agent_id: &str, subject: &str, predicate: &str, value: &Value, confidence: i64, sources: Option<&[&str]>, tick: Tick, evidence: impl FnOnce() -> Value) -> bool {
+        self.wake(&agent_id);
         let changed = match self.beliefs.get_mut(agent_id) {
             None => false,
             Some(bs) => bs.confirm(subject, predicate, value, confidence, sources, tick).unwrap_or_else(|| {
@@ -4328,6 +4344,7 @@ impl AnimusKernel {
                 self.record_caused_event(&id, event::GOAL_UNKNOWN, &name, status, vec![ev.event_id.clone()]);
                 return;
             }
+            self.wake(&id);
             if let Some(a) = self.agents.get_mut(&id) {
                 a.current_goal = Some(name.clone());
                 a.goal_since_tick = ev.tick;
@@ -4340,6 +4357,7 @@ impl AnimusKernel {
             // it takes nothing from what the actor may choose, and gives back nothing the world has ended.
             let own_cancel = status == "CANCELLED" && self.is_own_cancel(ev, &id, &name);
             let is_current = self.agents.get(&id).and_then(|a| a.current_goal.as_deref()) == Some(name.as_str());
+            self.wake(&id);
             if let Some(a) = self.agents.get_mut(&id) {
                 if !own_cancel {
                     a.ended_goals.insert(name.clone());
@@ -4358,6 +4376,7 @@ impl AnimusKernel {
         if let Some(plan) = self.plans.get_mut(&id) {
             plan.valid = false;
         }
+        self.wake(&id);
         if let Some(a) = self.agents.get_mut(&id) {
             a.next_decision_tick = a.next_decision_tick.min(self.tick);
         }
@@ -4395,6 +4414,7 @@ impl AnimusKernel {
                 item => vec![item],
             };
             let Some(place) = items.first().and_then(|i| i.get("value")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            self.wake(&agent_id);
             if let Some(a) = self.agents.get_mut(&agent_id) {
                 a.location = Some(place);
             }
@@ -4469,6 +4489,7 @@ impl AnimusKernel {
             };
             let active = || items.iter().filter(|i| i.get("status").and_then(Value::as_str) == Some("active")).filter_map(|i| i.get("name").and_then(Value::as_str));
             let Some(name) = active().find(|n| self.goals.iter().any(|g| &g.id == *n)).map(str::to_string) else { continue };
+            self.wake(&agent_id);
             if let Some(a) = self.agents.get_mut(&agent_id) {
                 a.current_goal = Some(name);
                 a.goal_since_tick = self.tick;
@@ -4863,6 +4884,7 @@ impl AnimusKernel {
             }
             if fact.predicate == world::PLACE_ATTR {
                 if let Some(place) = fact.value.as_str().filter(|s| !s.is_empty()) {
+                    self.wake_all();
                     for a in self.agents.values_mut().filter(|a| a.entity_id() == fact.subject) {
                         a.location = Some(place.to_string());
                     }
@@ -4903,6 +4925,7 @@ impl AnimusKernel {
             self.record_event(&agent, event::INTENT_CANCELLED, &id, ErrorCode::HistoryGap.as_str());
         }
         for id in woken {
+            self.wake(&id);
             if let Some(a) = self.agents.get_mut(&id) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
@@ -4956,6 +4979,8 @@ impl AnimusKernel {
         let mut members = Vec::new();
         let mut attributes = BTreeMap::new();
         for (id, quantities) in holdings {
+            // The member's stored needs are settled before they are read into the cohort (ANIMUS-WP2 3.5 point 2).
+            self.wake(id);
             let a = self.agent(id)?;
             if a.fidelity == FidelityProfile::Aggregate || self.fidelity.cohorts.values().any(|c| c.member_ids.contains(id)) {
                 return refuse(format!("{id} is already aggregate"));
@@ -4988,6 +5013,7 @@ impl AnimusKernel {
             cohort.previous.insert(id.clone(), (self.agents[id].fidelity, executor));
         }
         for id in holdings.keys() {
+            self.wake(&id);
             let agent = self.agents.get_mut(id).expect("checked above");
             self.fidelity.transition(agent, FidelityProfile::Aggregate, executor, now, 0, None, Vec::new(), false)?;
             self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "contracted");
@@ -5015,6 +5041,7 @@ impl AnimusKernel {
         let allocations = cohort.expand(seed)?;
         let members = cohort.member_ids.clone();
         for id in &members {
+            self.wake(&id);
             let agent = self.agents.get_mut(id).expect("checked above");
             self.fidelity.transition(agent, FidelityProfile::Individual, executor, now, 0, None, Vec::new(), false)?;
             self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "expanded");
@@ -5045,6 +5072,7 @@ impl AnimusKernel {
         let now = self.tick;
         for id in &cohort.member_ids {
             let (profile, executor) = cohort.previous.get(id).cloned().unwrap_or_else(|| (FidelityProfile::Individual, crate::life::DEFAULT_EXECUTOR.to_string()));
+            self.wake(&id);
             let agent = self.agents.get_mut(id).expect("checked above");
             self.fidelity.transition(agent, profile, &executor, now, 0, None, Vec::new(), true)?;
             self.record_event(id, event::FIDELITY_CHANGED, cohort_id, "reverted");
@@ -5166,6 +5194,7 @@ impl AnimusKernel {
     /// Wakes the actor: it decides at `tick` at the latest.
     fn decide_by(&mut self, agent_id: &str, tick: Tick) {
         if self.agents.get(agent_id).is_some_and(|a| a.next_decision_tick > tick) {
+            self.wake(&agent_id);
             self.agents.get_mut(agent_id).expect("held").next_decision_tick = tick;
         }
     }
@@ -5186,6 +5215,7 @@ impl AnimusKernel {
             let Some(obs) = self.observation_queue.pop_front() else { break };
             let mut formed_or_confirmed = false;
             if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
+                self.wake(&obs.recipient);
                 self.beliefs.insert(obs.recipient.clone(), BeliefStore::new(64));
             }
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
@@ -5493,9 +5523,12 @@ impl AnimusKernel {
         // The goals and actions each profile offers, made once for the tick however many actors share it.
         let mut offered: BTreeMap<Option<String>, (Shared<Vec<GoalDef>>, Shared<Vec<AgentActionDef>>)> = BTreeMap::new();
         for aid in due {
+            // The actor's stored needs are settled before anything of its decision reads them (3.5 point 2).
+            self.wake(&aid);
             // The next decision is one interval on (spec 12.1 decision frequency); an outcome or a new observation
             // brings it forward.
             let interval = self.decision_interval(&aid);
+            self.wake(&aid);
             if let Some(a) = self.agents.get_mut(&aid) {
                 a.next_decision_tick = now.saturating_add(interval);
             }
@@ -5671,6 +5704,7 @@ impl AnimusKernel {
             let previous = self.agents.get(&aid).and_then(|a| a.current_goal.clone());
             if previous.as_deref() != Some(goal.id.as_str()) {
                 // A goal taken up has not failed (yet).
+                self.wake(&aid);
                 if let Some(a) = self.agents.get_mut(&aid) {
                     a.failed_goal = None;
                 }
@@ -5680,6 +5714,7 @@ impl AnimusKernel {
                     }
                     self.offer_goal(pid, &aid, true, &goal.id, now);
                 }
+                self.wake(&aid);
                 if let Some(a) = self.agents.get_mut(&aid) {
                     a.current_goal = Some(goal.id.clone());
                     a.goal_since_tick = now;
@@ -5902,6 +5937,7 @@ impl AnimusKernel {
             Some("PLANNED") => false,
             _ => return,
         };
+        self.wake(&subject);
         let slot = match self.agents.get_mut(subject) {
             Some(a) => &mut a.failed_goal,
             None => match self.collectives.get_mut(subject) {
@@ -5929,6 +5965,7 @@ impl AnimusKernel {
         // Revalidate the action"; BA-CAR-001 AN-02.T3, AN-09.T2): a step whose target the actor no longer believes is
         // what it was bound for, or whose capability the actor no longer holds, goes nowhere. The actor's plan is
         // marked for replanning and the actor decides again now.
+        self.wake(aid);
         let checked = match (self.agents.get(aid), self.beliefs.get(aid)) {
             (Some(agent), Some(bs)) => crate::motivation::check_step(agent, bs, actions, step),
             (Some(agent), None) => crate::motivation::check_step(agent, &BeliefStore::default(), actions, step),
@@ -5940,6 +5977,7 @@ impl AnimusKernel {
             if let Some(plan) = self.plans.get_mut(aid).filter(|p| p.goal_id == goal_id) {
                 plan.valid = false;
             }
+            self.wake(&aid);
             if let Some(a) = self.agents.get_mut(aid) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
@@ -5956,6 +5994,7 @@ impl AnimusKernel {
         // Nothing goes out before the window opens (AN-06.T1: "an execution window"): the step waits, and the actor
         // decides again when the window opens.
         if let Some(earliest) = temporal.and_then(|t| t.earliest_tick).filter(|e| *e > now) {
+            self.wake(&aid);
             if let Some(a) = self.agents.get_mut(aid) {
                 a.next_decision_tick = a.next_decision_tick.min(earliest);
             }
@@ -5973,6 +6012,7 @@ impl AnimusKernel {
         let expected_revisions = match self.expected_revisions_for(aid, actions, step) {
             Ok(expected) => expected,
             Err(_) => {
+                self.wake(&aid);
                 if let Some(a) = self.agents.get_mut(aid) {
                     a.next_decision_tick = a.next_decision_tick.min(now + 1);
                 }
@@ -6549,6 +6589,7 @@ impl AnimusKernel {
             self.release_reservations_for(&outcome.intent_id);
             // Action completion is a decision event (spec 13).
             let now = self.tick;
+            self.wake(&agent_id);
             if let Some(a) = self.agents.get_mut(&agent_id) {
                 a.next_decision_tick = a.next_decision_tick.min(now);
             }
@@ -6613,12 +6654,14 @@ impl AnimusKernel {
             // Apply any need satisfaction reported in committed outcome effects
             if let Some(sat) = outcome.effects.get("satisfy_need").and_then(Value::as_str) {
                 let delta = outcome.effects.get("amount").and_then(Value::as_int).unwrap_or(500);
+                self.wake(&agent_id);
                 if let Some(a) = self.agents.get_mut(&agent_id) {
                     let cur = a.needs.get(sat).copied().unwrap_or(0);
                     a.needs.insert(sat.into(), (cur - delta).max(0));
                 }
             }
             if let Some(loc) = outcome.effects.get("location").and_then(Value::as_str) {
+                self.wake(&agent_id);
                 if let Some(a) = self.agents.get_mut(&agent_id) {
                     a.location = Some(loc.into());
                 }
@@ -6744,7 +6787,7 @@ impl AnimusKernel {
             ("instance_id", self.cfg.instance_id.as_str().into()),
             ("seed", (self.cfg.seed as i64).into()),
             ("tick", self.tick.into()),
-            ("agents", Value::Map(self.agents.iter().map(|(k, v)| (k.into(), v.to_value())).collect())),
+            ("agents", Value::Map(self.agents.iter().map(|(k, _)| (k.into(), self.settled_agent(k).expect("the iterated actor is held").to_value())).collect())),
             ("beliefs", Value::Map(self.beliefs.iter().map(|(k, v)| (k.into(), v.to_value())).collect())),
             ("plans", Value::Map(self.plans.iter().map(|(k, v)| (k.into(), v.to_value())).collect())),
             ("activities", Value::Map(self.activities.iter().map(|(k, v)| (k.into(), v.to_value())).collect())),
@@ -7931,7 +7974,7 @@ impl AnimusKernel {
             .agents
             .iter()
             .filter(|(id, _)| self.observer_may_see_subject(observer, id))
-            .map(|(id, a)| (id.into(), a.to_value()))
+            .map(|(id, _)| (id.into(), self.settled_agent(id).expect("the iterated actor is held").to_value()))
             .collect();
         let collectives: BTreeSet<&str> = self
             .collectives
@@ -8033,7 +8076,11 @@ impl nexus::Provider for AnimusKernel {
         let kind = query.get("kind").and_then(Value::as_str).unwrap_or("agents");
         let items = if observer.unrestricted {
             match kind {
-                "agents" => self.agents.values().map(AgentRecord::to_value).collect(),
+                "agents" => self
+                    .agents
+                    .iter()
+                    .map(|(id, _)| self.settled_agent(id).expect("the iterated actor is held").to_value())
+                    .collect(),
                 "activities" => self.activities.values().map(ActivityInstance::to_value).collect(),
                 _ => vec![self.canonical_state()],
             }
@@ -8041,9 +8088,9 @@ impl nexus::Provider for AnimusKernel {
             match kind {
                 "agents" => self
                     .agents
-                    .values()
-                    .filter(|a| self.observer_may_see_subject(observer, &a.agent_id))
-                    .map(AgentRecord::to_value)
+                    .iter()
+                    .filter(|(_, a)| self.observer_may_see_subject(observer, &a.agent_id))
+                    .map(|(id, _)| self.settled_agent(id).expect("the iterated actor is held").to_value())
                     .collect(),
                 "activities" => self
                     .activities
@@ -8411,6 +8458,7 @@ impl nexus::DecisionCollector for AnimusKernel {
             let query = nexus::SharedQuery::EntityAttr { entity_id: entity, key: world::PLACE_ATTR.to_string() }.to_value();
             if let Ok(page) = world.query_at(None, &query, observer) {
                 if let Some(place) = page.items.first().and_then(|i| i.get("value")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.wake(&agent_id);
                     if let Some(a) = self.agents.get_mut(&agent_id) {
                         a.location = Some(place.to_string());
                     }
@@ -8579,7 +8627,10 @@ impl nexus::ActivityHandoff for AnimusKernel {
     /// the destination executor needs to carry the activity on. Between ticks is a safe point; the composition
     /// hands over only at a barrier.
     fn execution_checkpoint(&self, actor_id: &str) -> Result<Value> {
-        let a = self.agent(actor_id)?;
+        // The checkpoint carries the actor's needs as they stand now (3.5 point 3): settled, not as stored.
+        let a = self
+            .settled_agent(actor_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {actor_id}")))?;
         let lease = self.fidelity.leases.current(actor_id).ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("no execution lease for {actor_id}")))?;
         let intents: Vec<Value> = self
             .intents

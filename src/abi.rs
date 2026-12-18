@@ -316,7 +316,18 @@ pub unsafe extern "C" fn al_query(i: *mut AlInstance, query: AlView, out: *mut A
                     ("state_hash", insp.state_hash.as_str().into()),
                 ]))
             }
-            "agents" => Ok(Value::List((*i).kernel.agents.values().map(AgentRecord::to_value).collect())),
+            "agents" => Ok(Value::List(
+                (*i).kernel
+                    .agents
+                    .iter()
+                    .map(|(id, _)| {
+                        (*i).kernel
+                            .settled_agent(id)
+                            .expect("the iterated actor is held")
+                            .to_value()
+                    })
+                    .collect(),
+            )),
             other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown query {other:?}"))),
         }
     })) {

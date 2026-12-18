@@ -135,7 +135,7 @@ impl AnimusKernel {
 
     /// The actor's record as it stands now: as stored, or a copy with its needs brought up to date when they
     /// are behind. Changes nothing.
-    fn settled_agent(&self, id: &str) -> Option<Cow<'_, AgentRecord>> {
+    pub(crate) fn settled_agent(&self, id: &str) -> Option<Cow<'_, AgentRecord>> {
         let stored = self.agents.get(id)?;
         let Some(t) = self.rest.needs_as_of.get(id).copied() else { return Some(Cow::Borrowed(stored)) };
         let through = through_of(&self.rest, id);
