@@ -4,7 +4,7 @@
 //! kernel's own terms, the agents that exist at tick 0, and what each of them believes at the start. A package
 //! validates itself with the same rules the kernel will run it by, and `instantiate` returns a started kernel.
 
-use crate::beliefs::{BeliefDecayRule, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
+use crate::beliefs::{BeliefDecayRule, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource, Repeat};
 use crate::kernel::{AnimusKernel, KernelConfig};
 use crate::motivation::{ActionParam, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityInput, UtilityTerm};
 use crate::types::{AgentRecord, FidelityProfile};
@@ -321,7 +321,7 @@ fn source_from(v: Option<&Value>, what: &str) -> Result<PerceptionSource> {
 
 /// A sensor rule in the package format (spec 8).
 pub fn perception_to_value(r: &PerceptionRule) -> Value {
-    Value::map([
+    let mut v = Value::map([
         ("id", r.id.as_str().into()),
         ("event_type", r.event_type.as_str().into()),
         ("subject", source_value(&r.subject)),
@@ -338,7 +338,14 @@ pub fn perception_to_value(r: &PerceptionRule) -> Value {
         ),
         ("expires_after", r.expires_after.map_or(Value::Null, Value::from)),
         ("evidence_fields", Value::List(r.evidence_fields.iter().map(|f| f.as_str().into()).collect())),
-    ])
+    ]);
+    // Written only when the rule says other than the default, so a package without it keeps its hash.
+    if r.repeat == Repeat::Ignore {
+        if let Value::Map(m) = &mut v {
+            m.insert("repeat".into(), "ignore".into());
+        }
+    }
+    v
 }
 
 pub fn perception_from_value(v: &Value) -> Result<PerceptionRule> {
@@ -360,6 +367,12 @@ pub fn perception_from_value(v: &Value) -> Result<PerceptionRule> {
         recipients,
         expires_after: v.get("expires_after").and_then(Value::as_int),
         evidence_fields: strings(v, "evidence_fields"),
+        repeat: match v.get("repeat") {
+            None | Some(Value::Null) => Repeat::Remember,
+            Some(Value::Str(s)) if s == "remember" => Repeat::Remember,
+            Some(Value::Str(s)) if s == "ignore" => Repeat::Ignore,
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "repeat is remember or ignore")),
+        },
     })
 }
 

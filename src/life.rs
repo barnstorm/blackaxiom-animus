@@ -357,6 +357,7 @@ pub fn affordance_perception() -> Vec<PerceptionRule> {
             recipients: PerceptionRecipients::Visible,
             expires_after: None,
             evidence_fields: vec!["event_id".into(), "place".into()],
+            repeat: crate::beliefs::Repeat::Remember,
         })
         .collect()
 }

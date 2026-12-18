@@ -145,6 +145,7 @@ fn news_rule() -> PerceptionRule {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: vec![],
+        repeat: Default::default(),
     }
 }
 
@@ -1530,6 +1531,7 @@ fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_vi
             recipients: PerceptionRecipients::Payload("agents.recipient".into()),
             expires_after: None,
             evidence_fields: vec![],
+            repeat: Default::default(),
         });
         k.start().unwrap();
         k

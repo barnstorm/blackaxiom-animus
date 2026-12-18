@@ -287,6 +287,7 @@ fn stock_rule(confidence: i64) -> PerceptionRule {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: Vec::new(),
+        repeat: Default::default(),
     }
 }
 
@@ -303,6 +304,7 @@ fn note_rule() -> PerceptionRule {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: Vec::new(),
+        repeat: Default::default(),
     }
 }
 

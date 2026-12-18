@@ -83,6 +83,10 @@ pub struct Belief {
     pub inferred: bool,
     /// Evidence of the observation that last set or confirmed the value (`Null` if none was recorded).
     pub evidence: Value,
+    /// The world that owns beliefs holds this belief as the actor does: the world's word was the last thing to write
+    /// it. False for a belief the actor formed or changed and the world has not yet answered for, one the world
+    /// refused, and every belief where no world owns beliefs. Saved only when true.
+    pub placed: bool,
 }
 
 impl Belief {
@@ -101,6 +105,12 @@ impl Belief {
         if self.evidence != Value::Null {
             if let Value::Map(m) = &mut v {
                 m.insert("evidence".into(), self.evidence.clone());
+            }
+        }
+        // As `evidence`: written only when it says something, so a store no world has answered for keeps its hash.
+        if self.placed {
+            if let Value::Map(m) = &mut v {
+                m.insert("placed".into(), true.into());
             }
         }
         v
@@ -288,6 +298,7 @@ impl BeliefStore {
                     b.updated_tick = obs.tick;
                     b.expiry_tick = obs.expiry_tick;
                     b.inferred = false;
+                    b.placed = false;
                     if let Some(evidence) = evidence {
                         b.evidence = evidence;
                     }
@@ -307,6 +318,7 @@ impl BeliefStore {
                     expiry_tick: obs.expiry_tick,
                     inferred: false,
                     evidence: obs.evidence.clone(),
+                    placed: false,
                 };
                 self.beliefs.insert(key, belief);
                 true
@@ -330,6 +342,7 @@ impl BeliefStore {
         b.confidence = confidence;
         b.updated_tick = tick;
         b.inferred = false;
+        b.placed = true;
         Some(changed)
     }
 
@@ -382,6 +395,7 @@ impl BeliefStore {
                 Some(left) => {
                     if let Some(b) = self.beliefs.get_mut(&key) {
                         b.confidence = left;
+                        b.placed = false;
                     }
                 }
             }
@@ -438,6 +452,7 @@ impl BeliefStore {
                     b.sources.insert(prov);
                     b.confidence = b.confidence.max(derived_conf);
                     b.updated_tick = tick;
+                    b.placed = false;
                     fired.push(r);
                 }
                 None => {
@@ -458,6 +473,7 @@ impl BeliefStore {
                             updated_tick: tick,
                             expiry_tick: None,
                             inferred: true,
+                            placed: false,
                         },
                     );
                 }
@@ -568,6 +584,7 @@ impl BeliefStore {
                         expiry_tick,
                         inferred,
                         evidence: item.get("evidence").cloned().unwrap_or(Value::Null),
+                        placed: item.get("placed").and_then(Value::as_bool).unwrap_or(false),
                     },
                 );
             }
@@ -604,6 +621,23 @@ pub enum PerceptionRecipients {
     Payload(String),
 }
 
+/// What becomes of an observation that tells an actor what it already holds (addendum A9: "Coalesce equivalent
+/// wake-up requests while preserving required observations and outcomes": the rule says which of its observations
+/// are required).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repeat {
+    /// It is remembered as an episode, the belief's tick and evidence follow it, and it is put to the world that
+    /// owns beliefs again. It brings no decision (spec 10.3, 13).
+    #[default]
+    Remember,
+    /// It is dropped whole: nothing is remembered, written or put, and the actor is not woken. For a fact a world
+    /// tells over and over where being told again carries nothing (where a thing is, what it offers). Dropped only
+    /// when the actor holds the fact exactly as told, and the world that owns beliefs, where there is one and the
+    /// actor's beliefs are put to it, holds it too. An observation that expires moves the expiry and is never a
+    /// repeat.
+    Ignore,
+}
+
 /// A sensor rule: turns a provider event into an observation for each recipient (spec 8: sensor providers for
 /// direct perception, messages, public information). The kernel applies every matching rule to every polled event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,6 +659,8 @@ pub struct PerceptionRule {
     /// Payload paths copied into the observation's evidence, beside the event type and the rule id, so an
     /// explanation can say what was seen and who passed it on.
     pub evidence_fields: Vec<String>,
+    /// What becomes of an observation of this rule that tells an actor what it already holds.
+    pub repeat: Repeat,
 }
 
 impl PerceptionRule {
@@ -642,6 +678,7 @@ impl PerceptionRule {
             recipients: PerceptionRecipients::Visible,
             expires_after: None,
             evidence_fields: vec![],
+            repeat: Repeat::Remember,
         }
     }
 

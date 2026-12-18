@@ -28,7 +28,7 @@ pub use agency::{
     AssignmentStatus, CalibrationFixture, CalibrationReport, CalibrationSample, CollectiveAgent,
     RoutineDef,
 };
-pub use beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
+pub use beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource, Repeat};
 pub use content::{ActivityDefinition, AgentPackage, AgentSpec, AmbiguousProfile, ContentIssue, DecisionProfile, InitialBelief, RoutineSpec, StageSetting};
 pub use decision::{ActionCandidate, DecisionAnswer, DecisionPoint, DecisionRequest, GoalCandidate, RelationshipSummaries, REFERENCE_PROVIDER};
 pub use reference::{plan_goap, GoapAction, GoapOutcome, GoapState, UtilityCandidate, UtilityEvaluator, UtilityRanking};

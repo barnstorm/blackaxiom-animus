@@ -19,6 +19,7 @@ fn rule() -> PerceptionRule {
         recipients: PerceptionRecipients::Payload("witnesses".into()),
         expires_after: Some(10),
         evidence_fields: vec!["who".into(), "witnesses".into()],
+        repeat: Default::default(),
     }
 }
 
