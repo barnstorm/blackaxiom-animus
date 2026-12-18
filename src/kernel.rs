@@ -86,6 +86,12 @@ pub struct KernelConfig {
     pub journal_retention_ticks: Option<Tick>,
     /// Per-fact-class (predicate) maximum age in ticks under `SyncMode::BoundedStaleness` (spec §6.3, tw 412).
     pub fact_staleness_bounds: BTreeMap<String, Tick>,
+    /// Whether the host may touch `agents` and `beliefs` directly between steps, as the public fields allow
+    /// today. True by default: `step` then wakes every actor before its first tick and settles every stored
+    /// need after its last, so such a host sees exactly what it sees today. A host that sets it to false
+    /// promises to use `need`, `agent_mut`, `beliefs_mut` and `settle_all` instead, and actors at rest
+    /// stay at rest (ANIMUS-WP2 3.5 point 4). Not part of the configuration hash, the snapshot or the state hash.
+    pub host_writes_state_directly: bool,
 }
 
 impl KernelConfig {
@@ -110,6 +116,7 @@ impl KernelConfig {
             max_delegation_depth: DEFAULT_DELEGATION_DEPTH,
             max_delegation_fanout: DEFAULT_DELEGATION_FANOUT,
             fact_staleness_bounds: BTreeMap::new(),
+            host_writes_state_directly: true,
         }
     }
 }
@@ -692,6 +699,7 @@ struct CycleState {
     active_reservations: SharedMap<String, HeldReservation>,
     next_reservation_seq: u64,
     negotiations: crate::agency::NegotiationLedger,
+    rest: crate::rest::Rest,
 }
 
 macro_rules! cycle_fields {
@@ -706,7 +714,7 @@ macro_rules! cycle_fields {
             belief_receipt_order, goal_receipts, goal_receipt_order, resync_count, backpressure_rejections,
             next_intent_seq, next_sched_token, next_activity_seq,
             goal_temporal_constraints, agent_goal_temporal_constraints, resource_capacities,
-            scope_capacities, active_reservations, next_reservation_seq, negotiations,)
+            scope_capacities, active_reservations, next_reservation_seq, negotiations, rest,)
     };
 }
 
@@ -895,6 +903,10 @@ pub struct AnimusKernel {
     /// Retired agent IDs kept as tombstones so IDs are never reused (spec 7.2).
     retired_ids: BTreeSet<String>,
     pub beliefs: SharedMap<String, BeliefStore>,
+    /// Whom the next visit covers (crate::rest::Rest, ANIMUS-WP2): the ids awake, and for each active actor at
+    /// rest the tick its stored needs are true for. Built again from the records at a restore; never saved,
+    /// hashed or exported.
+    pub(crate) rest: crate::rest::Rest,
     pub plans: SharedMap<String, ActivePlan>,
     /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
     plan_input_revisions: SharedMap<String, InputRevision>,
@@ -1107,6 +1119,7 @@ impl AnimusKernel {
             agents: SharedMap::new(),
             retired_ids: BTreeSet::new(),
             beliefs: SharedMap::new(),
+            rest: Default::default(),
             plans: SharedMap::new(),
             plan_input_revisions: SharedMap::new(),
             need_rules: Vec::new(),
@@ -3845,9 +3858,15 @@ impl AnimusKernel {
         }
         let id = agent.agent_id.clone();
         self.fidelity.grant_lease(&id, "executor:default");
+        // A write of the beliefs map is preceded by a wake (3.5 point 1); the id names no actor yet, so this is
+        // nothing for now.
+        self.wake(&id);
         self.beliefs.insert(id.clone(), BeliefStore::new(64));
         let has_entity = agent.world_entity.is_some();
+        self.wake(&id);
         self.agents.insert(id.clone(), agent);
+        // The new actor is awake from its first tick (3.7).
+        self.wake(&id);
         // What the world already holds of the actor's beliefs and goals is taken up, when a world that owns them is
         // present.
         if has_entity {
@@ -4699,7 +4718,7 @@ impl AnimusKernel {
     /// `core:set_belief` under the id a replay would resubmit (NEXUS §9), and records the world's answer. An
     /// actor with no world entity has no beliefs in the world; a belief already put this tick is not put again;
     /// in observation mode nothing is issued (V-003). A refused or failed request leaves the local belief as it is.
-    fn offer_belief(&mut self, _provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, tick: Tick) {
+    pub(crate) fn offer_belief(&mut self, _provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, tick: Tick) {
         if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
             return;
         }
@@ -5185,6 +5204,9 @@ impl AnimusKernel {
 
     fn step_one_tick_inner(&mut self, decision_budget: &mut usize) -> Result<()> {
         let now = self.tick;
+        // The rules are taken in before anything else of the tick (ANIMUS-WP2 3.6): a change since the last
+        // visit wakes everyone, so no rule applies to an actor whose needs an older rule set left behind.
+        self.sync_rules();
         self.prune_journal();
 
         // What did not fit the observation queue last tick is perceived first, in order, before anything newer
@@ -5359,46 +5381,9 @@ impl AnimusKernel {
         if self.cfg.catch_up {
             self.deliver_carried(now);
         }
-        let agent_ids: Vec<String> = self
-            .agents
-            .iter()
-            .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for aid in &agent_ids {
-            let archetype = self.agents.get(aid).map(|a| a.archetype.clone()).unwrap_or_default();
-            let mut inferred: Vec<(String, String, String)> = Vec::new();
-            if let Some(bs) = self.beliefs.get_mut(aid) {
-                // Fading is the kernel's own working state (spec 8) and is not put to the world: the world's record
-                // keeps the last confidence committed for the belief.
-                let gone = bs.fade(now, &archetype, &self.belief_decay);
-                inferred = bs
-                    .apply_inferences(now, &self.inference_rules)
-                    .into_iter()
-                    .map(|r| (r.id.clone(), r.output_subject.clone(), r.output_predicate.clone()))
-                    .collect();
-                if let Some(plan) = self.plans.get_mut(aid) {
-                    for key in &gone {
-                        plan.notify_fact_changed(key);
-                    }
-                }
-            }
-            if let Some(pid) = &beliefs_world {
-                // What a rule formed or changed goes to the world as the actor's belief, with the rule as its source
-                // (addendum A6.2: inference proposes belief updates with provenance).
-                for (rule, subject, predicate) in &inferred {
-                    let formed = self.beliefs.get(aid).and_then(|bs| bs.belief(&subject, &predicate)).map(|b| (b.value.clone(), b.confidence));
-                    if let Some((value, confidence)) = formed {
-                        self.offer_belief(pid, aid, subject, predicate, value, confidence, rule, "inference", now);
-                    }
-                }
-            }
-            if let Some(a) = self.agents.get_mut(aid) {
-                for rule in &self.need_rules {
-                    rule.apply(a, 1);
-                }
-            }
-        }
+        // The visit covers the ids awake (crate::rest, ANIMUS-WP2): the same work as the loop it replaced,
+        // walked with a cursor over who is awake, in id order.
+        self.visit(now, &beliefs_world);
         // The beliefs offered during this step go to the world that owns them now, each actor's as one command.
         if let Some(pid) = beliefs_world.as_deref() {
             self.flush_belief_offers(pid, now);
@@ -5476,7 +5461,21 @@ impl AnimusKernel {
         // With room, keep the stable id order. Under overload use oldest due tick first and rotate ties in
         // stable id order. Leave an unserved actor's existing due tick intact: wakes coalesce via min(), and
         // the existing agent record carries owed work across checkpoint and provisional abort.
-        let mut due: Vec<_> = agent_ids.into_iter().filter(|id| self.decision_due(id, now)).collect();
+        // Only actors with goals can be due: decision_due is false for every actor when there are no goals, so
+        // the list of every active actor is built only then (ANIMUS-WP2 3.6). With goals the tick still lists
+        // every actor to find the due ones; indexing it is a later package.
+        let mut due: Vec<_> = if self.goals.is_empty() {
+            Vec::new()
+        } else {
+            self.agents
+                .iter()
+                .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<String>>()
+                .into_iter()
+                .filter(|id| self.decision_due(id, now))
+                .collect()
+        };
         if due.len() > *decision_budget {
             let rotating_first = (now.saturating_sub(1) as usize) % due.len();
             let mut ordered: Vec<_> = due.into_iter().enumerate().collect();
@@ -7010,6 +7009,9 @@ impl AnimusKernel {
         Restored::read(&body)?.apply(&mut scratch);
         given_back(&body, &scratch.snapshot_body(), "")?;
         Restored::read(&body)?.apply(self);
+        // The resting state is built again from the restored records (3.7): every actor awake, nothing behind,
+        // swept at the restored tick, the rules as loaded.
+        self.rebuild_rest();
         // A world registered here that the snapshot holds no cursor for is read from now on, as one registered after the
         // restore would be: what it commits before the kernel starts reaches the actors (spec 5.2 step 7, 6.3).
         for (pid, provider) in &self.providers {
