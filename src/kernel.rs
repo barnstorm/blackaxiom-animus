@@ -4306,6 +4306,7 @@ impl AnimusKernel {
     /// Returns whether the value changed.
     fn write_belief(&mut self, agent_id: &str, subject: &str, predicate: &str, value: &Value, confidence: i64, sources: Option<&[&str]>, tick: Tick, evidence: impl FnOnce() -> Value) -> bool {
         self.wake(&agent_id);
+        let before = self.held_as_decided(agent_id, subject, predicate, value);
         let changed = match self.beliefs.get_mut(agent_id) {
             None => false,
             Some(bs) => bs.confirm(subject, predicate, value, confidence, sources, tick).unwrap_or_else(|| {
@@ -4319,7 +4320,11 @@ impl AnimusKernel {
         if changed {
             self.fact_changed(agent_id, subject, predicate);
         }
-        self.decide_by(agent_id, self.tick);
+        // The world's word is a decision event when it says something the actor did not hold (see `deliver_queued`):
+        // the echo of the actor's own belief, committed as it was offered, is not.
+        if before != self.held_as_decided(agent_id, subject, predicate, value) {
+            self.decide_by(agent_id, self.tick);
+        }
         changed
     }
 
@@ -5205,6 +5210,15 @@ impl AnimusKernel {
         }
     }
 
+    /// What `agent_id` holds about a fact as its decision reads it, set against `value`: whether it holds the
+    /// fact, whether what it holds is `value`, how sure it is, and whether it only inferred it. Taken before and
+    /// after the store is told `value`, the two differ exactly when the actor learned something: a belief formed,
+    /// a value replaced, a confidence moved, an inference borne out. The tick, the sources and the evidence of a
+    /// belief are memory, and a decision reads none of them.
+    fn held_as_decided(&self, agent_id: &str, subject: &str, predicate: &str, value: &Value) -> Option<(bool, i64, bool)> {
+        self.beliefs.get(agent_id).and_then(|bs| bs.belief(subject, predicate)).map(|b| (b.value == *value, b.confidence, b.inferred))
+    }
+
     /// Wakes the actor: it decides at `tick` at the latest.
     fn decide_by(&mut self, agent_id: &str, tick: Tick) {
         if self.agents.get(agent_id).is_some_and(|a| a.next_decision_tick > tick) {
@@ -5236,12 +5250,18 @@ impl AnimusKernel {
             // (3.5 point 1). The wake above serves the collective's fresh store only, which this branch does
             // not reach for an actor that already holds one.
             self.wake(&obs.recipient);
+            let before = self.held_as_decided(&obs.recipient, &obs.subject, &obs.predicate, &obs.value);
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
                 formed_or_confirmed = bs.observe(obs.clone());
             }
-            self.fact_changed(&obs.recipient, &obs.subject, &obs.predicate);
-            // Observation delivery is a decision event (spec 13): an agent that decides only now and then is woken.
-            self.decide_by(&obs.recipient, now);
+            // What the actor is told again teaches it nothing: the observation is remembered and the belief's tick,
+            // sources and evidence follow it, but the plan is marked only "on a relevant fact change" (spec 10.3),
+            // and the decision is brought forward only by news (spec 13: observation delivery is a decision event;
+            // addendum A9: "Coalesce equivalent wake-up requests while preserving required observations").
+            if before != self.held_as_decided(&obs.recipient, &obs.subject, &obs.predicate, &obs.value) {
+                self.fact_changed(&obs.recipient, &obs.subject, &obs.predicate);
+                self.decide_by(&obs.recipient, now);
+            }
             if formed_or_confirmed {
                 if let Some(pid) = &beliefs_world {
                     self.offer_belief(pid, &obs.recipient, &obs.subject, &obs.predicate, obs.value.clone(), obs.confidence, &obs.source, channel_of(&obs), obs.tick);
