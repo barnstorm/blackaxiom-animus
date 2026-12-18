@@ -83,9 +83,9 @@ pub struct Belief {
     pub inferred: bool,
     /// Evidence of the observation that last set or confirmed the value (`Null` if none was recorded).
     pub evidence: Value,
-    /// The world that owns beliefs holds this belief as the actor does: the world's word was the last thing to write
-    /// it. False for a belief the actor formed or changed and the world has not yet answered for, one the world
-    /// refused, and every belief where no world owns beliefs. Saved only when true.
+    /// The world that owns beliefs holds this belief as the actor does: the world took the actor's put of it, or
+    /// its own word was the last thing to write it. False for a belief the actor formed or changed and has not put
+    /// since, one the world refused, and every belief where no world owns beliefs. Saved only when true.
     pub placed: bool,
 }
 

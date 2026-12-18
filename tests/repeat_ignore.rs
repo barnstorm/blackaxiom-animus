@@ -405,8 +405,8 @@ fn a_rule_that_does_not_say_so_remembers_every_repeat() {
     assert_eq!((held(&k, "market:1", "stock").updated_tick, episodes(&k)), (2, 2));
 }
 
-/// Where a world owns beliefs, a repeat is nothing only once that world holds the belief: until its word has come
-/// back the telling is put as before, and afterwards nothing is put, written or remembered.
+/// Where a world owns beliefs, a repeat is nothing once that world has taken the belief: nothing is put, written
+/// or remembered. The world's own word about the belief, when it comes, leaves that so.
 #[test]
 fn a_repeat_is_ignored_once_the_world_holds_the_belief() {
     let (world, mut k) = with_world("held");
@@ -414,29 +414,57 @@ fn a_repeat_is_ignored_once_the_world_holds_the_belief() {
     publish_stock(&world, 120);
     k.start().unwrap();
     k.step(1, 100).unwrap();
-    assert_eq!(world.submitted().len(), 1);
-    assert!(!held(&k, "market:1", "stock").placed, "the world has not answered yet");
-
-    publish_stock(&world, 120);
-    k.step(2, 100).unwrap();
-    assert_eq!((world.submitted().len(), held(&k, "market:1", "stock").updated_tick), (2, 2), "not yet the world's: told again, put again");
-
-    world.commit();
-    k.step(3, 100).unwrap();
     let placed = held(&k, "market:1", "stock");
-    assert!(placed.placed, "the world's word came back");
-    let (put, remembered) = (world.submitted().len(), episodes(&k));
+    assert!(placed.placed && world.submitted().len() == 1, "the world took the put");
+    let remembered = episodes(&k);
 
     decide_at(&mut k, 50);
     publish_stock(&world, 120);
-    k.step(4, 100).unwrap();
+    k.step(2, 100).unwrap();
     assert_eq!(held(&k, "market:1", "stock"), placed);
-    assert_eq!((world.submitted().len(), episodes(&k), next_decision(&k)), (put, remembered, 50), "nothing is put, remembered or decided");
+    assert_eq!((world.submitted().len(), episodes(&k), next_decision(&k)), (1, remembered, 50), "nothing is put, remembered or decided");
+
+    world.commit();
+    k.step(3, 100).unwrap();
+    assert!(held(&k, "market:1", "stock").placed, "the world's word leaves it the world's");
+    publish_stock(&world, 120);
+    k.step(4, 100).unwrap();
+    assert_eq!((world.submitted().len(), episodes(&k)), (1, remembered));
 
     publish_stock(&world, 90);
     k.step(5, 100).unwrap();
     let changed = held(&k, "market:1", "stock");
-    assert_eq!((changed.value.clone(), changed.placed, world.submitted().len()), (90.into(), false, put + 1), "a new value is the actor's until the world answers");
+    assert_eq!((changed.value.clone(), changed.placed, world.submitted().len()), (90.into(), true, 2), "a new value is put, and taken");
+}
+
+/// Through the composition the put is an intent and the world's answer comes back later: a repeat is nothing while
+/// the world has not refused, and a refusal makes every belief of the actor its own again.
+#[test]
+fn through_the_composition_a_refusal_comes_back_and_the_belief_is_put_again() {
+    let mut world = BeliefWorld::new();
+    let mut k = AnimusKernel::new(KernelConfig::new("composed", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.perception_rules.push(ignoring(stock_rule(700)));
+    k.start().unwrap();
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:composed".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:r", &slots, &[&world]).unwrap();
+    let coord = Observer::unrestricted("coord");
+    world.refuse();
+    publish_stock(&world, 120);
+    comp.step_tick(&mut world, Some(&mut k), None, &coord, 1, 100).unwrap();
+    assert_eq!(k.belief_receipts[&belief_command("composed", "agent:a", "market:1", "stock", 1)].status, Status::Rejected);
+    assert!(!held(&k, "market:1", "stock").placed, "refused: the actor's alone");
+    publish_stock(&world, 120);
+    comp.step_tick(&mut world, Some(&mut k), None, &coord, 2, 100).unwrap();
+    assert_eq!(world.submitted().len(), 2, "put again by the next telling");
+
+    world.accept();
+    publish_stock(&world, 120);
+    comp.step_tick(&mut world, Some(&mut k), None, &coord, 3, 100).unwrap();
+    assert!(held(&k, "market:1", "stock").placed && world.submitted().len() == 3);
+    publish_stock(&world, 120);
+    comp.step_tick(&mut world, Some(&mut k), None, &coord, 4, 100).unwrap();
+    assert_eq!(world.submitted().len(), 3, "the world holds it: a repeat is nothing");
 }
 
 /// A belief the world refused is put again by the next telling, as it is without the word; once the world has taken
@@ -455,15 +483,15 @@ fn a_belief_the_world_refused_is_put_again_by_the_next_telling() {
     assert_eq!(world.submitted().len(), 2, "the world does not hold it: it is put again");
     assert_eq!(k.belief_receipts[&belief_command("refused", "agent:a", "market:1", "stock", 2)].status, Status::Rejected);
 
+    assert!(!held(&k, "market:1", "stock").placed);
+
     world.accept();
     publish_stock(&world, 120);
     k.step(3, 100).unwrap();
     assert_eq!(k.belief_receipts[&belief_command("refused", "agent:a", "market:1", "stock", 3)].status, Status::Accepted);
-    world.commit();
-    k.step(4, 100).unwrap();
     assert!(held(&k, "market:1", "stock").placed);
     publish_stock(&world, 120);
-    k.step(5, 100).unwrap();
+    k.step(4, 100).unwrap();
     assert_eq!(world.submitted().len(), 3, "now the world holds it, and it is not put again");
 }
 
@@ -551,12 +579,14 @@ fn what_no_rule_made_is_never_ignored() {
 fn that_the_world_holds_a_belief_is_saved_with_it() {
     let (world, mut k) = with_world("saved");
     k.perception_rules.push(ignoring(stock_rule(700)));
+    world.refuse();
     publish_stock(&world, 120);
     k.start().unwrap();
     k.step(1, 100).unwrap();
     let before = k.beliefs["agent:a"].to_value();
-    assert!(nexus::json::encode(&before).contains("\"stock\"") && !nexus::json::encode(&before).contains("placed"), "not the world's yet: nothing more is saved");
-    world.commit();
+    assert!(nexus::json::encode(&before).contains("\"stock\"") && !nexus::json::encode(&before).contains("placed"), "not the world's: nothing more is saved");
+    world.accept();
+    publish_stock(&world, 120);
     k.step(2, 100).unwrap();
     let saved = k.beliefs["agent:a"].to_value();
     assert!(nexus::json::encode(&saved).contains("\"placed\":true"));
