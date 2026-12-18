@@ -3317,6 +3317,7 @@ impl AnimusKernel {
     }
 
     pub fn suspend_agent(&mut self, agent_id: &str) -> Result<()> {
+        self.wake(agent_id);
         let a = self
             .agents
             .get_mut(agent_id)
@@ -3329,6 +3330,8 @@ impl AnimusKernel {
     }
 
     pub fn reactivate_agent(&mut self, agent_id: &str) -> Result<()> {
+        // The actor returns to the visit: without this wake it would sit outside both maps while Active (3.3).
+        self.wake(agent_id);
         let a = self
             .agents
             .get_mut(agent_id)
@@ -3895,6 +3898,7 @@ impl AnimusKernel {
     /// or witnessed (I-06): an event under one of them reaches the actor, as one under `belief:<entity>` does.
     /// The list replaces what it held.
     pub fn set_agent_observer_policies(&mut self, agent_id: &str, policies: BTreeSet<String>) -> Result<()> {
+        self.wake(agent_id);
         let a = self
             .agents
             .get_mut(agent_id)
@@ -3911,6 +3915,7 @@ impl AnimusKernel {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot retire {agent_id}: already retired or still executing")));
         }
         self.wake(&agent_id);
+        self.wake(agent_id);
         self.agents.get_mut(agent_id).expect("validated actor").lifecycle = AgentLifecycle::Retired;
         self.retired_ids.insert(agent_id.into());
         Ok(())
@@ -3973,10 +3978,19 @@ impl AnimusKernel {
         self.decision_work_spent = 0;
         let mut budget_left = work_budget.max(1);
         let mut decision_budget = budget_left;
+        if self.cfg.host_writes_state_directly {
+            // The host has not promised to leave the public fields alone: everything is awake before the first
+            // tick and everything is settled after the last, so what it reads or writes between steps is what it
+            // saw before (ANIMUS-WP2 3.5 point 4).
+            self.wake_all();
+        }
         while self.tick < effective_target && budget_left > 0 {
             self.tick += 1;
             budget_left = budget_left.saturating_sub(1);
             self.step_one_tick(&mut decision_budget)?;
+        }
+        if self.cfg.host_writes_state_directly {
+            self.settle_all();
         }
         Ok(self.tick)
     }
@@ -5218,6 +5232,10 @@ impl AnimusKernel {
                 self.wake(&obs.recipient);
                 self.beliefs.insert(obs.recipient.clone(), BeliefStore::new(64));
             }
+            // The observation forms or confirms a belief: the actor is pulled into the next visit first
+            // (3.5 point 1). The wake above serves the collective's fresh store only, which this branch does
+            // not reach for an actor that already holds one.
+            self.wake(&obs.recipient);
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
                 formed_or_confirmed = bs.observe(obs.clone());
             }

@@ -209,9 +209,10 @@ impl AnimusKernel {
             self.rest.walk_at = Some(id.clone());
             let active = self.agents.get(&id).is_some_and(|a| a.lifecycle == AgentLifecycle::Active);
             if !active {
-                // Gone, or not active: the visit does nothing for it. It leaves the awake set once the wake
-                // discipline is in place (3.5 point 1 makes suspend and reactivate wake their actor); until
-                // then it stays here and is skipped each visit, exactly as the loop it replaced skipped it.
+                // Gone, or not active: it leaves both maps (3.3: an actor that is not Active is in neither).
+                // The wake discipline has brought it here if anything touched it on the way out.
+                self.rest.awake.remove(&id);
+                self.rest.needs_as_of.remove(&id);
                 done = Some(id);
                 continue;
             }
@@ -249,8 +250,23 @@ impl AnimusKernel {
                 }
             }
             // -- end of the loop body --
-            // (Step 4 adds the resting rule here: an actor for which nothing is any longer due leaves `awake`
-            // and its stored needs are marked true for this tick.)
+            // The actor may rest (3.6): the rules work needs ahead, the rules inferred nothing this tick, and no
+            // belief of its own expires or fades. Then this tick was its last visit until something touches it,
+            // and its stored needs are true for this one.
+            let may_rest = self.rest.closed_form
+                && inferred.is_empty()
+                && self.beliefs.get(&id).map_or(true, |bs| {
+                    !bs.beliefs.iter().any(|((_, predicate), b)| {
+                        b.expiry_tick.is_some()
+                            || (!b.inferred
+                                && BeliefDecayRule::select(&self.belief_decay, &archetype, predicate)
+                                    .is_some_and(|r| r.per_tick > 0))
+                    })
+                });
+            if may_rest {
+                self.rest.awake.remove(&id);
+                self.rest.needs_as_of.insert(id.clone(), now);
+            }
             done = Some(id);
         }
         self.rest.walk_at = None;
