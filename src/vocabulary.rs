@@ -465,7 +465,7 @@ pub fn reference_world_vocabulary() -> Vocabulary {
 
 /// Collects references in order, each `(kind, name, place)` once.
 #[derive(Default)]
-struct Uses(Vec<Reference>);
+struct Uses(Vec<Reference>, std::collections::BTreeSet<Reference>);
 
 impl Uses {
     fn name(&mut self, kind: SymbolKind, id: &str, at: &str) {
@@ -473,7 +473,8 @@ impl Uses {
             return;
         }
         let r = Reference::new(kind, id, at);
-        if !self.0.contains(&r) {
+        // The set answers "already collected" without reading every reference collected so far.
+        if self.1.insert(r.clone()) {
             self.0.push(r);
         }
     }
