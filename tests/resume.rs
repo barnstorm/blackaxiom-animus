@@ -121,6 +121,7 @@ fn raid_perception() -> PerceptionRule {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: vec![],
+        repeat: Default::default(),
     }
 }
 

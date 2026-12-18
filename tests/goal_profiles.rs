@@ -123,6 +123,7 @@ fn goals_profiles_and_overrides_survive_the_package_format() {
         recipients: animus::PerceptionRecipients::Payload("witnesses".into()),
         expires_after: Some(4),
         evidence_fields: vec!["event_id".into()],
+        repeat: Default::default(),
     });
     let back = AgentPackage::from_value(&pkg.to_value()).unwrap();
     assert_eq!(back, pkg);

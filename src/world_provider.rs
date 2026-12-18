@@ -323,6 +323,7 @@ pub fn location_perception() -> Vec<PerceptionRule> {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: vec![],
+        repeat: Default::default(),
     })
     .collect()
 }

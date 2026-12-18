@@ -137,6 +137,7 @@ fn keeper(name: &str) -> AnimusKernel {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: vec![],
+        repeat: Default::default(),
     });
     k.actions = vec![AgentActionDef {
         id: "action:calm".into(),

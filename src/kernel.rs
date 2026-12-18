@@ -6,7 +6,7 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
+use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule, Repeat};
 use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::journal::{EventLog, IntentJournal};
@@ -588,6 +588,11 @@ pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
 
 /// Belief receipts kept (oldest dropped first).
 pub const MAX_BELIEF_RECEIPTS: usize = 1024;
+
+/// Whether a world's answer to a put says it did not take it.
+fn refuses(status: Status) -> bool {
+    matches!(status, Status::Failed | Status::Rejected | Status::Cancelled | Status::Expired)
+}
 
 /// Goal receipts kept (oldest dropped first).
 pub const MAX_GOAL_RECEIPTS: usize = 1024;
@@ -4312,7 +4317,7 @@ impl AnimusKernel {
             Some(bs) => bs.confirm(subject, predicate, value, confidence, sources, tick).unwrap_or_else(|| {
                 let (subject, predicate) = (subject.to_string(), predicate.to_string());
                 let sources = sources.unwrap_or(&[]).iter().map(|s| s.to_string()).collect();
-                let belief = Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources, updated_tick: tick, expiry_tick: None, inferred: false, evidence: evidence() };
+                let belief = Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources, updated_tick: tick, expiry_tick: None, inferred: false, evidence: evidence(), placed: true };
                 bs.beliefs.insert((subject, predicate), belief);
                 true
             }),
@@ -4654,6 +4659,11 @@ impl AnimusKernel {
         let id = receipt.operation_id.clone();
         let Some((agent, goal)) = self.offered_ids.take(&id) else { return };
         if id.contains(":belief:") || id.contains(":beliefs:") {
+            // The world did not take the put: what was put with it is the actor's alone again. Which of the actor's
+            // beliefs that was is not kept, so all of them are, and each is put again by its next telling.
+            if refuses(receipt.status) {
+                self.unplace(&agent);
+            }
             self.belief_receipt_order.push_back(id.clone());
             while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
                 if let Some(old) = self.belief_receipt_order.pop_front() {
@@ -4777,6 +4787,36 @@ impl AnimusKernel {
         offers.push((command_id, Self::belief_entry(subject, predicate, value, confidence, source, channel)));
     }
 
+    /// The world that owns beliefs took these of the actor's: each that still says what was put is the world's too
+    /// (`Belief::placed`).
+    fn place(&mut self, agent_id: &str, put: &[(String, String, Value)]) {
+        let held = |b: &Belief, value: &Value| !b.placed && b.value == *value;
+        let Some(bs) = self.beliefs.get(agent_id) else { return };
+        if !put.iter().any(|(s, p, v)| bs.belief(s, p).is_some_and(|b| held(b, v))) {
+            return;
+        }
+        self.wake(&agent_id);
+        let bs = self.beliefs.get_mut(agent_id).expect("held");
+        for (subject, predicate, value) in put {
+            if let Some(b) = bs.beliefs.get_mut(&(subject.clone(), predicate.clone())).filter(|b| held(b, value)) {
+                b.placed = true;
+            }
+        }
+    }
+
+    /// The world that owns beliefs holds none of the actor's for certain: each is put again by its next telling.
+    fn unplace(&mut self, agent_id: &str) {
+        let placed: Vec<(String, String)> = self.beliefs.get(agent_id).map_or_else(Vec::new, |bs| bs.beliefs.iter().filter(|(_, b)| b.placed).map(|(k, _)| k.clone()).collect());
+        if placed.is_empty() {
+            return;
+        }
+        self.wake(&agent_id);
+        let bs = self.beliefs.get_mut(agent_id).expect("held");
+        for key in placed {
+            bs.beliefs.get_mut(&key).expect("held").placed = false;
+        }
+    }
+
     /// Puts the beliefs each actor offered during this step: one belief goes as `core:set_belief` under its own
     /// id; several go as one `core:set_beliefs` for the holder under `<instance>:beliefs:<agent>:<tick>`. The
     /// world's receipt is recorded under the id it answers (NEXUS §9).
@@ -4785,6 +4825,13 @@ impl AnimusKernel {
         self.belief_offer_ids.clear();
         for (agent_id, entries) in offers {
             let holder = self.agent(&agent_id).map(|a| a.entity_id()).unwrap_or_default();
+            let put: Vec<(String, String, Value)> = entries
+                .iter()
+                .filter_map(|(_, entry)| {
+                    let said = entry.get("proposition")?;
+                    Some((said.get("subject")?.as_str()?.to_string(), said.get("predicate")?.as_str()?.to_string(), said.get("value")?.clone()))
+                })
+                .collect();
             let (command_id, action, params) = match entries.len() {
                 1 => {
                     let (id, entry) = entries.into_iter().next().expect("one entry");
@@ -4797,6 +4844,8 @@ impl AnimusKernel {
             };
             if provider_id == CONTRACT_WORLD {
                 self.offered.push(self.offered_intent(&agent_id, action, params, &command_id));
+                // The world's until it says otherwise: its answer comes back through `remember_offer_receipt`.
+                self.place(&agent_id, &put);
                 self.offered_ids.insert(command_id, (agent_id, None));
                 continue;
             }
@@ -4804,6 +4853,9 @@ impl AnimusKernel {
                 Ok(r) => r,
                 Err(e) => nexus::Receipt::rejected(&command_id, &e),
             };
+            if !refuses(receipt.status) {
+                self.place(&agent_id, &put);
+            }
             self.belief_receipt_order.push_back(command_id.clone());
             while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
                 if let Some(old) = self.belief_receipt_order.pop_front() {
@@ -5227,8 +5279,31 @@ impl AnimusKernel {
         }
     }
 
+    /// Whether `obs` is a repeat its rule says to ignore (`Repeat::Ignore`): the actor holds the fact exactly as
+    /// told (the value, no less sure, from a source it already has, with the same expiry, not as an inference, not
+    /// gone stale), and the world that owns beliefs holds it too wherever the actor's beliefs are put to one. Such
+    /// an observation would change nothing but the tick and the evidence of the belief.
+    fn is_ignored_repeat(&self, obs: &Observation, beliefs_world: bool) -> bool {
+        let Some(rule) = obs.evidence.get("rule").and_then(Value::as_str) else { return false };
+        if !self.perception_rules.iter().any(|r| r.repeat == Repeat::Ignore && r.id == rule) {
+            return false;
+        }
+        let Some(b) = self.beliefs.get(&obs.recipient).and_then(|bs| bs.belief(&obs.subject, &obs.predicate)) else { return false };
+        // Where the actor's beliefs are put to a world, the world must hold this one: a belief it refused, or was
+        // never asked for, is put again by the next observation as it always was.
+        let put = beliefs_world && self.cfg.deployment_mode != DeploymentMode::Observation && self.agents.get(&obs.recipient).is_some_and(|a| a.world_entity.is_some());
+        b.value == obs.value
+            && b.confidence >= obs.confidence.clamp(0, 1000)
+            && !b.inferred
+            && b.sources.contains(&obs.source)
+            && b.expiry_tick == obs.expiry_tick
+            && b.evidence.get("stale").and_then(Value::as_bool) != Some(true)
+            && (b.placed || !put)
+    }
+
     fn deliver_queued(&mut self, now: Tick) {
         let beliefs_world = self.beliefs_world();
+        let some_ignore = self.perception_rules.iter().any(|r| r.repeat == Repeat::Ignore);
         loop {
             // Carried observations go back into the queue as it empties, behind what was already there; then the
             // host's lane (spec 13: a fair queue).
@@ -5241,6 +5316,10 @@ impl AnimusKernel {
                 }
             }
             let Some(obs) = self.observation_queue.pop_front() else { break };
+            // A repeat its rule says to ignore is dropped whole: no episode, no write, no wake, nothing put.
+            if some_ignore && self.is_ignored_repeat(&obs, beliefs_world.is_some()) {
+                continue;
+            }
             let mut formed_or_confirmed = false;
             if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
                 self.wake(&obs.recipient);

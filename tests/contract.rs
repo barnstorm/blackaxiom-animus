@@ -296,6 +296,7 @@ fn a_filtered_streams_cursor_follows_its_page_and_invisible_events_are_not_gaps(
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: vec![],
+        repeat: Default::default(),
     });
     // The kernel's observer may read public events only.
     k.register_nexus_provider(Box::new(world), Observer::scoped("animus", &[])).unwrap();
@@ -397,6 +398,7 @@ fn a_page_larger_than_the_observation_queue_is_carried_forward_and_nothing_is_dr
         recipients: PerceptionRecipients::Payload("witnesses".into()),
         expires_after: None,
         evidence_fields: vec![],
+        repeat: Default::default(),
     });
     k.start().unwrap();
     let events: Vec<Event> = (1..=3000)
@@ -458,6 +460,7 @@ fn committed_world_events_address_the_bound_actor_after_restore() {
             recipients: PerceptionRecipients::Payload(field.into()),
             expires_after: None,
             evidence_fields: Vec::new(),
+            repeat: Default::default(),
         });
     }
 
@@ -626,6 +629,7 @@ fn a_witnessed_event_reaches_only_its_witnesses_through_the_contract() {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: Vec::new(),
+        repeat: Default::default(),
     });
     // The witnesses name the agents as the world knows them: their entities `party:x`, `party:y`.
     let note = |sequence: u64, visibility: &str, witnesses: &[&str], kind: &str, text: &str| Event {
@@ -717,6 +721,7 @@ fn committed_events_reach_the_kernel_once_per_scope_through_the_composition() {
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: Vec::new(),
+        repeat: Default::default(),
     });
     let news = |op: &str, note: &str| Intent {
         operation_id: op.into(),
@@ -1088,6 +1093,7 @@ fn nx_r01_t3_committed_decision_journal_events_retain_causal_event_ids_across_pa
         recipients: PerceptionRecipients::Visible,
         expires_after: None,
         evidence_fields: vec![],
+        repeat: Default::default(),
     });
     k.inference_rules.push(InferenceRule {
         id: "infer:urgent".into(),
