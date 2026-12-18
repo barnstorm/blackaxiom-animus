@@ -49,6 +49,13 @@ impl Ord for dyn FactKey + '_ {
     }
 }
 
+/// A fact is found in a store by the lead of the two texts it is, the one a `(String, String)` key says.
+impl nexus::Lead for dyn FactKey + '_ {
+    fn lead(&self) -> u128 {
+        self.fact().lead()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observation {
     pub recipient: String,
