@@ -6027,7 +6027,8 @@ impl AnimusKernel {
             self.detail_last_event(Value::map([("step", step.into()), ("executor", executor_id.as_str().into())]));
             return None;
         }
-        let action_def = actions.iter().find(|a| a.id == action_id).cloned();
+        // The definition is only read here; borrowing it spares a deep copy per dispatched step.
+        let action_def = actions.iter().find(|a| a.id == action_id);
         let temporal = self.temporal_constraint_for(aid, goal_id);
         // Nothing goes out before the window opens (AN-06.T1: "an execution window"): the step waits, and the actor
         // decides again when the window opens.
@@ -6067,12 +6068,12 @@ impl AnimusKernel {
         }
         let seq = self.next_intent_seq;
         let intent_id = format!("intent.{seq}");
-        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
+        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.map_or(100, |a| a.duration_ticks.max(100))));
         // Spec 2.3, V-003: Observation mode emits uncommitted proposals only and acquires no reservations.
         // Spec 10.1, 11.3, AN-06.T3: otherwise acquire required reservations in stable order before dispatching.
         let reservations = if self.cfg.deployment_mode == DeploymentMode::Observation {
             Vec::new()
-        } else if let Some(req_res) = action_def.as_ref().map(|a| &a.required_reservations).filter(|r| !r.is_empty()) {
+        } else if let Some(req_res) = action_def.map(|a| a.required_reservations.as_slice()).filter(|r| !r.is_empty()) {
             match self.acquire_reservations(&intent_id, aid, req_res, &parameters, deadline_tick) {
                 Ok(ids) => ids,
                 Err(_) => {
@@ -6095,7 +6096,7 @@ impl AnimusKernel {
             idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
             execution_epoch: epoch,
             status: IntentStatus::Proposed,
-            executor_id: self.fidelity.leases.current(aid).map_or("executor:default".into(), |l| l.holder.clone()),
+            executor_id: executor_id.clone(),
             progress: 0,
             reservations,
         };
