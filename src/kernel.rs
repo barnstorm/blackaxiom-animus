@@ -6027,7 +6027,8 @@ impl AnimusKernel {
             self.detail_last_event(Value::map([("step", step.into()), ("executor", executor_id.as_str().into())]));
             return None;
         }
-        let action_def = actions.iter().find(|a| a.id == action_id).cloned();
+        // The definition is only read here; borrowing it spares a deep copy per dispatched step.
+        let action_def = actions.iter().find(|a| a.id == action_id);
         let temporal = self.temporal_constraint_for(aid, goal_id);
         // Nothing goes out before the window opens (AN-06.T1: "an execution window"): the step waits, and the actor
         // decides again when the window opens.
@@ -6047,7 +6048,10 @@ impl AnimusKernel {
         // world refuses the step if it has moved since, and the actor re-reads and revalidates (BA-CAR-001 AN-02.T3).
         // While events the kernel read from such a world are still carried, the actor's beliefs are behind them: the
         // step waits for them, as it waits for its window, and the actor decides again at the next tick.
-        let expected_revisions = match self.expected_revisions_for(aid, actions, step) {
+        // One pass builds the step's fact keys; the revisions and the basis read the same list (both would
+        // otherwise derive it again, with a substitution and a sort per dispatched step).
+        let fact_keys = Self::step_fact_keys(actions, step);
+        let expected_revisions = match self.expected_revisions_for(aid, &fact_keys) {
             Ok(expected) => expected,
             Err(_) => {
                 self.wake(&aid);
@@ -6064,12 +6068,12 @@ impl AnimusKernel {
         }
         let seq = self.next_intent_seq;
         let intent_id = format!("intent.{seq}");
-        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.as_ref().map_or(100, |a| a.duration_ticks.max(100))));
+        let deadline_tick = temporal.and_then(|t| t.deadline_tick).or_else(|| Some(now + action_def.map_or(100, |a| a.duration_ticks.max(100))));
         // Spec 2.3, V-003: Observation mode emits uncommitted proposals only and acquires no reservations.
         // Spec 10.1, 11.3, AN-06.T3: otherwise acquire required reservations in stable order before dispatching.
         let reservations = if self.cfg.deployment_mode == DeploymentMode::Observation {
             Vec::new()
-        } else if let Some(req_res) = action_def.as_ref().map(|a| &a.required_reservations).filter(|r| !r.is_empty()) {
+        } else if let Some(req_res) = action_def.map(|a| a.required_reservations.as_slice()).filter(|r| !r.is_empty()) {
             match self.acquire_reservations(&intent_id, aid, req_res, &parameters, deadline_tick) {
                 Ok(ids) => ids,
                 Err(_) => {
@@ -6092,7 +6096,7 @@ impl AnimusKernel {
             idempotency_key: format!("{}/intent.{seq}", self.cfg.instance_id),
             execution_epoch: epoch,
             status: IntentStatus::Proposed,
-            executor_id: self.fidelity.leases.current(aid).map_or("executor:default".into(), |l| l.holder.clone()),
+            executor_id: executor_id.clone(),
             progress: 0,
             reservations,
         };
@@ -6103,7 +6107,7 @@ impl AnimusKernel {
         }
         let mut dispatched = intent;
         dispatched.status = IntentStatus::Dispatched;
-        let basis = self.basis_of(aid, step);
+        let basis = self.basis_of(aid, step, &fact_keys);
         self.intent_basis.insert(dispatched.intent_id.clone(), basis);
         self.intent_steps.insert(dispatched.intent_id.clone(), step.to_string());
         self.intent_basis_order.push_back(dispatched.intent_id.clone());
@@ -6232,10 +6236,10 @@ impl AnimusKernel {
     /// as `nexus::Intent` keys it. A step that rests on nothing a world said expects nothing. `Err` names a world the
     /// step rests on whose read events are still carried (`pending_revisions`): the actor's beliefs are behind what
     /// the kernel read, and no revision it could name is the one they hold.
-    fn expected_revisions_for(&self, agent_id: &str, actions: &[AgentActionDef], step: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+    fn expected_revisions_for(&self, agent_id: &str, keys: &[String]) -> std::result::Result<BTreeMap<String, String>, String> {
         let mut expected = BTreeMap::new();
         let Some(bs) = self.beliefs.get(agent_id) else { return Ok(expected) };
-        for key in Self::step_fact_keys(actions, step) {
+        for key in keys {
             let Some((subject, predicate)) = crate::content::split_fact(&key) else { continue };
             let Some(belief) = bs.belief(subject, predicate) else { continue };
             for source in &belief.sources {
@@ -6251,13 +6255,12 @@ impl AnimusKernel {
         Ok(expected)
     }
 
-    fn basis_of(&self, agent_id: &str, step: &str) -> Value {
+    fn basis_of(&self, agent_id: &str, step: &str, keys: &[String]) -> Value {
         let empty = BeliefStore::default();
         let bs = self.beliefs.get(agent_id).unwrap_or(&empty);
         let (action_id, params) = crate::motivation::split_grounded(step);
         let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
         let choice = self.goal_choices.get(agent_id).and_then(|c| c.iter().find(|b| b.goal_id == goal_id));
-        let keys = Self::step_fact_keys(&self.actions, step);
         Value::map([
             ("agent", agent_id.into()),
             ("action", action_id.as_str().into()),

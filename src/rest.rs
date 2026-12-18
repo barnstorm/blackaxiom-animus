@@ -108,6 +108,11 @@ impl AnimusKernel {
     /// Pulls `id` into the next visit: its stored needs are brought up to date, and it leaves the resting
     /// set. An id that names no actor does nothing.
     pub(crate) fn wake(&mut self, id: &str) {
+        // Already awake: by the invariant of `Rest` it has no entry in `needs_as_of`, so there is nothing to
+        // settle, to remove or to insert.
+        if self.rest.awake.contains_key(id) {
+            return;
+        }
         if !self.agents.contains_key(id) {
             return;
         }
