@@ -427,6 +427,8 @@ impl AnimusKernel {
     fn change_fidelity(&mut self, agent_id: &str, target: FidelityProfile, executor: &str, reason: &str, force: bool) -> Result<FidelityCheckpoint> {
         let now = self.tick();
         let active = self.intents.open_of(agent_id).first().map(|i| i.intent_id.clone());
+        // A write of the actor's record settles its stored needs first (ANIMUS-WP2 3.5 point 1).
+        self.wake(agent_id);
         let agent = self.agents.get_mut(agent_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown agent {agent_id}")))?;
         let cp = self.fidelity.transition(agent, target, executor, now, 0, active, Vec::new(), force)?;
         // A new profile may decide more or less often; let the agent decide at once under it.
@@ -648,6 +650,8 @@ impl AnimusKernel {
             // Candidates and their ranking come from beliefs alone.
             // A collective that speaks for nobody holds what it is told in a store of its own.
             if def.speaks_for.is_none() {
+                // A collective is not an actor: the wake is nothing for it (ANIMUS-WP2 3.5 point 1's letter).
+                self.wake(&def.id);
                 self.beliefs.get_or_insert_with(def.id.clone(), || BeliefStore::new(64));
             }
             let sources = self.collective_sources(&def);

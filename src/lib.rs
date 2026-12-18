@@ -9,6 +9,7 @@ pub mod beliefs;
 pub mod content;
 pub mod decision;
 pub mod reference;
+pub mod rest;
 pub mod fidelity;
 pub mod journal;
 pub mod kernel;
