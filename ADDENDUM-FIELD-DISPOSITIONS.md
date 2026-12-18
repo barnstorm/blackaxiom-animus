@@ -2,6 +2,12 @@
 
 BA-CAR-002 AN-R01.T5. This is a runtime inventory, not an approval to defer a mandatory field. **Stored only** means a value round-trips but its specified semantics are not built. **Owner approval pending** is not a waiver. A world-owned fact, resource, relationship or action-eligibility permission stays with the world. ANIMUS keeps its own agency records and uses committed events, intents and receipts. Lifecycle choice, scoring, and policy/formula languages remain subject to AGENTS.md rule 3 and D4(a)/D5; a host can supply domain choices without requiring a specific engine.
 
+**Read this first (2026-12-17).** Decision D11 in `blackaxiom-nexus/ARCHITECTURE.md` restated rule 3 and withdrew D4 and
+the "no formula" part of D5. A row below that gives "rule 3", "D4(a)" or "D5" as its reason is no longer held back by a
+ruling: the field is **specified and not built**. "Owner approval pending" for an omission that rested only on those
+reasons is no longer pending. The decision points stay, so a host can still answer in the kernel's place. Rows that cite
+rule 1 or rule 2 are unchanged. The rows themselves have not been reworded.
+
 Evidence shorthand (paths are relative to this repository):
 
 - **Start** — `tests/activities_content.rs::with_definitions_loaded_an_activity_must_name_one_the_actor_may_carry_out`.
