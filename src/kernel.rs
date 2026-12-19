@@ -370,6 +370,21 @@ pub(crate) fn collect_cited_belief_events(cited: &[Value], out: &mut Vec<String>
 }
 
 /// Extracts causal event identifiers from the beliefs matching `keys` (`subject.predicate`) in `bs`.
+/// As [`collect_belief_key_events`], of facts by their keys: by subject and then predicate, in the order of their
+/// names.
+fn collect_fact_events(bs: &BeliefStore, facts: &[FactKey], labels: &nexus::Labels, out: &mut Vec<String>) {
+    let mut facts = facts.to_vec();
+    {
+        let space = labels.read();
+        facts.sort_by_cached_key(|fact| (space.rank(fact.subject()), space.rank(fact.predicate())));
+    }
+    for fact in facts {
+        if let Some((_, side)) = bs.cite_parts(fact) {
+            collect_evidence_events(&side.evidence, out);
+        }
+    }
+}
+
 fn collect_belief_key_events<'a>(bs: &BeliefStore, keys: impl IntoIterator<Item = &'a str>, out: &mut Vec<String>) {
     for key in keys {
         if let Some((subject, predicate)) = crate::content::split_fact(key) {
@@ -3316,12 +3331,34 @@ impl AnimusKernel {
         &mut self,
         profile: Option<&DecisionProfile>,
         request: &crate::decision::PlanRequest,
-        old_plan: &ActivePlan,
-    ) -> Option<ActivePlan> {
-        if old_plan.goal_id != request.goal.id || old_plan.next_step >= old_plan.steps.len() {
+        rest: &[crate::plan::Step],
+    ) -> Option<(ActivePlan, Option<crate::plan::Made>)> {
+        if rest.is_empty() {
             return None;
         }
-        let rem = &old_plan.steps[old_plan.next_step..];
+        // Case A on the steps as the plan bound them, when the request is of the subject's pinned program (as the
+        // plan stage asks) and every step is bound: nothing is grounded again in text.
+        let pinned = {
+            let p = self.program_of(&request.agent_id);
+            if std::ptr::eq(&*request.actions, &*p.defs) && rest.iter().all(|s| s.bound.is_some()) {
+                p.goals.iter().position(|g| g == &request.goal).map(|index| (p.conditions.clone(), index, p.actions.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((conditions, index, actions)) = &pinned {
+            for k in 0..rest.len() {
+                let suffix = &rest[k..];
+                if let Ok((made, cost, duration)) = crate::compiled::check_bound(&request.agent, &request.beliefs, &conditions[*index].desired.facts, &request.actions, actions, &request.excluded, suffix) {
+                    if request.temporal.map_or(true, |tc| tc.feasible(request.tick, duration)) {
+                        let plan = ActivePlan { goal_id: request.goal.id.clone(), steps: suffix.iter().map(|s| s.text.clone()).collect(), next_step: 0, cost, dependencies: BTreeSet::new(), valid: true };
+                        return Some((plan, Some(made)));
+                    }
+                }
+            }
+        }
+        let rem: Vec<String> = rest.iter().map(|s| s.text.clone()).collect();
+        let rem = rem.as_slice();
         let build_plan = |steps: Vec<String>| -> ActivePlan {
             let mut deps = BTreeSet::new();
             let mut cost = 0i64;
@@ -3337,13 +3374,15 @@ impl AnimusKernel {
             ActivePlan { goal_id: request.goal.id.clone(), steps, next_step: 0, cost, dependencies: deps, valid: true }
         };
         // Case A: a remaining suffix is directly valid from current beliefs (e.g., an intermediate fact already holds).
-        let state = crate::motivation::believed_state(&request.agent, &request.beliefs);
-        for k in 0..rem.len() {
-            let suffix = &rem[k..];
-            if crate::motivation::check_steps(&request.agent, &request.beliefs, &state, &request.goal, &request.actions, &request.excluded, suffix).is_ok()
-                && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(suffix, &request.actions)))
-            {
-                return Some(build_plan(suffix.to_vec()));
+        if pinned.is_none() {
+            let state = crate::motivation::believed_state(&request.agent, &request.beliefs);
+            for k in 0..rem.len() {
+                let suffix = &rem[k..];
+                if crate::motivation::check_steps(&request.agent, &request.beliefs, &state, &request.goal, &request.actions, &request.excluded, suffix).is_ok()
+                    && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(suffix, &request.actions)))
+                {
+                    return Some((build_plan(suffix.to_vec()), None));
+                }
             }
         }
         // Case B: replan only the invalidated prefix to reach the entry preconditions of a valid tail suffix.
@@ -3364,7 +3403,7 @@ impl AnimusKernel {
                         if crate::motivation::check_plan(&request.agent, &request.beliefs, &request.goal, &request.actions, &request.excluded, &spliced).is_ok()
                             && request.temporal.map_or(true, |tc| tc.feasible(request.tick, crate::motivation::plan_duration(&spliced, &request.actions)))
                         {
-                            return Some(build_plan(spliced));
+                            return Some((build_plan(spliced), None));
                         }
                     }
                 }
@@ -6114,18 +6153,23 @@ impl AnimusKernel {
                     .plans
                     .row(&aid)
                     .filter(|p| !p.valid() && p.goal_id() == goal.id && !p.is_complete())
-                    .map(|p| p.read(&self.labels).clone())
-                    .and_then(|old| self.try_reuse_valid_suffix(profile.as_ref(), &request, &old));
-                if let Some(plan) = reused_suffix {
-                    let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
+                    .map(|p| p.steps()[p.next_step()..].to_vec())
+                    .and_then(|rest| self.try_reuse_valid_suffix(profile.as_ref(), &request, &rest));
+                if let Some((plan, made)) = reused_suffix {
                     let mut causes = Vec::new();
                     if let Some(goal_ev) = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id) {
                         causes.push(goal_ev);
                     }
                     if let Some(bs) = self.beliefs.get(&aid) {
-                        collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
+                        match &made {
+                            Some(made) => collect_fact_events(bs, &made.rests, &self.labels, &mut causes),
+                            None => collect_belief_key_events(bs, plan.dependencies.iter().map(String::as_str), &mut causes),
+                        }
                     }
-                    self.plans.take(aid.clone(), plan, &actions);
+                    match made {
+                        Some(made) => self.plans.take_made(aid.clone(), plan, made),
+                        None => self.plans.take(aid.clone(), plan, &actions),
+                    }
                     self.plan_input_revisions.insert(aid.clone(), InputRevision::from(request));
                     self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, "SUFFIX_REUSED", named, None);
                     self.attach_causes_to_last_event(causes);
@@ -6169,17 +6213,7 @@ impl AnimusKernel {
                                         // predicate in the order of their names.
                                         if let Some(bs) = self.beliefs.get(&aid) {
                                             match &made {
-                                                Some(made) => {
-                                                    let mut rests = made.rests.clone();
-                                                    let space = self.labels.read();
-                                                    rests.sort_by_cached_key(|fact| (space.rank(fact.subject()), space.rank(fact.predicate())));
-                                                    drop(space);
-                                                    for fact in rests {
-                                                        if let Some((_, side)) = bs.cite_parts(fact) {
-                                                            collect_evidence_events(&side.evidence, &mut causes);
-                                                        }
-                                                    }
-                                                }
+                                                Some(made) => collect_fact_events(bs, &made.rests, &self.labels, &mut causes),
                                                 None => collect_belief_key_events(bs, plan.dependencies.iter().map(String::as_str), &mut causes),
                                             }
                                         }

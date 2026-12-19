@@ -799,7 +799,7 @@ pub(crate) fn plan_made(
             Found::Solved { path, cost, .. } => {
                 let taken: Vec<&Grounded> = path.iter().map(|i| &grounded[order[*i as usize]]).collect();
                 let steps = taken.iter().map(|g| id_text(&defs[g.def], bound_of(g), space)).collect();
-                let bounds = taken.iter().map(|g| crate::plan::Bound { def: g.def, targets: bound_of(g).to_vec() }).collect();
+                let bounds = taken.iter().map(|g| crate::plan::Bound { def: g.def, targets: bound_of(g).to_vec(), exact: true }).collect();
                 let mut rests: Vec<FactKey> = taken.iter().flat_map(|g| g.needs.iter().map(|(key, _)| *key)).collect();
                 rests.sort_unstable();
                 rests.dedup();
@@ -809,6 +809,79 @@ pub(crate) fn plan_made(
             Found::BudgetExhausted { expansions } => Err(GoapOutcome::BudgetExhausted { expansions }),
         };
         Ok((result, cut, work))
+    })
+}
+
+/// Whether the remaining steps of a plan, taken in order from what the actor believes, can each be carried out and
+/// leave `desired` so (spec 10.3: "Reuse the valid suffix when possible"). It says of bound steps what
+/// `motivation::check_steps` says of steps in text, by the same reasons: each step is an action the actor is offered
+/// and able for, is not cooling down (`excluded`), is still one of its action's groundings (within the same
+/// candidate limit), and has its preconditions met where the steps before leave the actor. `actions` are the compiled
+/// forms of `defs`, place for place. When it holds: what the kernel keeps of the steps as a plan of their own (each
+/// step's binding, and the facts the steps rest on), their cost and how long they take.
+pub(crate) fn check_bound(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    desired: &[(FactKey, Cell)],
+    defs: &[AgentActionDef],
+    actions: &[CompiledAction],
+    excluded: &BTreeSet<String>,
+    steps: &[crate::plan::Step],
+) -> std::result::Result<(crate::plan::Made, i64, Tick), &'static str> {
+    let types = beliefs.types().clone();
+    beliefs.labels().write(|space| {
+        let at = Whereabouts::of(agent.location.as_deref(), space);
+        let location: Option<(FactKey, Cell)> = agent.location.as_ref().map(|loc| {
+            let key = fact_key(crate::vocabulary::LOCATION_FACT, space);
+            (key, types.cell(key.predicate(), &Value::Str(loc.as_str().into()), space))
+        });
+        // What the steps so far make so, the latest last: it has the last word on a fact over what was believed.
+        let mut made: Vec<(FactKey, Cell)> = Vec::new();
+        let holds = |made: &[(FactKey, Cell)], key: FactKey, want: &Cell| match made.iter().rev().find(|(k, _)| *k == key) {
+            Some((_, cell)) => cell == want,
+            None => {
+                let held = believed_cell(key, beliefs, &location);
+                !held.is_absent() && held == want
+            }
+        };
+        let (mut needs, mut makes) = (Vec::new(), Vec::new());
+        let (mut bounds, mut rests, mut cost, mut duration) = (Vec::with_capacity(steps.len()), Vec::new(), 0i64, 0i64);
+        for step in steps {
+            // A binding made against other actions than these (the content changed since) is not one of these.
+            let Some(bound) = step.bound.as_ref().filter(|b| defs.get(b.def).is_some_and(|def| def.id == crate::motivation::grounded_action(&step.text))) else {
+                return Err("UNKNOWN_ACTION");
+            };
+            let (def, action) = (&defs[bound.def], &actions[bound.def]);
+            if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
+                return Err("MISSING_CAPABILITY");
+            }
+            if excluded.contains(&step.text) {
+                return Err("COOLING_DOWN");
+            }
+            let grounded = bound.exact && (action.params.is_empty() || {
+                let found = bindings(action, beliefs, at, space);
+                (0..found.count).any(|b| found.get(b) == bound.targets.as_slice())
+            });
+            if !grounded {
+                return Err("UNBELIEVED_BINDING");
+            }
+            resolve(&action.needs, def, &bound.targets, &types, space, &mut needs);
+            if !needs.iter().all(|(key, want)| holds(&made, *key, want)) {
+                return Err("PRECONDITION");
+            }
+            resolve(&action.makes, def, &bound.targets, &types, space, &mut makes);
+            made.append(&mut makes);
+            rests.extend(needs.iter().map(|(key, _)| *key));
+            cost = cost.saturating_add(def.cost);
+            duration = duration.saturating_add(def.duration_ticks.max(0));
+            bounds.push(bound.clone());
+        }
+        if !desired.iter().all(|(key, want)| holds(&made, *key, want)) {
+            return Err("GOAL_NOT_REACHED");
+        }
+        rests.sort_unstable();
+        rests.dedup();
+        Ok((crate::plan::Made { bounds, rests }, cost, duration))
     })
 }
 

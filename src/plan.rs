@@ -22,6 +22,10 @@ pub(crate) struct Bound {
     /// One for each of the action's parameters, in their order: none where the step names no target for the
     /// parameter, or names one nothing has named.
     pub targets: Vec<Label>,
+    /// Whether the step's text is exactly the grounding's id (`action?name=target&...`, the parameters in the
+    /// action's order). A step is carried out by what its parameters name; a plan is checked, and a suffix kept,
+    /// only for steps that are groundings as the kernel writes them.
+    pub exact: bool,
 }
 
 impl Bound {
@@ -38,8 +42,16 @@ impl Bound {
                 let value = named.split('&').filter_map(|kv| kv.split_once('=')).filter(|(name, _)| *name == p.name).map(|(_, value)| value).last();
                 value.and_then(|v| space.find(v)).unwrap_or(Label::NONE)
             })
-            .collect();
-        Some(Bound { def, targets })
+            .collect::<Vec<Label>>();
+        let mut id = actions[def].id.clone();
+        for (i, (p, target)) in actions[def].parameters.iter().zip(&targets).enumerate() {
+            id.push(if i == 0 { '?' } else { '&' });
+            id.push_str(&p.name);
+            id.push('=');
+            id.push_str(space.name(*target));
+        }
+        let exact = id == step && targets.iter().all(|t| !t.is_none());
+        Some(Bound { def, targets, exact })
     }
 }
 
@@ -307,8 +319,9 @@ mod tests {
         let (market, cart) = (labels.intern("market:1"), labels.intern("cart:2"));
         let actions = [action("wait", &[]), action("carry", &["what", "to"])];
         let space = labels.read();
-        assert_eq!(Bound::of("carry?to=market:1&what=cart:2", &actions, &space), Some(Bound { def: 1, targets: vec![cart, market] }), "in the action's parameter order");
-        assert_eq!(Bound::of("wait", &actions, &space), Some(Bound { def: 0, targets: vec![] }));
+        assert_eq!(Bound::of("carry?to=market:1&what=cart:2", &actions, &space), None.or(Some(Bound { def: 1, targets: vec![cart, market], exact: false })), "in the action's parameter order, and not as the kernel writes it");
+        assert_eq!(Bound::of("wait", &actions, &space), Some(Bound { def: 0, targets: vec![], exact: true }));
+        assert_eq!(Bound::of("carry?what=cart:2&to=market:1", &actions, &space), Some(Bound { def: 1, targets: vec![cart, market], exact: true }));
         assert_eq!(Bound::of("carry?what=cart:2", &actions, &space).unwrap().targets, vec![cart, Label::NONE], "a parameter the step names nothing for");
         assert_eq!(Bound::of("carry?what=nobody&to=market:1", &actions, &space).unwrap().targets, vec![Label::NONE, market], "a target nothing has named");
         assert_eq!(Bound::of("carry?to=cart:2&to=market:1&what=cart:2", &actions, &space).unwrap().targets, vec![cart, market], "a name given twice has its last value");
@@ -325,7 +338,7 @@ mod tests {
         let a = labels.find("agent:a").unwrap();
         let fact = |subject: &str, predicate: &str| FactKey::new(labels.intern(subject), labels.intern(predicate));
         let row = plans.row("agent:a").unwrap();
-        assert_eq!(row.steps()[0].bound, Some(Bound { def: 0, targets: vec![labels.find("market:1").unwrap()] }));
+        assert_eq!(row.steps()[0].bound, Some(Bound { def: 0, targets: vec![labels.find("market:1").unwrap()], exact: true }));
         assert_eq!(row.rests().len(), 3);
 
         plans.fact_changed(a, fact("market:2", "open"));
