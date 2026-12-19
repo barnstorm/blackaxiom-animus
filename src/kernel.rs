@@ -617,8 +617,10 @@ pub const MAX_GOAL_RECEIPTS: usize = 1024;
 
 /// The channel an observation came through: the one its sensor recorded (a world that grades what was learned
 /// names it under `channel`), else the perception rule that taught it, else that it was an observation.
-fn channel_of(obs: &Observation) -> &str {
-    ["channel", "rule"].into_iter().find_map(|k| obs.evidence.get(k).and_then(Value::as_str)).unwrap_or("observation")
+/// The channel a belief resting on `evidence` is put to a world by: what the evidence names as its channel, else the
+/// rule that taught it, else plain observation.
+fn channel_in(evidence: &Value) -> &str {
+    ["channel", "rule"].into_iter().find_map(|k| evidence.get(k).and_then(Value::as_str)).unwrap_or("observation")
 }
 
 /// The provider id a belief's source names: a direct event source (`<pid>`), a replacement snapshot
@@ -4993,24 +4995,15 @@ impl AnimusKernel {
 
     /// The world that owns beliefs took these of the actor's: each that still says what was put is the world's too
     /// (`Belief::placed`).
-    fn place(&mut self, agent_id: &str, put: &[(&str, &str, &Value)]) {
-        let Some(bs) = self.beliefs.get(agent_id) else { return };
+    fn place(&mut self, actor: nexus::Label, put: &[(FactKey, nexus::Cell)]) {
+        let Some(bs) = self.beliefs.at(actor) else { return };
         // The rows that still say what was put, and are not yet the world's.
-        let held: Vec<crate::beliefs::FactKey> = {
-            let space = bs.labels().read();
-            put.iter()
-                .filter_map(|(s, p, v)| {
-                    let key = crate::beliefs::FactKey::new(space.find(s)?, space.find(p)?);
-                    let row = bs.row(key).filter(|row| !row.placed)?;
-                    (bs.types().find_cell(key.predicate(), v, &space).as_ref() == Some(&row.value)).then_some(key)
-                })
-                .collect()
-        };
+        let held: Vec<FactKey> = put.iter().filter(|(key, value)| bs.row(*key).is_some_and(|row| !row.placed && row.value == *value)).map(|(key, _)| *key).collect();
         if held.is_empty() {
             return;
         }
-        self.wake(&agent_id);
-        let bs = self.beliefs.get_mut(agent_id).expect("held");
+        self.wake_at(actor);
+        let bs = self.beliefs.at_mut(actor).expect("held");
         for key in held {
             bs.row_mut(key).expect("held").placed = true;
         }
@@ -5041,76 +5034,70 @@ impl AnimusKernel {
         if held.is_empty() {
             return;
         }
-        // The command a world reads is text: each offer is spelt out here, where it leaves.
-        let offers: Vec<(nexus::Label, Observation)> = {
+        {
             let space = self.labels.read();
             // Stable: an actor's offers stay in the order it formed them.
             held.sort_by_cached_key(|(actor, _)| space.rank(*actor));
-            // Each belief once, the first telling of it: one fact at one tick is one put.
-            let mut said: Vec<(Tick, FactKey)> = Vec::new();
-            let mut of = nexus::Label::NONE;
-            let mut offers = Vec::with_capacity(held.len());
-            for (actor, o) in &held {
-                if *actor != of {
-                    of = *actor;
-                    said.clear();
-                }
-                if said.contains(&(o.tick, o.key())) {
-                    continue;
-                }
-                said.push((o.tick, o.key()));
-                offers.push((*actor, o.to_observation(&space)));
-            }
-            offers
-        };
+        }
         // A receipt can answer a belief's own id only if it names the belief's tick: the ticks the kept receipts
         // name, read once, spare every other offer the making of its id.
         let mut answered: Vec<Tick> = self.belief_receipts.each().filter_map(|(_, id, _)| id.rsplit_once(':')?.1.parse().ok()).collect();
         answered.sort_unstable();
         answered.dedup();
         let instance = self.cfg.instance_id.clone();
-        let own_id = |o: &Observation| format!("{}:belief:{}:{}:{}:{}", instance, o.recipient, o.subject, o.predicate, o.tick);
-        let entry = |o: &Observation, holder: Option<&str>| {
-            let mut entry = BTreeMap::from([
-                ("proposition".into(), Value::map([("subject", o.subject.as_str().into()), ("predicate", o.predicate.as_str().into()), ("value", o.value.clone())])),
-                ("confidence".into(), o.confidence.clamp(0, 1000).into()),
-                ("source".into(), o.source.as_str().into()),
-                ("channel".into(), channel_of(o).into()),
-            ]);
-            if let Some(holder) = holder {
-                entry.insert("holder".into(), holder.into());
-            }
-            Value::Map(entry.into())
-        };
-        let mut rest = offers.as_slice();
-        while let Some((actor, _)) = rest.first() {
-            let run = rest.iter().take_while(|(a, _)| a == actor).count();
+        let mut rest = held.as_slice();
+        while let Some(actor) = rest.first().map(|(actor, _)| *actor) {
+            let run = rest.iter().take_while(|(a, _)| *a == actor).count();
             let (group, after) = rest.split_at(run);
             rest = after;
-            // A belief the world has answered for is not put again: by the id it would be put under alone.
-            let mut entries: Vec<&Observation> = Vec::with_capacity(group.len());
-            for (_, o) in group {
-                if answered.binary_search(&o.tick).is_ok() && self.belief_receipts.contains_key(&own_id(o)) {
-                    continue;
+            let holder = self.agents.at(actor).map(|a| a.entity_id()).unwrap_or_default();
+            // The command a world reads is text: the offers are spelt out here, where they leave, and nowhere before.
+            let command = {
+                let space = self.labels.read();
+                let agent_id = space.name(actor);
+                let own_id = |o: &Obs| format!("{}:belief:{}:{}:{}:{}", instance, agent_id, space.name(o.subject), space.name(o.predicate), o.tick);
+                // Each belief once, the first telling of it; and not one the world has answered for: by the id it
+                // would be put under alone.
+                let mut entries: Vec<&Obs> = Vec::with_capacity(group.len());
+                for (_, o) in group {
+                    if entries.iter().any(|e| e.tick == o.tick && e.key() == o.key()) {
+                        continue;
+                    }
+                    if answered.binary_search(&o.tick).is_ok() && self.belief_receipts.contains_key(&own_id(o)) {
+                        continue;
+                    }
+                    entries.push(o);
                 }
-                entries.push(o);
-            }
-            let Some(first) = entries.first() else { continue };
-            let agent_id = first.recipient.clone();
-            let holder = self.agent(&agent_id).map(|a| a.entity_id()).unwrap_or_default();
-            let put: Vec<(&str, &str, &Value)> = entries.iter().map(|o| (o.subject.as_str(), o.predicate.as_str(), &o.value)).collect();
-            let (command_id, action, params) = match entries.len() {
-                1 => (own_id(first), world::SET_BELIEF, entry(first, Some(&holder))),
-                _ => (
-                    format!("{}:beliefs:{}:{}", instance, agent_id, tick),
-                    world::SET_BELIEFS,
-                    Value::map([("holder", holder.as_str().into()), ("beliefs", Value::List(entries.iter().map(|o| entry(o, None)).collect()))]),
-                ),
+                let entry = |o: &Obs, holder: Option<&str>| {
+                    let mut entry = BTreeMap::from([
+                        ("proposition".into(), Value::map([("subject", space.name(o.subject).into()), ("predicate", space.name(o.predicate).into()), ("value", o.value.value_or_unknown(&space))])),
+                        ("confidence".into(), o.confidence.clamp(0, 1000).into()),
+                        ("source".into(), space.name(o.source).into()),
+                        ("channel".into(), channel_in(&o.evidence).into()),
+                    ]);
+                    if let Some(holder) = holder {
+                        entry.insert("holder".into(), holder.into());
+                    }
+                    Value::Map(entry.into())
+                };
+                entries.first().map(|first| {
+                    let (command_id, action, params) = match entries.len() {
+                        1 => (own_id(first), world::SET_BELIEF, entry(first, Some(&holder))),
+                        _ => (
+                            format!("{}:beliefs:{}:{}", instance, agent_id, tick),
+                            world::SET_BELIEFS,
+                            Value::map([("holder", holder.as_str().into()), ("beliefs", Value::List(entries.iter().map(|o| entry(o, None)).collect()))]),
+                        ),
+                    };
+                    let put: Vec<(FactKey, nexus::Cell)> = entries.iter().map(|o| (o.key(), o.value.clone())).collect();
+                    (agent_id.to_string(), command_id, action, params, put)
+                })
             };
+            let Some((agent_id, command_id, action, params, put)) = command else { continue };
             if provider_id == CONTRACT_WORLD {
                 self.offered.push(self.offered_intent(&agent_id, action, params, &command_id));
                 // The world's until it says otherwise: its answer comes back through `remember_offer_receipt`.
-                self.place(&agent_id, &put);
+                self.place(actor, &put);
                 self.offered_ids.insert(command_id, (agent_id, None));
                 continue;
             }
@@ -5119,7 +5106,7 @@ impl AnimusKernel {
                 Err(e) => nexus::Receipt::rejected(&command_id, &e),
             };
             if !refuses(receipt.status) {
-                self.place(&agent_id, &put);
+                self.place(actor, &put);
             }
             self.belief_receipt_order.push_back(command_id.clone());
             while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
