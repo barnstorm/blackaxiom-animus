@@ -413,10 +413,10 @@ fn fixture() -> AnimusKernel {
     // The world's answers to a belief put and a goal put the kernel made for agent:1 (NEXUS §9): idempotency records.
     let belief_put = "fixture:belief:agent:1:market:has_food:3".to_string();
     k.belief_receipts.insert(belief_put.clone(), Receipt::new(&belief_put, Status::Completed));
-    k.belief_receipt_order.push_back(belief_put);
+    k.belief_receipt_order.push_back(belief_put.into());
     let goal_put = "fixture:goal:agent:1:acquire_food:set:3".to_string();
     k.goal_receipts.insert(goal_put.clone(), Receipt::new(&goal_put, Status::Accepted));
-    k.goal_receipt_order.push_back(goal_put);
+    k.goal_receipt_order.push_back(goal_put.into());
     assert!(!k.decision_records().is_empty(), "the host's provider answered agent:5's goal stage and the ledger holds it");
     assert!(!k.goal_choices("agent:1").is_empty(), "the actors' goal evaluations are kept");
     // A hand-over at a barrier moves agent:1's open intent to a new lease (NEXUS 13), whose outcome must then name

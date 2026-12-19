@@ -3,6 +3,7 @@
 
 use crate::types::{AgentRecord, FidelityProfile};
 use nexus::provider::{Lease, LeaseManager};
+use nexus::Shared;
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -341,22 +342,25 @@ fn overflow(cohort_id: &str, resource: &str) -> NexusError {
 pub struct FidelityManager {
     pub min_residence_ticks: Tick,
     /// Each agent's execution lease, by agent id (the lease's scope).
-    pub leases: LeaseManager,
+    ///
+    /// The leases, the ledgers and the history are each shared with the copy a prepared transaction keeps, and copied
+    /// only by a tick that writes them: most ticks change nobody's fidelity, and there is a lease for every actor.
+    pub leases: Shared<LeaseManager>,
     /// Cohort ledgers (spec 12.2): state, saved with the snapshot and part of the hashed state.
-    pub cohorts: BTreeMap<String, AggregateCohort>,
+    pub cohorts: Shared<BTreeMap<String, AggregateCohort>>,
     /// Every transition made, newest last: history, not state. Each is published as a kernel event (spec 12.2 step 9),
     /// nothing reads a checkpoint back once its transition is done, and the list is not bounded; so it is not saved
     /// and not hashed, and a restored kernel's state hash equals the saved one's after a transition.
-    pub transitions: Vec<FidelityCheckpoint>,
+    pub transitions: Shared<Vec<FidelityCheckpoint>>,
 }
 
 impl Default for FidelityManager {
     fn default() -> Self {
         FidelityManager {
             min_residence_ticks: 0,
-            leases: LeaseManager::new(),
-            cohorts: BTreeMap::new(),
-            transitions: Vec::new(),
+            leases: LeaseManager::new().into(),
+            cohorts: Shared::default(),
+            transitions: Shared::default(),
         }
     }
 }

@@ -671,7 +671,7 @@ struct CycleState {
     plan_input_revisions: Subjects<InputRevision>,
     goal_choices: Subjects<crate::choice::GoalChoices>,
     intent_basis: crate::choice::Explanations,
-    intent_basis_order: VecDeque<String>,
+    intent_basis_order: VecDeque<nexus::Text>,
     intent_steps: Rows<String>,
     failure_cooldowns: crate::journal::Retries<Tick>,
     action_retry_counts: crate::journal::Retries<u32>,
@@ -683,7 +683,7 @@ struct CycleState {
     cancel_requests: BTreeMap<String, String>,
     applied_outcomes: Rows<Option<String>>,
     outcome_consumed_resources: Rows<BTreeMap<String, i64>>,
-    handed_over: BTreeSet<String>,
+    handed_over: Shared<BTreeSet<String>>,
     journal_closed: Rows<(Tick, String)>,
     observation_queue: VecDeque<Shared<Obs>>,
     deferred_events: VecDeque<DeferredEvent>,
@@ -691,7 +691,7 @@ struct CycleState {
     host_inbox: VecDeque<Observation>,
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
-    executed_scheduled: Vec<ScheduledEvent>,
+    executed_scheduled: Shared<Vec<ScheduledEvent>>,
     event_log: EventLog,
     decision_records: Vec<DecisionRecord>,
     journal_seq: u64,
@@ -708,9 +708,9 @@ struct CycleState {
     offered_ids: Rows<(String, Option<String>)>,
     belief_offers: Vec<(nexus::Label, Shared<Obs>)>,
     belief_receipts: Rows<nexus::Receipt>,
-    belief_receipt_order: VecDeque<String>,
+    belief_receipt_order: VecDeque<nexus::Text>,
     goal_receipts: Rows<nexus::Receipt>,
-    goal_receipt_order: VecDeque<String>,
+    goal_receipt_order: VecDeque<nexus::Text>,
     resync_count: u64,
     backpressure_rejections: u64,
     next_intent_seq: u64,
@@ -994,7 +994,7 @@ pub struct AnimusKernel {
     /// preconditions rested on, cited with evidence (spec 19). Bounded by `MAX_INTENT_BASIS`; saved in the snapshot
     /// (`/intent_basis`) and left out of the state hash ([`UNHASHED`]).
     pub intent_basis: crate::choice::Explanations,
-    intent_basis_order: VecDeque<String>,
+    intent_basis_order: VecDeque<nexus::Text>,
     /// The grounded plan step each outstanding intent carries out, until its outcome is applied.
     intent_steps: Rows<String>,
     /// (agent, grounded step) -> the first tick the agent may choose that step again after it failed.
@@ -1031,7 +1031,7 @@ pub struct AnimusKernel {
     /// one must name the executor that reports it and its epoch (`apply_outcome_from`), since one that names nobody
     /// may be the fenced executor's (spec 12.2: "Reject stale executor commands with an old epoch"; I-14). Saved in
     /// the snapshot (`/handed_over`).
-    handed_over: BTreeSet<String>,
+    handed_over: Shared<BTreeSet<String>>,
     journal_closed: Rows<(Tick, String)>,
     /// Bounded observation inbox for backpressure testing (V-021).
     observation_queue: VecDeque<Shared<Obs>>,
@@ -1052,7 +1052,7 @@ pub struct AnimusKernel {
     /// Priority-ordered scheduled events with cancellation tokens (spec 13).
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
-    pub executed_scheduled: Vec<ScheduledEvent>,
+    pub executed_scheduled: Shared<Vec<ScheduledEvent>>,
     /// The decision journal (spec 19; `nexus::journal::DECISION`): the bounded structured events the kernel serves
     /// through `read_events`, saved in the snapshot (`/journal/events`) and left out of the state hash ([`UNHASHED`]).
     pub event_log: EventLog,
@@ -1098,13 +1098,13 @@ pub struct AnimusKernel {
     /// journal; BA-CAR-001 AN-11: "idempotency records").
     pub belief_receipts: Rows<nexus::Receipt>,
     /// The ids of `belief_receipts`, oldest first: the order the bound drops them in. Saved with them.
-    pub belief_receipt_order: VecDeque<String>,
+    pub belief_receipt_order: VecDeque<nexus::Text>,
     /// Goal updates the kernel itself put to the world for an actor (a goal it selected for the actor, or one the
     /// actor left): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Saved, as
     /// `belief_receipts` are.
     pub goal_receipts: Rows<nexus::Receipt>,
     /// The ids of `goal_receipts`, oldest first. Saved with them.
-    pub goal_receipt_order: VecDeque<String>,
+    pub goal_receipt_order: VecDeque<nexus::Text>,
     /// In the composition profile (no world of the kernel's own) the state families the world the composition
     /// hands the kernel at B2 declares (NEXUS §7): set for the length of a collection, so that the beliefs and
     /// goals the kernel forms or selects are returned as intents for B3 instead of being submitted to a provider.
@@ -1264,7 +1264,7 @@ impl AnimusKernel {
             cancel_requests: BTreeMap::new(),
             applied_outcomes: Rows::new(),
             outcome_consumed_resources: Rows::new(),
-            handed_over: BTreeSet::new(),
+            handed_over: Shared::default(),
             journal_closed: Rows::new(),
             observation_queue: VecDeque::new(),
             deferred_events: VecDeque::new(),
@@ -1273,7 +1273,7 @@ impl AnimusKernel {
             host_offered_in_tx: Vec::new(),
             scheduled_events: BTreeMap::new(),
             cancelled_tokens: BTreeSet::new(),
-            executed_scheduled: Vec::new(),
+            executed_scheduled: Shared::default(),
             event_log: EventLog::default(),
             max_event_log: 4096,
             journal_seq: 0,
@@ -3838,7 +3838,10 @@ impl AnimusKernel {
             self.intents.remove(&id);
             self.applied_outcomes.remove(&outcome_id);
             self.outcome_consumed_resources.remove(&id);
-            self.handed_over.remove(&id);
+            // Asked first: taking something out of a set the backup shares copies it.
+            if self.handed_over.contains(&id) {
+                self.handed_over.remove(&id);
+            }
             self.nexus_receipts.remove(&id);
             self.intent_steps.remove(&id);
             self.intent_basis.remove(&id);
@@ -4883,7 +4886,7 @@ impl AnimusKernel {
             if refuses(receipt.status) {
                 self.unplace(&agent);
             }
-            self.belief_receipt_order.push_back(id.clone());
+            self.belief_receipt_order.push_back((&id).into());
             while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
                 if let Some(old) = self.belief_receipt_order.pop_front() {
                     self.belief_receipts.remove(&old);
@@ -4892,7 +4895,7 @@ impl AnimusKernel {
             self.belief_receipts.insert(id, receipt);
         } else {
             self.record_event(&agent, event::GOAL_PUT, goal.as_deref().unwrap_or(""), receipt.status.as_str());
-            self.goal_receipt_order.push_back(id.clone());
+            self.goal_receipt_order.push_back((&id).into());
             while self.goal_receipt_order.len() > MAX_GOAL_RECEIPTS {
                 if let Some(old) = self.goal_receipt_order.pop_front() {
                     self.goal_receipts.remove(&old);
@@ -4974,7 +4977,7 @@ impl AnimusKernel {
             Err(e) => nexus::Receipt::rejected(&command_id, &e),
         };
         self.record_event(agent_id, event::GOAL_PUT, name, receipt.status.as_str());
-        self.goal_receipt_order.push_back(command_id.clone());
+        self.goal_receipt_order.push_back((&command_id).into());
         while self.goal_receipt_order.len() > MAX_GOAL_RECEIPTS {
             if let Some(old) = self.goal_receipt_order.pop_front() {
                 self.goal_receipts.remove(&old);
@@ -5108,7 +5111,7 @@ impl AnimusKernel {
             if !refuses(receipt.status) {
                 self.place(actor, &put);
             }
-            self.belief_receipt_order.push_back(command_id.clone());
+            self.belief_receipt_order.push_back((&command_id).into());
             while self.belief_receipt_order.len() > MAX_BELIEF_RECEIPTS {
                 if let Some(old) = self.belief_receipt_order.pop_front() {
                     self.belief_receipts.remove(&old);
@@ -6576,7 +6579,7 @@ impl AnimusKernel {
         let basis = self.basis_of(aid, step, facts);
         self.intent_basis.insert(dispatched.intent_id.clone(), basis);
         self.intent_steps.insert(dispatched.intent_id.clone(), step.to_string());
-        self.intent_basis_order.push_back(dispatched.intent_id.clone());
+        self.intent_basis_order.push_back((&dispatched.intent_id).into());
         while self.intent_basis_order.len() > MAX_INTENT_BASIS {
             if let Some(old) = self.intent_basis_order.pop_front() {
                 self.intent_basis.remove(&old);
@@ -7732,7 +7735,7 @@ fn given_back(saved: &Value, back: &Value, path: &str) -> Result<()> {
 }
 
 /// Receipts as a snapshot writes them: the order the retention bound drops them in, and each receipt by its put id.
-fn receipts_value(receipts: &Rows<nexus::Receipt>, order: &VecDeque<String>) -> Value {
+fn receipts_value(receipts: &Rows<nexus::Receipt>, order: &VecDeque<nexus::Text>) -> Value {
     Value::map([
         ("order", Value::List(order.iter().map(|id| id.as_str().into()).collect())),
         ("receipts", Value::Map(receipts.iter().map(|(id, r)| (id.into(), r.to_value())).collect())),
@@ -7740,10 +7743,10 @@ fn receipts_value(receipts: &Rows<nexus::Receipt>, order: &VecDeque<String>) -> 
 }
 
 /// Reads receipts written by [`receipts_value`]; none when the snapshot has none (schema 2 or before).
-fn receipts_from(v: Option<&Value>) -> Result<(Rows<nexus::Receipt>, VecDeque<String>)> {
+fn receipts_from(v: Option<&Value>) -> Result<(Rows<nexus::Receipt>, VecDeque<nexus::Text>)> {
     let Some(v) = v else { return Ok((Rows::new(), VecDeque::new())) };
     let bad = || NexusError::new(ErrorCode::InvalidSchema, "the put receipts do not read");
-    let order = v.get("order").and_then(Value::as_list).ok_or_else(bad)?.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<VecDeque<_>>>()?;
+    let order = v.get("order").and_then(Value::as_list).ok_or_else(bad)?.iter().map(|id| id.as_str().map(nexus::Text::from).ok_or_else(bad)).collect::<Result<VecDeque<_>>>()?;
     let receipts = v.get("receipts").and_then(Value::as_map).ok_or_else(bad)?.iter().map(|(id, r)| Ok((id.to_string(), nexus::Receipt::from_value(r)?))).collect::<Result<Vec<_>>>()?;
     Ok((Rows::from_pairs(receipts), order))
 }
@@ -7873,7 +7876,7 @@ struct Restored {
     provider_cursors: Option<BTreeMap<String, u64>>,
     applied_outcomes: Rows<Option<String>>,
     outcome_consumed_resources: Rows<BTreeMap<String, i64>>,
-    handed_over: BTreeSet<String>,
+    handed_over: Shared<BTreeSet<String>>,
     journal_closed: Rows<(Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
     plan_input_revisions: Subjects<InputRevision>,
@@ -7882,7 +7885,7 @@ struct Restored {
     goal_retry_state: crate::journal::Retries<(u32, Tick)>,
     intent_steps: Rows<String>,
     intent_basis: crate::choice::Explanations,
-    intent_basis_order: VecDeque<String>,
+    intent_basis_order: VecDeque<nexus::Text>,
     next_intent_seq: u64,
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
@@ -7904,8 +7907,8 @@ struct Restored {
     /// The accepted result ledger (A12).
     decision_records: Vec<DecisionRecord>,
     /// The receipts of the belief puts and the goal puts, each with the order the bound drops them in.
-    belief_receipts: (Rows<nexus::Receipt>, VecDeque<String>),
-    goal_receipts: (Rows<nexus::Receipt>, VecDeque<String>),
+    belief_receipts: (Rows<nexus::Receipt>, VecDeque<nexus::Text>),
+    goal_receipts: (Rows<nexus::Receipt>, VecDeque<nexus::Text>),
     /// What each actor's last goal evaluation weighed.
     goal_choices: Subjects<crate::choice::GoalChoices>,
 }
@@ -7965,7 +7968,7 @@ impl Restored {
         for b in list_of(body, "intent_basis") {
             if let (Some(id), Some(basis)) = (b.get("intent").and_then(Value::as_str), b.get("basis")) {
                 intent_basis.insert(id.to_string(), crate::choice::Basis::read(basis.clone()));
-                intent_basis_order.push_back(id.to_string());
+                intent_basis_order.push_back(nexus::Text::from(id));
             }
         }
         let mut next_intent_seq = req_int(body, "next_intent_seq")? as u64;
@@ -8290,7 +8293,7 @@ impl Restored {
             provider_cursors,
             applied_outcomes,
             outcome_consumed_resources,
-            handed_over,
+            handed_over: handed_over.into(),
             journal_closed,
             provisional_tx,
             plan_input_revisions,
@@ -8429,7 +8432,7 @@ impl Restored {
         // What the snapshot does not hold, the restored kernel does not hold either: the leases and cohort ledgers of
         // the state being replaced go with it.
         k.fidelity.leases.restore(leases.unwrap_or_default());
-        k.fidelity.cohorts = cohorts.unwrap_or_default();
+        k.fidelity.cohorts = cohorts.unwrap_or_default().into();
         k.collectives = collectives;
         k.negotiations = negotiations;
         (k.active_reservations, k.resource_capacities, k.scope_capacities, k.next_reservation_seq) = reservations;
@@ -8842,7 +8845,9 @@ impl nexus::Provider for AnimusKernel {
             self.intents.remove(operation_id);
             self.intent_steps.remove(operation_id);
             self.intent_basis.remove(operation_id);
-            self.handed_over.remove(operation_id);
+            if self.handed_over.contains(operation_id) {
+                self.handed_over.remove(operation_id);
+            }
             self.journal_closed.remove(operation_id);
             self.cancel_requests.remove(operation_id);
             for act in self.activities.values_mut() {
