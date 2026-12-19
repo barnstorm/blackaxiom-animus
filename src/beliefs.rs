@@ -1187,40 +1187,57 @@ impl PerceptionRule {
         if self.event_type != "*" && self.event_type != event_type {
             return Vec::new();
         }
-        self.observe_fields(event_id, event_type, subject, || visible.to_vec(), |id| visible.iter().any(|v| v == id), tick, source,
-            |_,path| path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).cloned())
+        let seen = self.see(event_id, event_type, subject, || visible.to_vec(), |id| visible.iter().any(|v| v == id).then(|| id.to_string()), tick,
+            |_,path| path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).cloned());
+        let Some(seen) = seen else { return Vec::new() };
+        seen.recipients
+            .iter()
+            .map(|r| Observation {
+                recipient: r.clone(),
+                subject: seen.subject.clone(),
+                predicate: seen.predicate.clone(),
+                value: seen.value.clone(),
+                tick,
+                source: source.to_string(),
+                confidence: seen.confidence,
+                expiry_tick: seen.expiry_tick,
+                evidence: seen.evidence.clone(),
+            })
+            .collect()
     }
 
-    pub(crate) fn observe_fields(&self, event_id: &str, event_type: &str, subject: &str,
-        audience: impl FnOnce() -> Vec<String>, permitted: impl Fn(&str) -> bool,
-        tick: Tick, source: &str, field: impl Fn(usize,&str)->Option<Value>) -> Vec<Observation> {
+    /// What the rule makes of one event: what is learned, once, and who learns it. None when the rule does not
+    /// apply or reaches nobody. `audience` is everyone the event may reach, asked for only when the rule tells
+    /// them all; `named` is the recipient an id in the payload names, when the event may reach it. `field` reads
+    /// operand `n` of the rule (the subject, predicate, value, confidence, recipients, then each evidence field).
+    pub(crate) fn see<R>(&self, event_id: &str, event_type: &str, subject: &str,
+        audience: impl FnOnce() -> Vec<R>, named: impl Fn(&str) -> Option<R>,
+        tick: Tick, field: impl Fn(usize,&str)->Option<Value>) -> Option<Seen<R>> {
         let read = |n, src: &PerceptionSource| match src {
             PerceptionSource::EventSubject => Some(subject.into()),
             PerceptionSource::Literal(v) => Some(v.clone()),
             PerceptionSource::Payload(path) => field(n,path),
         };
         let (Some(subj), Some(value)) = (read(0, &self.subject), read(2, &self.value)) else {
-            return Vec::new();
+            return None;
         };
-        let Some(subj) = subj.as_str().map(str::to_string) else { return Vec::new() };
-        let Some(predicate) = read(1, &self.predicate).and_then(|p| p.as_str().map(str::to_string)) else {
-            return Vec::new();
-        };
+        let subj = subj.as_str().map(str::to_string)?;
+        let predicate = read(1, &self.predicate).and_then(|p| p.as_str().map(str::to_string))?;
         let confidence = self
             .confidence_from
             .as_ref()
             .and_then(|path| field(3,path))
             .and_then(|v| v.as_int())
             .unwrap_or(self.confidence);
-        let recipients: Vec<String> = match &self.recipients {
+        let recipients: Vec<R> = match &self.recipients {
             PerceptionRecipients::Visible => audience(),
             PerceptionRecipients::Payload(path) => match field(4, path) {
-                Some(Value::Str(s)) if permitted(&s) => vec![s.to_string()],
-                Some(Value::List(l)) => l.iter().filter_map(Value::as_str).filter(|id| permitted(id)).map(str::to_owned).collect(),
+                Some(Value::Str(s)) => named(&s).into_iter().collect(),
+                Some(Value::List(l)) => l.iter().filter_map(Value::as_str).filter_map(|id| named(id)).collect(),
                 _ => Vec::new(),
             },
         };
-        if recipients.is_empty() { return Vec::new(); }
+        if recipients.is_empty() { return None; }
         let mut evidence = BTreeMap::from([("event_type".into(), Value::from(event_type)), ("rule".into(), Value::from(self.id.as_str()))]);
         for (i,path) in self.evidence_fields.iter().enumerate() {
             if let Some(v) = field(5+i,path) {
@@ -1230,20 +1247,25 @@ impl PerceptionRule {
         if !event_id.is_empty() {
             evidence.entry("event".into()).or_insert_with(|| event_id.into());
         }
-        let evidence = Value::Map(evidence.into());
-        recipients
-            .into_iter()
-            .map(|r| Observation {
-                evidence: evidence.clone(),
-                recipient: r,
-                subject: subj.clone(),
-                predicate: predicate.clone(),
-                value: value.clone(),
-                tick,
-                source: source.to_string(),
-                confidence: confidence.clamp(0, 1000),
-                expiry_tick: self.expires_after.map(|e| tick + e)
-            })
-            .collect()
+        Some(Seen {
+            subject: subj,
+            predicate,
+            value,
+            confidence: confidence.clamp(0, 1000),
+            expiry_tick: self.expires_after.map(|e| tick + e),
+            evidence: Value::Map(evidence.into()),
+            recipients,
+        })
     }
+}
+
+/// What a perception rule makes of one event ([`PerceptionRule::see`]): one thing learned, and each recipient of it.
+pub(crate) struct Seen<R> {
+    pub subject: String,
+    pub predicate: String,
+    pub value: Value,
+    pub confidence: i64,
+    pub expiry_tick: Option<Tick>,
+    pub evidence: Value,
+    pub recipients: Vec<R>,
 }

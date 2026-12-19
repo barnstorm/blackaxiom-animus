@@ -114,6 +114,15 @@ impl AnimusKernel {
 
     /// Pulls `id` into the next visit: its stored needs are brought up to date, and it leaves the resting
     /// set. An id that names no actor does nothing.
+    pub(crate) fn wake_at(&mut self, actor: nexus::Label) {
+        if self.rest.awake.has(actor) || !self.agents.has(actor) {
+            return;
+        }
+        let id = self.labels.name(actor);
+        self.wake(&id);
+    }
+
+    /// As [`wake_at`](Self::wake_at), of the actor by its id.
     pub(crate) fn wake(&mut self, id: &str) {
         // Already awake: by the invariant of `Rest` it has no entry in `needs_as_of`, so there is nothing to
         // settle, to remove or to insert.
@@ -268,6 +277,7 @@ impl AnimusKernel {
                             expiry_tick: None,
                             evidence: nexus::Value::map([("channel", "inference".into())]),
                         };
+                        let told = self.obs_in(&told);
                         self.offer_belief(actor, &nexus::Shared::new(told));
                     }
                 }

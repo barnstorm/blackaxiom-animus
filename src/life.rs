@@ -516,11 +516,8 @@ impl AnimusKernel {
     }
 
     /// Whether an agent at its present profile is told about an event that was not addressed to it.
-    pub(crate) fn hears_broadcasts(&self, agent_id: &str) -> bool {
-        match (&self.fidelity_policy, self.agents.get(agent_id)) {
-            (Some(p), Some(a)) => p.declared(a.fidelity).map_or(true, |s| s.observes == ObservationDetail::All),
-            _ => true,
-        }
+    pub(crate) fn hears(&self, agent: &crate::types::AgentRecord) -> bool {
+        self.fidelity_policy.as_ref().and_then(|p| p.declared(agent.fidelity)).map_or(true, |s| s.observes == ObservationDetail::All)
     }
 
     pub(crate) fn decision_interval(&self, agent_id: &str) -> Tick {

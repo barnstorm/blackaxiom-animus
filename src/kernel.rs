@@ -6,7 +6,7 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, FactKey, InferenceRule, Observation, PerceptionRule};
+use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, FactKey, InferenceRule, Obs, Observation, PerceptionRule};
 use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::journal::{EventLog, IntentJournal};
@@ -683,9 +683,9 @@ struct CycleState {
     outcome_consumed_resources: Rows<BTreeMap<String, i64>>,
     handed_over: BTreeSet<String>,
     journal_closed: Rows<(Tick, String)>,
-    observation_queue: VecDeque<Shared<Observation>>,
+    observation_queue: VecDeque<Shared<Obs>>,
     deferred_events: VecDeque<DeferredEvent>,
-    deferred_observations: VecDeque<Shared<Observation>>,
+    deferred_observations: VecDeque<Shared<Obs>>,
     host_inbox: VecDeque<Observation>,
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
@@ -704,7 +704,7 @@ struct CycleState {
     contract_families: BTreeSet<String>,
     offered: Vec<nexus::Intent>,
     offered_ids: Rows<(String, Option<String>)>,
-    belief_offers: Vec<(nexus::Label, Shared<Observation>)>,
+    belief_offers: Vec<(nexus::Label, Shared<Obs>)>,
     belief_receipts: Rows<nexus::Receipt>,
     belief_receipt_order: VecDeque<String>,
     goal_receipts: Rows<nexus::Receipt>,
@@ -1032,14 +1032,14 @@ pub struct AnimusKernel {
     handed_over: BTreeSet<String>,
     journal_closed: Rows<(Tick, String)>,
     /// Bounded observation inbox for backpressure testing (V-021).
-    observation_queue: VecDeque<Shared<Observation>>,
+    observation_queue: VecDeque<Shared<Obs>>,
     /// Committed world events the kernel read and did not perceive, because the observation queue had no room for
     /// what they teach, in order; perceived first at the next collection (spec 13: deferred work is carried
     /// forward, nothing dropped).
     deferred_events: VecDeque<DeferredEvent>,
     /// Observations the kernel itself made that did not fit the queue, in order; delivered at the next drain, ahead
     /// of anything newer (spec 13: deferred work is carried forward, nothing dropped).
-    deferred_observations: VecDeque<Shared<Observation>>,
+    deferred_observations: VecDeque<Shared<Obs>>,
     /// The host's lane: observations offered through `push_observation` (or `al_receive`), in order, at most
     /// `max_queue_depth` of them; delivered at the next step after the world's carried observations of that pass
     /// (spec 13: a fair queue, so neither stream starves the other).
@@ -1114,7 +1114,7 @@ pub struct AnimusKernel {
     offered_ids: Rows<(String, Option<String>)>,
     /// The beliefs each actor has put so far in this step (NEXUS 16: several of one holder go as one command at
     /// the end of the step), with each one's id: agent -> [(id, parameters)]. Cleared when flushed.
-    belief_offers: Vec<(nexus::Label, Shared<Observation>)>,
+    belief_offers: Vec<(nexus::Label, Shared<Obs>)>,
     decision_work_spent: usize,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
@@ -4172,7 +4172,7 @@ impl AnimusKernel {
     /// The observations the perception rules yield for one event, to the agents it may reach. Visibility bounds
     /// every sensor (V-005): only existing agents the event may reach. A public event reaches every agent that
     /// hears broadcasts, and no observer is built for it. `pid` is the source each observation is named under.
-    fn observations_of(&self, pid: &str, ev: &nexus::Event, typed: &nexus::TypedEvent, who: &Embodied, now: Tick) -> Vec<Observation> {
+    fn observations_of(&self, pid: &str, ev: &nexus::Event, typed: &nexus::TypedEvent, who: &Embodied, now: Tick) -> Vec<Shared<Obs>> {
         // Who may see it is asked only of an event some rule makes something of: most of what a world commits back are
         // the echoes of the actors' own beliefs, one for each belief put, and asking every actor about each of them
         // costs the square of how many there are.
@@ -4182,10 +4182,13 @@ impl AnimusKernel {
         // directly, even under public visibility, and retain payload order.
         let public = ev.visibility == PUBLIC_POLICY;
         let audience = std::cell::OnceCell::new();
+        // Each actor by its label, in the order of the actors' ids.
+        let labelled = |ids: Vec<String>| -> Vec<nexus::Label> { ids.iter().filter_map(|id| self.agents.label_of(id)).collect() };
         let visible = || audience.get_or_init(|| {
-            let visible: Vec<String> = if public {
-                self.agents.keys().filter(|id| self.hears_broadcasts(id)).cloned().collect()
-            } else if ev.visibility == WITNESSED {
+            if public {
+                return self.agents.present().iter().copied().filter(|actor| self.agents.at(*actor).is_some_and(|a| self.hears(a))).collect::<Vec<nexus::Label>>();
+            }
+            let visible: Vec<String> = if ev.visibility == WITNESSED {
                 let mut seen_by = BTreeSet::new();
                 for witness in ev.witnessed_by() {
                     seen_by.extend(who.as_entity(witness).iter().cloned());
@@ -4202,18 +4205,63 @@ impl AnimusKernel {
                 // policy (`policies_of`), which is the case above.
                 who.granted.iter().filter(|id| may_see(ev, id, &self.agents[*id])).cloned().collect()
             };
-            visible
+            labelled(visible)
         });
-        let permitted = |id: &str| {
-            self.agents.get(id).is_some_and(|agent| {
-                if public { self.hears_broadcasts(id) } else { may_see(ev, id, agent) }
-            })
+        let named = |id: &str| {
+            let actor = self.agents.label_of(id)?;
+            let agent = self.agents.at(actor)?;
+            (if public { self.hears(agent) } else { may_see(ev, id, agent) }).then_some(actor)
         };
         let subject = subject_of(ev);
-        rules.flat_map(|sensor| {
-            self.perception_rules[sensor.rule].observe_fields(&ev.event_id, &ev.event_type, &subject,
-                || visible().clone(), permitted, now, pid, |i, _| sensor.read(i, typed, &self.wire, &ev.payload))
-        }).collect()
+        let mut observed = Vec::new();
+        for sensor in rules {
+            let seen = self.perception_rules[sensor.rule].see(&ev.event_id, &ev.event_type, &subject, || visible().clone(), named, now, |i, _| sensor.read(i, typed, &self.wire, &ev.payload));
+            let Some(seen) = seen else { continue };
+            // What is learned is named once, whoever learns it.
+            let (subject, predicate, source, value) = self.fact_named(&seen.subject, &seen.predicate, pid, &seen.value);
+            observed.extend(seen.recipients.iter().map(|recipient| {
+                Shared::new(Obs {
+                    recipient: *recipient,
+                    subject,
+                    predicate,
+                    value: value.clone(),
+                    tick: now,
+                    source,
+                    confidence: seen.confidence,
+                    expiry_tick: seen.expiry_tick,
+                    evidence: seen.evidence.clone(),
+                })
+            }));
+        }
+        observed
+    }
+
+    /// The labels of a fact's subject, its predicate and who told it, and the cell of its value as a belief holds
+    /// it. The label space is written only when one of the names is new.
+    fn fact_named(&self, subject: &str, predicate: &str, source: &str, value: &Value) -> (nexus::Label, nexus::Label, nexus::Label, nexus::Cell) {
+        {
+            let space = self.labels.read();
+            if let (Some(s), Some(p), Some(from)) = (space.find(subject), space.find(predicate), space.find(source)) {
+                if let Some(cell) = self.fact_types.find_cell(p, value, &space) {
+                    return (s, p, from, cell);
+                }
+            }
+        }
+        self.labels.write(|space| {
+            let p = space.intern(predicate);
+            (space.intern(subject), p, space.intern(source), self.fact_types.cell(p, value, space))
+        })
+    }
+
+    /// The observation in labels, its names added to the label space.
+    pub(crate) fn obs_in(&self, obs: &Observation) -> Obs {
+        self.no_beliefs.obs_of(obs)
+    }
+
+    /// A queue of observations as a snapshot holds it: each in text.
+    fn queue_value(&self, queue: &VecDeque<Shared<Obs>>) -> Value {
+        let space = self.labels.read();
+        Value::List(queue.iter().map(|o| o.to_observation(&space).to_value()).collect())
     }
 
     /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
@@ -4235,7 +4283,7 @@ impl AnimusKernel {
     ///
     /// `projection` is the one that reads events of this type, looked up by the type's label: an event is not put
     /// to each projection in turn to be told it is not theirs.
-    fn perceive_with(&mut self, ev: &nexus::Event, who: &Embodied, projection: Option<crate::sensors::Projection>, observed: Vec<Observation>) {
+    fn perceive_with(&mut self, ev: &nexus::Event, who: &Embodied, projection: Option<crate::sensors::Projection>, observed: Vec<Shared<Obs>>) {
         use crate::sensors::Projection;
         match projection {
             Some(Projection::Location) => self.project_location(ev, who),
@@ -4247,7 +4295,7 @@ impl AnimusKernel {
             None => {}
         }
         for obs in observed {
-            self.carry_observation(obs);
+            self.carry_obs(obs);
         }
     }
 
@@ -4283,7 +4331,12 @@ impl AnimusKernel {
     /// carried forward, nothing dropped). What a host pours in goes through `push_observation`, whose refusal is
     /// the bound's (V-021).
     pub(crate) fn carry_observation(&mut self, obs: Observation) {
-        let obs = Shared::new(obs);
+        let obs = self.obs_in(&obs);
+        self.carry_obs(Shared::new(obs));
+    }
+
+    /// As [`carry_observation`](Self::carry_observation), of an observation already in labels.
+    fn carry_obs(&mut self, obs: Shared<Obs>) {
         if self.deferred_observations.is_empty() && self.queue_has_room() {
             self.observation_queue.push_back(obs);
         } else {
@@ -4931,7 +4984,7 @@ impl AnimusKernel {
     /// Holds a belief the actor has just formed or confirmed, to be put to the world that owns beliefs at the end
     /// of the step (`flush_belief_offers`), as the observation that formed it. An actor with no world entity has no
     /// beliefs in the world; in observation mode nothing is issued (V-003).
-    pub(crate) fn offer_belief(&mut self, recipient: nexus::Label, obs: &Shared<Observation>) {
+    pub(crate) fn offer_belief(&mut self, recipient: nexus::Label, obs: &Shared<Obs>) {
         if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.at(recipient).map_or(true, |a| a.world_entity.is_none()) {
             return;
         }
@@ -4984,15 +5037,32 @@ impl AnimusKernel {
     /// profile the put is an intent the composition submits at B3, and the world's answer comes back through
     /// `apply_outcome`. A refused or failed request leaves the local belief as it is.
     fn flush_belief_offers(&mut self, provider_id: &str, tick: Tick) {
-        let mut offers = std::mem::take(&mut self.belief_offers);
-        if offers.is_empty() {
+        let mut held = std::mem::take(&mut self.belief_offers);
+        if held.is_empty() {
             return;
         }
-        {
+        // The command a world reads is text: each offer is spelt out here, where it leaves.
+        let offers: Vec<(nexus::Label, Observation)> = {
             let space = self.labels.read();
             // Stable: an actor's offers stay in the order it formed them.
-            offers.sort_by_cached_key(|(actor, _)| space.rank(*actor));
-        }
+            held.sort_by_cached_key(|(actor, _)| space.rank(*actor));
+            // Each belief once, the first telling of it: one fact at one tick is one put.
+            let mut said: Vec<(Tick, FactKey)> = Vec::new();
+            let mut of = nexus::Label::NONE;
+            let mut offers = Vec::with_capacity(held.len());
+            for (actor, o) in &held {
+                if *actor != of {
+                    of = *actor;
+                    said.clear();
+                }
+                if said.contains(&(o.tick, o.key())) {
+                    continue;
+                }
+                said.push((o.tick, o.key()));
+                offers.push((*actor, o.to_observation(&space)));
+            }
+            offers
+        };
         // A receipt can answer a belief's own id only if it names the belief's tick: the ticks the kept receipts
         // name, read once, spare every other offer the making of its id.
         let mut answered: Vec<Tick> = self.belief_receipts.each().filter_map(|(_, id, _)| id.rsplit_once(':')?.1.parse().ok()).collect();
@@ -5017,12 +5087,9 @@ impl AnimusKernel {
             let run = rest.iter().take_while(|(a, _)| a == actor).count();
             let (group, after) = rest.split_at(run);
             rest = after;
-            // Each belief once, the first telling of it: by the id it would be put under alone.
+            // A belief the world has answered for is not put again: by the id it would be put under alone.
             let mut entries: Vec<&Observation> = Vec::with_capacity(group.len());
             for (_, o) in group {
-                if entries.iter().any(|e| e.tick == o.tick && e.subject == o.subject && e.predicate == o.predicate) {
-                    continue;
-                }
                 if answered.binary_search(&o.tick).is_ok() && self.belief_receipts.contains_key(&own_id(o)) {
                     continue;
                 }
@@ -5122,21 +5189,25 @@ impl AnimusKernel {
                     .filter(|(_, bs)| bs.belief(&fact.subject, &fact.predicate).is_some_and(|b| belief_from_provider(&b, pid)))
                     .map(|(id, _)| id.clone())
                     .collect();
-                for obs in self.observation_queue.iter().chain(self.deferred_observations.iter()) {
-                    if obs.subject == fact.subject && obs.predicate == fact.predicate && source_matches_provider(&obs.source, pid) {
-                        holders.insert(obs.recipient.clone());
-                    }
-                }
-                // A queued observation from `pid` that the snapshot contradicts is removed before it is believed
-                // (never written to the belief store, episodes or a beliefs-owning world).
-                let contradicted = |obs: &Observation| {
-                    obs.subject == fact.subject
-                        && obs.predicate == fact.predicate
-                        && obs.value != fact.value
-                        && source_matches_provider(&obs.source, pid)
+                // A fact nothing has named is in no queued observation.
+                let labels = self.labels.clone();
+                let named = {
+                    let space = labels.read();
+                    space.find(&fact.subject).zip(space.find(&fact.predicate)).map(|(s, p)| (FactKey::new(s, p), self.fact_types.find_cell(p, &fact.value, &space)))
                 };
-                self.observation_queue.retain(|obs| !contradicted(obs));
-                self.deferred_observations.retain(|obs| !contradicted(obs));
+                if let Some((key, value)) = named {
+                    let from_world = |obs: &Obs| obs.key() == key && source_matches_provider(&labels.name(obs.source), pid);
+                    for obs in self.observation_queue.iter().chain(self.deferred_observations.iter()) {
+                        if from_world(obs) {
+                            holders.insert(labels.name(obs.recipient).to_string());
+                        }
+                    }
+                    // A queued observation from `pid` that the snapshot contradicts is removed before it is believed
+                    // (never written to the belief store, episodes or a beliefs-owning world).
+                    let contradicted = |obs: &Obs| from_world(obs) && Some(&obs.value) != value.as_ref();
+                    self.observation_queue.retain(|obs| !contradicted(obs));
+                    self.deferred_observations.retain(|obs| !contradicted(obs));
+                }
                 for recipient in holders {
                     self.carry_observation(Observation {
                         recipient,
@@ -5172,8 +5243,10 @@ impl AnimusKernel {
                     .get(agent_id)
                     .and_then(|bs| bs.belief(s, p))
                     .is_some_and(|b| belief_from_provider(&b, pid));
-                let in_pending = self.observation_queue.iter().chain(self.deferred_observations.iter()).any(|obs| {
-                    obs.recipient == *agent_id && obs.subject == s && obs.predicate == p && source_matches_provider(&obs.source, pid)
+                let in_pending = self.labels.find(agent_id).zip(self.labels.find(s)).zip(self.labels.find(p)).is_some_and(|((actor, s), p)| {
+                    self.observation_queue.iter().chain(self.deferred_observations.iter()).any(|obs| {
+                        obs.recipient == actor && obs.key() == FactKey::new(s, p) && source_matches_provider(&self.labels.name(obs.source), pid)
+                    })
                 });
                 in_beliefs || in_pending
             });
@@ -5489,6 +5562,14 @@ impl AnimusKernel {
     }
 
     /// Wakes the actor: it decides at `tick` at the latest.
+    fn decide_by_at(&mut self, actor: nexus::Label, tick: Tick) {
+        if self.agents.at(actor).is_some_and(|a| a.next_decision_tick > tick) {
+            self.wake_at(actor);
+            self.agents.at_mut(actor).expect("held").next_decision_tick = tick;
+        }
+    }
+
+    /// As [`decide_by_at`](Self::decide_by_at), of the actor by its id.
     fn decide_by(&mut self, agent_id: &str, tick: Tick) {
         if self.agents.get(agent_id).is_some_and(|a| a.next_decision_tick > tick) {
             self.wake(&agent_id);
@@ -5500,25 +5581,21 @@ impl AnimusKernel {
     /// told (the value, no less sure, from a source it already has, with the same expiry, not as an inference, not
     /// gone stale), and the world that owns beliefs holds it too wherever the actor's beliefs are put to one. Such
     /// an observation would change nothing but the tick and the evidence of the belief.
-    fn is_ignored_repeat(&self, obs: &Observation, beliefs_world: bool) -> bool {
+    fn is_ignored_repeat(&self, obs: &Obs, beliefs_world: bool) -> bool {
         let Some(rule) = obs.evidence.get("rule").and_then(Value::as_str) else { return false };
         if !self.labels.find(rule).is_some_and(|id| self.sensors.ignored.contains(&id)) {
             return false;
         }
-        let Some(bs) = self.beliefs.get(&obs.recipient) else { return false };
+        let Some(bs) = self.beliefs.at(obs.recipient) else { return false };
         // Where the actor's beliefs are put to a world, the world must hold this one: a belief it refused, or was
         // never asked for, is put again by the next observation as it always was.
-        let put = beliefs_world && self.cfg.deployment_mode != DeploymentMode::Observation && self.agents.get(&obs.recipient).is_some_and(|a| a.world_entity.is_some());
-        // A name nobody has used is in no belief.
-        let space = bs.labels().read();
-        let (Some(subject), Some(predicate), Some(source)) = (space.find(&obs.subject), space.find(&obs.predicate), space.find(&obs.source)) else { return false };
-        let key = crate::beliefs::FactKey::new(subject, predicate);
+        let put = beliefs_world && self.cfg.deployment_mode != DeploymentMode::Observation && self.agents.at(obs.recipient).is_some_and(|a| a.world_entity.is_some());
+        let key = obs.key();
         let Some(row) = bs.row(key) else { return false };
-        let Some(value) = bs.types().find_cell(predicate, &obs.value, &space) else { return false };
-        row.value == value
+        row.value == obs.value
             && row.confidence >= obs.confidence.clamp(0, 1000)
             && !row.inferred
-            && bs.has_source(key, source)
+            && bs.has_source(key, obs.source)
             && row.expiry_tick == obs.expiry_tick
             && bs.evidence(key).get("stale").and_then(Value::as_bool) != Some(true)
             && (row.placed || !put)
@@ -5536,6 +5613,7 @@ impl AnimusKernel {
             }
             if self.observation_queue.is_empty() {
                 if let Some(obs) = self.host_inbox.pop_front() {
+                    let obs = self.obs_in(&obs);
                     self.observation_queue.push_back(obs.into());
                 }
             }
@@ -5544,33 +5622,34 @@ impl AnimusKernel {
             if some_ignore && self.is_ignored_repeat(&obs, beliefs_world.is_some()) {
                 continue;
             }
+            let recipient = obs.recipient;
             let mut formed_or_confirmed = false;
-            if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
-                self.wake(&obs.recipient);
-                let store = self.new_store();
-                self.beliefs.insert(obs.recipient.clone(), store);
+            if !self.beliefs.has(recipient) {
+                let id = self.labels.name(recipient);
+                if self.collectives.contains_key(&*id) {
+                    self.wake(&id);
+                    let store = self.new_store();
+                    self.beliefs.insert(id.to_string(), store);
+                }
             }
             // The observation forms or confirms a belief: the actor is pulled into the next visit first
             // (3.5 point 1). The wake above serves the collective's fresh store only, which this branch does
             // not reach for an actor that already holds one.
-            self.wake(&obs.recipient);
+            self.wake_at(recipient);
             let mut learned = false;
-            let mut recipient = nexus::Label::NONE;
-            if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
-                let told = bs.obs_of(&obs);
-                recipient = told.recipient;
-                let (key, value) = (told.key(), told.value.clone());
-                let before = Self::held_as_decided(bs, key, &value);
-                formed_or_confirmed = bs.observe_obs(told.into());
-                learned = before != Self::held_as_decided(bs, key, &value);
+            let key = obs.key();
+            if let Some(bs) = self.beliefs.at_mut(recipient) {
+                let before = Self::held_as_decided(bs, key, &obs.value);
+                formed_or_confirmed = bs.observe_obs(obs.clone());
+                learned = before != Self::held_as_decided(bs, key, &obs.value);
             }
             // What the actor is told again teaches it nothing: the observation is remembered and the belief's tick,
             // sources and evidence follow it, but the plan is marked only "on a relevant fact change" (spec 10.3),
             // and the decision is brought forward only by news (spec 13: observation delivery is a decision event;
             // addendum A9: "Coalesce equivalent wake-up requests while preserving required observations").
             if learned {
-                self.fact_changed(&obs.recipient, &obs.subject, &obs.predicate);
-                self.decide_by(&obs.recipient, now);
+                self.plans.fact_changed(recipient, key);
+                self.decide_by_at(recipient, now);
             }
             if formed_or_confirmed && beliefs_world.is_some() {
                 self.offer_belief(recipient, &obs);
@@ -7244,6 +7323,11 @@ impl AnimusKernel {
     /// read into to see what it gives back, and what the state before a prepared transaction is written from.
     fn scratch(&self) -> AnimusKernel {
         let mut k = AnimusKernel::new(self.cfg.clone());
+        // In this kernel's label space: what is read into it is in this kernel's labels, and it names them as this
+        // kernel does.
+        let text: Vec<std::sync::Arc<str>> = self.fact_types.text.iter().map(|predicate| self.labels.name(*predicate)).collect();
+        let text: Vec<&str> = text.iter().map(|name| &**name).collect();
+        k.share_labels(self.labels.clone(), &text);
         k.content = self.content.clone();
         k.decision_profiles = self.decision_profiles.clone();
         k.profiles = self.profiles.clone();
@@ -7302,12 +7386,12 @@ impl AnimusKernel {
             ("cancelled_tokens", Value::List(self.cancelled_tokens.iter().map(|t| (*t as i64).into()).collect())),
             ("next_sched_token", (self.next_sched_token as i64).into()),
             ("next_activity_seq", (self.next_activity_seq as i64).into()),
-            ("observation_queue", Value::List(self.observation_queue.iter().map(|o| o.to_value()).collect())),
+            ("observation_queue", self.queue_value(&self.observation_queue)),
             // Carried work (spec 13): the events not yet perceived, with the name each one's observations take, and
             // the observations not yet delivered.
             ("deferred_events", Value::List(self.deferred_events.iter().map(|d| nexus::Event::to_value(&d.event)).collect())),
             ("deferred_sources", Value::List(self.deferred_events.iter().map(|d| d.source.as_deref().map_or(Value::Null, Value::from)).collect())),
-            ("deferred_observations", Value::List(self.deferred_observations.iter().map(|o| o.to_value()).collect())),
+            ("deferred_observations", self.queue_value(&self.deferred_observations)),
             ("host_inbox", Value::List(self.host_inbox.iter().map(Observation::to_value).collect())),
             // What the kernel answered through the contract (NEXUS §9; spec 17: the durable operation journal): a replayed
             // operation id is answered from its receipt, and nothing is dispatched twice.
@@ -7789,9 +7873,9 @@ struct Restored {
     cancelled_tokens: BTreeSet<u64>,
     next_sched_token: u64,
     next_activity_seq: u64,
-    observation_queue: VecDeque<Shared<Observation>>,
+    observation_queue: VecDeque<Shared<Obs>>,
     deferred_events: VecDeque<DeferredEvent>,
-    deferred_observations: VecDeque<Shared<Observation>>,
+    deferred_observations: VecDeque<Shared<Obs>>,
     host_inbox: VecDeque<Observation>,
     host_offered_in_tx: Vec<Observation>,
     life: crate::life::ParsedLife,
@@ -7896,7 +7980,10 @@ impl Restored {
             .unwrap_or(1)
             .max(scheduled_events.keys().map(|(_, _, t)| t.saturating_add(1)).max().unwrap_or(1));
 
-        let observation_queue: VecDeque<Shared<Observation>> = list_of(body, "observation_queue").iter().filter_map(Observation::from_value).map(Shared::new).collect();
+        // A queued observation is kept in labels: its names are named here, as they would be on its way in.
+        let naming = BeliefStore::in_space(labels.clone(), types.clone(), 1);
+        let queued = |key: &str| -> VecDeque<Shared<Obs>> { list_of(body, key).iter().filter_map(Observation::from_value).map(|o| Shared::new(naming.obs_of(&o))).collect() };
+        let observation_queue = queued("observation_queue");
         let sources = list_of(body, "deferred_sources");
         let mut deferred_events = VecDeque::new();
         for (i, e) in list_of(body, "deferred_events").iter().enumerate() {
@@ -7904,7 +7991,7 @@ impl Restored {
                 deferred_events.push_back(DeferredEvent { source: sources.get(i).and_then(Value::as_str).map(str::to_string), event: ev.into() });
             }
         }
-        let deferred_observations: VecDeque<Shared<Observation>> = list_of(body, "deferred_observations").iter().filter_map(Observation::from_value).map(Shared::new).collect();
+        let deferred_observations = queued("deferred_observations");
         let host_inbox: VecDeque<Observation> = list_of(body, "host_inbox").iter().filter_map(Observation::from_value).collect();
         let host_offered_in_tx: Vec<Observation> = body.get("provisional_before").map(|p| list_of(p, "offered").iter().filter_map(Observation::from_value).collect()).unwrap_or_default();
         let mut applied_outcomes: Rows<Option<String>> = Rows::from_pairs(list_of(body, "applied_outcomes")
