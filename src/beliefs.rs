@@ -378,11 +378,12 @@ pub struct Fading {
 pub struct BeliefStore {
     labels: Labels,
     types: Arc<FactTypes>,
-    /// In key order.
-    rows: Vec<FactRow>,
+    /// In key order. Shared with every copy of the store until one of them writes a row: a copy costs nothing, and a
+    /// write copies the rows and leaves what stands beside them.
+    rows: Arc<Vec<FactRow>>,
     /// Beside the rows, one for each.
-    sides: Vec<Side>,
-    episodes: VecDeque<Shared<Obs>>,
+    sides: Arc<Vec<Side>>,
+    episodes: Arc<VecDeque<Shared<Obs>>>,
     pub max_episodes: usize,
     pub relationships: BTreeMap<String, i64>,
 }
@@ -418,7 +419,7 @@ impl BeliefStore {
 
     /// A store whose names are labels of `labels`: what a kernel gives each of its actors.
     pub fn in_space(labels: Labels, types: Arc<FactTypes>, max_episodes: usize) -> Self {
-        BeliefStore { labels, types, rows: Vec::new(), sides: Vec::new(), episodes: VecDeque::new(), max_episodes: max_episodes.max(1), relationships: BTreeMap::new() }
+        BeliefStore { labels, types, rows: Arc::new(Vec::new()), sides: Arc::new(Vec::new()), episodes: Arc::new(VecDeque::new()), max_episodes: max_episodes.max(1), relationships: BTreeMap::new() }
     }
 
     pub fn labels(&self) -> &Labels {
@@ -470,7 +471,7 @@ impl BeliefStore {
 
     /// The row about `key`, to write. The caller keeps what the row says consistent.
     pub fn row_mut(&mut self, key: FactKey) -> Option<&mut FactRow> {
-        self.position(key).ok().map(|i| &mut self.rows[i])
+        self.position(key).ok().map(|i| &mut Arc::make_mut(&mut self.rows)[i])
     }
 
     /// The key of `subject.predicate`, when both are names the space holds: a fact about anything else is not held.
@@ -499,10 +500,11 @@ impl BeliefStore {
 
     /// Keeps `obs` in episodic memory, dropping the oldest episode over the bound.
     fn observe_memory(&mut self, obs: Shared<Obs>) {
-        if self.episodes.len() >= self.max_episodes {
-            self.episodes.pop_front();
+        let episodes = Arc::make_mut(&mut self.episodes);
+        if episodes.len() >= self.max_episodes {
+            episodes.pop_front();
         }
-        self.episodes.push_back(obs);
+        episodes.push_back(obs);
     }
 
     /// Takes an observation in: it is remembered, and forms or confirms a belief, or contradicts one and replaces it
@@ -522,23 +524,27 @@ impl BeliefStore {
         let at = self.position(key);
         let changed = match at {
             Ok(i) if self.rows[i].value == obs.value => {
-                let (row, side) = (&mut self.rows[i], &mut self.sides[i]);
+                let (row, side) = (&self.rows[i], &self.sides[i]);
                 let source_at = side.sources.binary_search(&obs.source);
                 let news = source_at.is_err();
                 let confidence = if news { (row.confidence + (1000 - row.confidence) * conf / 1000).clamp(0, 1000) } else { row.confidence.max(conf) };
                 let evidence = obs.evidence != Value::Null && obs.evidence != side.evidence;
                 let changed = news || confidence != row.confidence || row.updated_tick != obs.tick || row.expiry_tick != obs.expiry_tick || row.inferred || evidence;
                 if changed {
-                    if let Err(source_at) = source_at {
-                        side.sources.insert(source_at, obs.source);
-                    }
+                    let row = &mut Arc::make_mut(&mut self.rows)[i];
                     row.confidence = confidence;
                     row.updated_tick = obs.tick;
                     row.expiry_tick = obs.expiry_tick;
                     row.inferred = false;
                     row.placed = false;
-                    if evidence {
-                        side.evidence = obs.evidence.clone();
+                    if news || evidence {
+                        let side = &mut Arc::make_mut(&mut self.sides)[i];
+                        if let Err(source_at) = source_at {
+                            side.sources.insert(source_at, obs.source);
+                        }
+                        if evidence {
+                            side.evidence = obs.evidence.clone();
+                        }
                     }
                 }
                 changed
@@ -557,14 +563,15 @@ impl BeliefStore {
     }
 
     fn write_row(&mut self, at: Result<usize, usize>, row: FactRow, side: Side) {
+        let (rows, sides) = (Arc::make_mut(&mut self.rows), Arc::make_mut(&mut self.sides));
         match at {
             Ok(i) => {
-                self.rows[i] = row;
-                self.sides[i] = side;
+                rows[i] = row;
+                sides[i] = side;
             }
             Err(i) => {
-                self.rows.insert(i, row);
-                self.sides.insert(i, side);
+                rows.insert(i, row);
+                sides.insert(i, side);
             }
         }
     }
@@ -582,13 +589,13 @@ impl BeliefStore {
             }
             (value, sources)
         });
-        let (row, side) = (&mut self.rows[i], &mut self.sides[i]);
+        if let Some(said) = sources.filter(|said| *said != self.sides[i].sources) {
+            Arc::make_mut(&mut self.sides)[i].sources = said;
+        }
+        let row = &mut Arc::make_mut(&mut self.rows)[i];
         let changed = row.value != value;
         if changed {
             row.value = value;
-        }
-        if let Some(said) = sources.filter(|said| *said != side.sources) {
-            side.sources = said;
         }
         row.confidence = confidence;
         row.updated_tick = tick;
@@ -705,8 +712,8 @@ impl BeliefStore {
     pub fn forget_key(&mut self, key: FactKey) -> bool {
         match self.position(key) {
             Ok(i) => {
-                self.rows.remove(i);
-                self.sides.remove(i);
+                Arc::make_mut(&mut self.rows).remove(i);
+                Arc::make_mut(&mut self.sides).remove(i);
                 true
             }
             Err(_) => false,
@@ -725,7 +732,7 @@ impl BeliefStore {
         let mut gone = Vec::new();
         let mut i = 0;
         while i < self.rows.len() {
-            let row = &mut self.rows[i];
+            let row = &self.rows[i];
             let mut forget = row.expiry_tick.is_some_and(|exp| tick >= exp);
             if !forget && !row.inferred && row.updated_tick < tick {
                 if let Some(f) = fading(row.key.predicate()).filter(|f| f.per_tick > 0) {
@@ -733,15 +740,16 @@ impl BeliefStore {
                     if left <= f.forget_at.max(0) {
                         forget = true;
                     } else if left != row.confidence {
+                        let row = &mut Arc::make_mut(&mut self.rows)[i];
                         row.confidence = left;
                         row.placed = false;
                     }
                 }
             }
             if forget {
-                gone.push(row.key);
-                self.rows.remove(i);
-                self.sides.remove(i);
+                gone.push(self.rows[i].key);
+                Arc::make_mut(&mut self.rows).remove(i);
+                Arc::make_mut(&mut self.sides).remove(i);
             } else {
                 i += 1;
             }
@@ -783,12 +791,12 @@ impl BeliefStore {
             let derived_conf = (min_conf * r.confidence_factor.clamp(0, 1000) / 1000).clamp(0, 1000);
             match self.position(r.output) {
                 Ok(i) => {
-                    let (row, side) = (&mut self.rows[i], &mut self.sides[i]);
-                    match side.sources.binary_search(&r.provenance) {
+                    match self.sides[i].sources.binary_search(&r.provenance) {
                         // Already inferred from this rule: do not inflate confidence cyclically.
                         Ok(_) => {}
-                        Err(at) if row.value == r.output_value => {
-                            side.sources.insert(at, r.provenance);
+                        Err(at) if self.rows[i].value == r.output_value => {
+                            Arc::make_mut(&mut self.sides)[i].sources.insert(at, r.provenance);
+                            let row = &mut Arc::make_mut(&mut self.rows)[i];
                             row.confidence = row.confidence.max(derived_conf);
                             row.updated_tick = tick;
                             row.placed = false;
