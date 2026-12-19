@@ -22,7 +22,7 @@ use crate::vocabulary::{assignment_event, event, negotiation, place, world};
 use crate::world_provider::{command, WorldProvider, WorldSnapshot};
 use nexus::message::{req, req_int, req_str};
 use nexus::provider::{event_readable, PUBLIC_POLICY, WITNESSED};
-use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Shared, SharedMap, Status, Tick, Value};
+use nexus::{json, ErrorCode, HandoffRequest, Lease, NexusError, Result, Shared, Status, Tick, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -652,26 +652,26 @@ struct CycleState {
     plans: Subjects<ActivePlan>,
     plan_input_revisions: Subjects<InputRevision>,
     goal_choices: Subjects<Vec<UtilityBreakdown>>,
-    intent_basis: SharedMap<String, Value>,
+    intent_basis: Subjects<Value>,
     intent_basis_order: VecDeque<String>,
-    intent_steps: SharedMap<String, String>,
-    failure_cooldowns: SharedMap<(String, String), Tick>,
-    action_retry_counts: SharedMap<(String, String), u32>,
-    goal_retry_state: SharedMap<(String, String), (u32, Tick)>,
+    intent_steps: Subjects<String>,
+    failure_cooldowns: crate::journal::Retries<Tick>,
+    action_retry_counts: crate::journal::Retries<u32>,
+    goal_retry_state: crate::journal::Retries<(u32, Tick)>,
     fidelity: FidelityManager,
     fidelity_released: BTreeSet<String>,
     intents: IntentJournal,
     observation_proposals: Vec<ActionIntent>,
     cancel_requests: BTreeMap<String, String>,
-    applied_outcomes: SharedMap<String, Option<String>>,
-    outcome_consumed_resources: SharedMap<String, BTreeMap<String, i64>>,
+    applied_outcomes: Subjects<Option<String>>,
+    outcome_consumed_resources: Subjects<BTreeMap<String, i64>>,
     handed_over: BTreeSet<String>,
-    journal_closed: SharedMap<String, (Tick, String)>,
+    journal_closed: Subjects<(Tick, String)>,
     observation_queue: VecDeque<Shared<Observation>>,
     deferred_events: VecDeque<DeferredEvent>,
     deferred_observations: VecDeque<Shared<Observation>>,
     host_inbox: VecDeque<Observation>,
-    scheduled_events: SharedMap<(Tick, i64, u64), ScheduledEvent>,
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
     executed_scheduled: Vec<ScheduledEvent>,
     event_log: EventLog,
@@ -687,12 +687,12 @@ struct CycleState {
     adaptation: AdaptationEngine,
     contract_families: BTreeSet<String>,
     offered: Vec<nexus::Intent>,
-    offered_ids: SharedMap<String, (String, Option<String>)>,
+    offered_ids: Subjects<(String, Option<String>)>,
     belief_offers: BTreeMap<String, Vec<(String, Value)>>,
     belief_offer_ids: BTreeSet<String>,
-    belief_receipts: SharedMap<String, nexus::Receipt>,
+    belief_receipts: Subjects<nexus::Receipt>,
     belief_receipt_order: VecDeque<String>,
-    goal_receipts: SharedMap<String, nexus::Receipt>,
+    goal_receipts: Subjects<nexus::Receipt>,
     goal_receipt_order: VecDeque<String>,
     resync_count: u64,
     backpressure_rejections: u64,
@@ -703,7 +703,7 @@ struct CycleState {
     agent_goal_temporal_constraints: BTreeMap<(String, String), crate::motivation::TemporalConstraint>,
     resource_capacities: BTreeMap<String, usize>,
     scope_capacities: BTreeMap<String, usize>,
-    active_reservations: SharedMap<String, HeldReservation>,
+    active_reservations: Subjects<HeldReservation>,
     next_reservation_seq: u64,
     negotiations: crate::agency::NegotiationLedger,
     rest: crate::rest::Rest,
@@ -961,12 +961,12 @@ pub struct AnimusKernel {
     /// Why each recent intent was issued: its goal with the utility terms, and every belief its target and
     /// preconditions rested on, cited with evidence (spec 19). Bounded by `MAX_INTENT_BASIS`; saved in the snapshot
     /// (`/intent_basis`) and left out of the state hash ([`UNHASHED`]).
-    pub intent_basis: SharedMap<String, Value>,
+    pub intent_basis: Subjects<Value>,
     intent_basis_order: VecDeque<String>,
     /// The grounded plan step each outstanding intent carries out, until its outcome is applied.
-    intent_steps: SharedMap<String, String>,
+    intent_steps: Subjects<String>,
     /// (agent, grounded step) -> the first tick the agent may choose that step again after it failed.
-    pub failure_cooldowns: SharedMap<(String, String), Tick>,
+    pub failure_cooldowns: crate::journal::Retries<Tick>,
     /// Per-action overrides of `KernelConfig::failure_cooldown_ticks` (action id -> ticks).
     pub action_failure_cooldowns: BTreeMap<String, Tick>,
     /// Separate goal completion predicates (goal id -> fact map; spec §9.2, tw 408).
@@ -978,9 +978,9 @@ pub struct AnimusKernel {
     /// Bounded action retry policies (action id -> policy; spec §10.1, tw 407).
     pub action_retry_policies: BTreeMap<String, RetryPolicy>,
     /// Consecutive failure counts per `(agent_id, grounded_step)` for action retry limits (tw 407).
-    action_retry_counts: SharedMap<(String, String), u32>,
+    action_retry_counts: crate::journal::Retries<u32>,
     /// Goal retry state `(attempts, cooldown_until_tick)` per `(agent_id, goal_id)` (tw 408).
-    goal_retry_state: SharedMap<(String, String), (u32, Tick)>,
+    goal_retry_state: crate::journal::Retries<(u32, Tick)>,
     pub fidelity: FidelityManager,
     /// Durable operation journal: intent_id -> ActionIntent (spec 11, 17).
     pub intents: IntentJournal,
@@ -992,15 +992,15 @@ pub struct AnimusKernel {
     pub cancel_requests: BTreeMap<String, String>,
     /// Deduplication map of applied terminal outcome IDs to their canonical payload hashes (`None` only for legacy
     /// snapshots written before hashes were persisted; V-009, NEXUS §9, I-12; BA-CAR-002 INT-02.T2).
-    applied_outcomes: SharedMap<String, Option<String>>,
+    applied_outcomes: Subjects<Option<String>>,
     /// Authoritative consumed resources reported on terminal intent outcomes (spec §11.2, tw 409), keyed by intent_id.
-    outcome_consumed_resources: SharedMap<String, BTreeMap<String, i64>>,
+    outcome_consumed_resources: Subjects<BTreeMap<String, i64>>,
     /// The open intents a hand-over moved to a new lease (`hand_off`), until the journal lets them go: an outcome for
     /// one must name the executor that reports it and its epoch (`apply_outcome_from`), since one that names nobody
     /// may be the fenced executor's (spec 12.2: "Reject stale executor commands with an old epoch"; I-14). Saved in
     /// the snapshot (`/handed_over`).
     handed_over: BTreeSet<String>,
-    journal_closed: SharedMap<String, (Tick, String)>,
+    journal_closed: Subjects<(Tick, String)>,
     /// Bounded observation inbox for backpressure testing (V-021).
     observation_queue: VecDeque<Shared<Observation>>,
     /// Committed world events the kernel read and did not perceive, because the observation queue had no room for
@@ -1018,7 +1018,7 @@ pub struct AnimusKernel {
     /// accepted (spec 15: "Do not discard committed outcomes"; BA-CAR-001 AN-08.T2), so these go back into the lane.
     host_offered_in_tx: Vec<Observation>,
     /// Priority-ordered scheduled events with cancellation tokens (spec 13).
-    scheduled_events: SharedMap<(Tick, i64, u64), ScheduledEvent>,
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
     pub executed_scheduled: Vec<ScheduledEvent>,
     /// The decision journal (spec 19; `nexus::journal::DECISION`): the bounded structured events the kernel serves
@@ -1064,13 +1064,13 @@ pub struct AnimusKernel {
     /// or confirmed a belief): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Saved
     /// (snapshot schema 3): a put already answered is not made again after a restore (spec 17: the durable operation
     /// journal; BA-CAR-001 AN-11: "idempotency records").
-    pub belief_receipts: SharedMap<String, nexus::Receipt>,
+    pub belief_receipts: Subjects<nexus::Receipt>,
     /// The ids of `belief_receipts`, oldest first: the order the bound drops them in. Saved with them.
     pub belief_receipt_order: VecDeque<String>,
     /// Goal updates the kernel itself put to the world for an actor (a goal it selected for the actor, or one the
     /// actor left): command id -> the world's answer (NEXUS §9). Bounded, oldest dropped first. Saved, as
     /// `belief_receipts` are.
-    pub goal_receipts: SharedMap<String, nexus::Receipt>,
+    pub goal_receipts: Subjects<nexus::Receipt>,
     /// The ids of `goal_receipts`, oldest first. Saved with them.
     pub goal_receipt_order: VecDeque<String>,
     /// In the composition profile (no world of the kernel's own) the state families the world the composition
@@ -1081,7 +1081,7 @@ pub struct AnimusKernel {
     /// each was (the actor, and the goal for a goal put), so the world's receipt can be logged when the
     /// composition hands it back.
     offered: Vec<nexus::Intent>,
-    offered_ids: SharedMap<String, (String, Option<String>)>,
+    offered_ids: Subjects<(String, Option<String>)>,
     /// The beliefs each actor has put so far in this step (NEXUS 16: several of one holder go as one command at
     /// the end of the step), with each one's id: agent -> [(id, parameters)]. Cleared when flushed.
     belief_offers: BTreeMap<String, Vec<(String, Value)>>,
@@ -1102,7 +1102,7 @@ pub struct AnimusKernel {
     /// Execution conflict-scope concurrency capacities (`conflict_scope -> max concurrent active activities`, AN-06.T3).
     pub scope_capacities: BTreeMap<String, usize>,
     /// The reservations held for open intents and proposals, by reservation id.
-    pub active_reservations: SharedMap<String, HeldReservation>,
+    pub active_reservations: Subjects<HeldReservation>,
     /// The number the next reservation id takes (`<instance>/res.<n>`); ids are never reused (spec 7.2).
     pub next_reservation_seq: u64,
     /// Persistent counterparty negotiation ledger (AN-07).
@@ -1125,6 +1125,21 @@ impl AnimusKernel {
         self.plans = Subjects::from_pairs(labels.clone(), self.plans.iter().map(|(id, p)| (id.clone(), p.clone())));
         self.plan_input_revisions = Subjects::from_pairs(labels.clone(), self.plan_input_revisions.iter().map(|(id, r)| (id.clone(), r.clone())));
         self.goal_choices = Subjects::from_pairs(labels.clone(), self.goal_choices.iter().map(|(id, c)| (id.clone(), c.clone())));
+        let mut intents = IntentJournal::in_space(labels.clone());
+        for (id, intent) in self.intents.iter() { intents.insert(id.clone(), intent.clone()); }
+        self.intents = intents;
+        self.failure_cooldowns.rebind(labels.clone());
+        self.action_retry_counts.rebind(labels.clone());
+        self.goal_retry_state.rebind(labels.clone());
+        self.intent_basis = Subjects::from_pairs(labels.clone(), self.intent_basis.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.intent_steps = Subjects::from_pairs(labels.clone(), self.intent_steps.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.applied_outcomes = Subjects::from_pairs(labels.clone(), self.applied_outcomes.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.outcome_consumed_resources = Subjects::from_pairs(labels.clone(), self.outcome_consumed_resources.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.journal_closed = Subjects::from_pairs(labels.clone(), self.journal_closed.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.offered_ids = Subjects::from_pairs(labels.clone(), self.offered_ids.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.belief_receipts = Subjects::from_pairs(labels.clone(), self.belief_receipts.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.goal_receipts = Subjects::from_pairs(labels.clone(), self.goal_receipts.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.active_reservations = Subjects::from_pairs(labels.clone(), self.active_reservations.iter().map(|(id, row)| (id.clone(), row.clone())));
         self.no_beliefs = BeliefStore::in_space(labels.clone(), types.clone(), 1);
         self.labels = labels;
         self.fact_types = types;
@@ -1166,7 +1181,7 @@ impl AnimusKernel {
             pending_revisions: BTreeMap::new(),
             contract_families: BTreeSet::new(),
             offered: Vec::new(),
-            offered_ids: SharedMap::new(),
+            offered_ids: Subjects::new(labels.clone()),
             belief_offers: BTreeMap::new(),
             belief_offer_ids: BTreeSet::new(),
             decision_point: None,
@@ -1196,31 +1211,31 @@ impl AnimusKernel {
             reference: ReferenceProvider,
             decision_records: Vec::new(),
             goal_choices: Subjects::new(labels.clone()),
-            intent_basis: SharedMap::new(),
+            intent_basis: Subjects::new(labels.clone()),
             intent_basis_order: VecDeque::new(),
-            intent_steps: SharedMap::new(),
-            failure_cooldowns: SharedMap::new(),
+            intent_steps: Subjects::new(labels.clone()),
+            failure_cooldowns: crate::journal::Retries::new(labels.clone()),
             action_failure_cooldowns: BTreeMap::new(),
             goal_completion_predicates: BTreeMap::new(),
             goal_retry_policies: BTreeMap::new(),
             action_executors: BTreeMap::new(),
             action_retry_policies: BTreeMap::new(),
-            action_retry_counts: SharedMap::new(),
-            goal_retry_state: SharedMap::new(),
+            action_retry_counts: crate::journal::Retries::new(labels.clone()),
+            goal_retry_state: crate::journal::Retries::new(labels.clone()),
             fidelity: FidelityManager::new(min_res),
-            intents: IntentJournal::new(),
+            intents: IntentJournal::in_space(labels.clone()),
             observation_proposals: Vec::new(),
             cancel_requests: BTreeMap::new(),
-            applied_outcomes: SharedMap::new(),
-            outcome_consumed_resources: SharedMap::new(),
+            applied_outcomes: Subjects::new(labels.clone()),
+            outcome_consumed_resources: Subjects::new(labels.clone()),
             handed_over: BTreeSet::new(),
-            journal_closed: SharedMap::new(),
+            journal_closed: Subjects::new(labels.clone()),
             observation_queue: VecDeque::new(),
             deferred_events: VecDeque::new(),
             deferred_observations: VecDeque::new(),
             host_inbox: VecDeque::new(),
             host_offered_in_tx: Vec::new(),
-            scheduled_events: SharedMap::new(),
+            scheduled_events: BTreeMap::new(),
             cancelled_tokens: BTreeSet::new(),
             executed_scheduled: Vec::new(),
             event_log: EventLog::default(),
@@ -1243,9 +1258,9 @@ impl AnimusKernel {
             provisional_tx: BTreeMap::new(),
             provisional_backup: None,
             nexus_receipts: BTreeMap::new(),
-            belief_receipts: SharedMap::new(),
+            belief_receipts: Subjects::new(labels.clone()),
             belief_receipt_order: VecDeque::new(),
-            goal_receipts: SharedMap::new(),
+            goal_receipts: Subjects::new(labels.clone()),
             goal_receipt_order: VecDeque::new(),
             decision_work_spent: 0,
             resync_count: 0,
@@ -1257,7 +1272,7 @@ impl AnimusKernel {
             agent_goal_temporal_constraints: BTreeMap::new(),
             resource_capacities: BTreeMap::new(),
             scope_capacities: BTreeMap::new(),
-            active_reservations: SharedMap::new(),
+            active_reservations: Subjects::new(labels.clone()),
             next_reservation_seq: 1,
             negotiations: crate::agency::NegotiationLedger::default(),
         }
@@ -2717,9 +2732,9 @@ impl AnimusKernel {
             if needs_plan && !actions.is_empty() {
                 let cooling: BTreeSet<String> = self
                     .failure_cooldowns
-                    .iter()
-                    .filter(|((ag, _), until)| ag == &cid && **until > now)
-                    .map(|((_, s), _)| s.clone())
+                    .of(&cid)
+                    .filter(|(_, until)| **until > now)
+                    .map(|(s, _)| s.clone())
                     .collect();
                 // The plan stage, by the collective's profile's provider or the kernel's own search; another provider's
                 // plan is checked as an actor's is (A6.3) before it becomes the shared plan.
@@ -3731,7 +3746,7 @@ impl AnimusKernel {
         }
         let old: Vec<String> = self.journal_closed.iter().filter(|(_, (closed, _))| closed.saturating_add(keep.max(0)) < now).map(|(id, _)| id.clone()).collect();
         for id in old {
-            let Some((_, outcome_id)) = self.journal_closed.take(&id) else { continue };
+            let Some((_, outcome_id)) = self.journal_closed.remove(&id) else { continue };
             if self.intents.get(&id).map_or(false, |i| !i.status.is_terminal()) {
                 continue;
             }
@@ -4708,7 +4723,7 @@ impl AnimusKernel {
     /// Records the world's answer to a put the kernel made through the composition, by the put's id.
     fn remember_offer_receipt(&mut self, receipt: nexus::Receipt) {
         let id = receipt.operation_id.clone();
-        let Some((agent, goal)) = self.offered_ids.take(&id) else { return };
+        let Some((agent, goal)) = self.offered_ids.remove(&id) else { return };
         if id.contains(":belief:") || id.contains(":beliefs:") {
             // The world did not take the put: what was put with it is the actor's alone again. Which of the actor's
             // beliefs that was is not kept, so all of them are, and each is put again by its next telling.
@@ -5621,7 +5636,7 @@ impl AnimusKernel {
             .map(|(k, _)| *k)
             .collect();
         for key in due_keys {
-            if let Some(ev) = self.scheduled_events.take(&key) {
+            if let Some(ev) = self.scheduled_events.remove(&key) {
                 if !self.cancelled_tokens.remove(&ev.token) && !ev.cancelled {
                     self.record_event(&ev.target, &format!("scheduled.{}", ev.kind), &format!("sched:{}", ev.token), "DUE");
                     self.executed_scheduled.push(ev);
@@ -5937,9 +5952,9 @@ impl AnimusKernel {
                 .get(&aid)
                 .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
             if needs_plan && !actions.is_empty() {
-                let mut cooling: BTreeSet<String> = self.failure_cooldowns.range((aid.clone(), String::new())..).take_while(|((ag, _), _)| ag == &aid).filter(|(_, until)| **until > now).map(|((_, s), _)| s.clone()).collect();
+                let mut cooling: BTreeSet<String> = self.failure_cooldowns.of(&aid).filter(|(_, until)| **until > now).map(|(s, _)| s.clone()).collect();
                 // Steps whose action retry_policy max_retries is exhausted stay excluded (spec §10.1, tw 407).
-                for ((_, step), &count) in self.action_retry_counts.range((aid.clone(), String::new())..).take_while(|((ag, _), _)| ag == &aid) {
+                for (step, &count) in self.action_retry_counts.of(&aid) {
                     let action_id = crate::motivation::grounded_action(step);
                     if self.action_retry_policies.get(action_id).is_some_and(|rp| count >= rp.max_retries) {
                         cooling.insert(step.clone());
@@ -6793,7 +6808,7 @@ impl AnimusKernel {
                 self.report_to_collectives(&agent_id, &intent_parameters, outcome.status == IntentStatus::Committed, &outcome.reason_code);
             }
         }
-        let step = if outcome.status.is_terminal() { self.intent_steps.take(&outcome.intent_id) } else { None };
+        let step = if outcome.status.is_terminal() { self.intent_steps.remove(&outcome.intent_id) } else { None };
         // A failed outcome, and a refusal at admission (spec 11.2: `Validating --> Rejected`, as a receipt `rejected`
         // says it), are a failed outcome for the step (spec 10.3: replan after an invalid action; spec 13: action
         // completion is a decision event): the step cools down, so the plan is made again without it and the actor
@@ -7408,7 +7423,7 @@ fn given_back(saved: &Value, back: &Value, path: &str) -> Result<()> {
 }
 
 /// Receipts as a snapshot writes them: the order the retention bound drops them in, and each receipt by its put id.
-fn receipts_value(receipts: &SharedMap<String, nexus::Receipt>, order: &VecDeque<String>) -> Value {
+fn receipts_value(receipts: &Subjects<nexus::Receipt>, order: &VecDeque<String>) -> Value {
     Value::map([
         ("order", Value::List(order.iter().map(|id| id.as_str().into()).collect())),
         ("receipts", Value::Map(receipts.iter().map(|(id, r)| (id.into(), r.to_value())).collect())),
@@ -7416,12 +7431,12 @@ fn receipts_value(receipts: &SharedMap<String, nexus::Receipt>, order: &VecDeque
 }
 
 /// Reads receipts written by [`receipts_value`]; none when the snapshot has none (schema 2 or before).
-fn receipts_from(v: Option<&Value>) -> Result<(SharedMap<String, nexus::Receipt>, VecDeque<String>)> {
-    let Some(v) = v else { return Ok(Default::default()) };
+fn receipts_from(labels: &nexus::Labels, v: Option<&Value>) -> Result<(Subjects<nexus::Receipt>, VecDeque<String>)> {
+    let Some(v) = v else { return Ok((Subjects::new(labels.clone()), VecDeque::new())) };
     let bad = || NexusError::new(ErrorCode::InvalidSchema, "the put receipts do not read");
     let order = v.get("order").and_then(Value::as_list).ok_or_else(bad)?.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<VecDeque<_>>>()?;
-    let receipts = v.get("receipts").and_then(Value::as_map).ok_or_else(bad)?.iter().map(|(id, r)| Ok((id.to_string(), nexus::Receipt::from_value(r)?))).collect::<Result<SharedMap<_, _>>>()?;
-    Ok((receipts, order))
+    let receipts = v.get("receipts").and_then(Value::as_map).ok_or_else(bad)?.iter().map(|(id, r)| Ok((id.to_string(), nexus::Receipt::from_value(r)?))).collect::<Result<Vec<_>>>()?;
+    Ok((Subjects::from_pairs(labels.clone(), receipts), order))
 }
 
 /// An intent as a snapshot writes it (spec 11.1, 17).
@@ -7535,7 +7550,7 @@ struct Restored {
     /// The negotiation ledger (AN-07).
     negotiations: crate::agency::NegotiationLedger,
     /// What the kernel holds reserved, its capacities and its reservation counter (spec 17).
-    reservations: (SharedMap<String, HeldReservation>, BTreeMap<String, usize>, BTreeMap<String, usize>, u64),
+    reservations: (Subjects<HeldReservation>, BTreeMap<String, usize>, BTreeMap<String, usize>, u64),
     /// The temporal constraints, per goal and per agent and goal (AN-06).
     temporal: (BTreeMap<String, crate::motivation::TemporalConstraint>, BTreeMap<(String, String), crate::motivation::TemporalConstraint>),
     /// The adaptation estimates and applied keys (A8); the rules are content and stay the kernel's own.
@@ -7547,20 +7562,20 @@ struct Restored {
     intents: IntentJournal,
     /// `None` when the snapshot writes no cursors (a snapshot from before they were saved).
     provider_cursors: Option<BTreeMap<String, u64>>,
-    applied_outcomes: SharedMap<String, Option<String>>,
-    outcome_consumed_resources: SharedMap<String, BTreeMap<String, i64>>,
+    applied_outcomes: Subjects<Option<String>>,
+    outcome_consumed_resources: Subjects<BTreeMap<String, i64>>,
     handed_over: BTreeSet<String>,
-    journal_closed: SharedMap<String, (Tick, String)>,
+    journal_closed: Subjects<(Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
     plan_input_revisions: Subjects<InputRevision>,
-    failure_cooldowns: SharedMap<(String, String), Tick>,
-    action_retry_counts: SharedMap<(String, String), u32>,
-    goal_retry_state: SharedMap<(String, String), (u32, Tick)>,
-    intent_steps: SharedMap<String, String>,
-    intent_basis: SharedMap<String, Value>,
+    failure_cooldowns: crate::journal::Retries<Tick>,
+    action_retry_counts: crate::journal::Retries<u32>,
+    goal_retry_state: crate::journal::Retries<(u32, Tick)>,
+    intent_steps: Subjects<String>,
+    intent_basis: Subjects<Value>,
     intent_basis_order: VecDeque<String>,
     next_intent_seq: u64,
-    scheduled_events: SharedMap<(Tick, i64, u64), ScheduledEvent>,
+    scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
     cancelled_tokens: BTreeSet<u64>,
     next_sched_token: u64,
     next_activity_seq: u64,
@@ -7580,8 +7595,8 @@ struct Restored {
     /// The accepted result ledger (A12).
     decision_records: Vec<DecisionRecord>,
     /// The receipts of the belief puts and the goal puts, each with the order the bound drops them in.
-    belief_receipts: (SharedMap<String, nexus::Receipt>, VecDeque<String>),
-    goal_receipts: (SharedMap<String, nexus::Receipt>, VecDeque<String>),
+    belief_receipts: (Subjects<nexus::Receipt>, VecDeque<String>),
+    goal_receipts: (Subjects<nexus::Receipt>, VecDeque<String>),
     /// What each actor's last goal evaluation weighed.
     goal_choices: Subjects<Vec<UtilityBreakdown>>,
 }
@@ -7592,10 +7607,9 @@ impl Restored {
         let st = req(body, "state")?;
         let tick = req_int(st, "tick")?;
         // Additions to schema 1; a snapshot without them restores them empty.
-        let journal_closed = list_of(body, "journal_closed")
+        let journal_closed = Subjects::from_pairs(labels.clone(), list_of(body, "journal_closed")
             .iter()
-            .filter_map(|c| Some((c.get("intent")?.as_str()?.to_string(), (c.get("tick")?.as_int()?, c.get("outcome")?.as_str()?.to_string()))))
-            .collect();
+            .filter_map(|c| Some((c.get("intent")?.as_str()?.to_string(), (c.get("tick")?.as_int()?, c.get("outcome")?.as_str()?.to_string())))));
         let provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.into(), t))).collect()).unwrap_or_default();
         let mut plan_input_revisions = Subjects::new(labels.clone());
         if let Some(pir) = body.get("plan_input_revisions") {
@@ -7608,7 +7622,7 @@ impl Restored {
                 plan_input_revisions.insert(agent.to_string(), InputRevision::from(rev.to_string()));
             }
         }
-        let mut action_retry_counts = SharedMap::new();
+        let mut action_retry_counts = crate::journal::Retries::new(labels.clone());
         if let Some(arc) = body.get("action_retry_counts") {
             let list = arc.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "action_retry_counts must be a list"))?;
             for entry in list {
@@ -7619,7 +7633,7 @@ impl Restored {
                 action_retry_counts.insert((agent, step), count);
             }
         }
-        let mut goal_retry_state = SharedMap::new();
+        let mut goal_retry_state = crate::journal::Retries::new(labels.clone());
         if let Some(grs) = body.get("goal_retry_state") {
             let list = grs.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "goal_retry_state must be a list"))?;
             for entry in list {
@@ -7631,12 +7645,13 @@ impl Restored {
                 goal_retry_state.insert((agent, goal), (attempts, until));
             }
         }
-        let failure_cooldowns = list_of(body, "failure_cooldowns")
+        let mut failure_cooldowns = crate::journal::Retries::new(labels.clone());
+        for (key, until) in list_of(body, "failure_cooldowns")
             .iter()
             .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
-            .collect();
-        let intent_steps = body.get("intent_steps").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.into(), s.to_string()))).collect()).unwrap_or_default();
-        let mut intent_basis = SharedMap::new();
+        { failure_cooldowns.insert(key, until); }
+        let intent_steps = Subjects::from_pairs(labels.clone(), body.get("intent_steps").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.into(), s.to_string()))).collect::<Vec<_>>()).unwrap_or_default());
+        let mut intent_basis = Subjects::new(labels.clone());
         let mut intent_basis_order = VecDeque::new();
         for b in list_of(body, "intent_basis") {
             if let (Some(id), Some(basis)) = (b.get("intent").and_then(Value::as_str), b.get("basis")) {
@@ -7647,7 +7662,7 @@ impl Restored {
         let mut next_intent_seq = req_int(body, "next_intent_seq")? as u64;
         // What the update cycle had pending (spec 17; V-015): the queue, the observations perceived and not yet
         // delivered, the carried work, and the counters. A snapshot from before holds none.
-        let mut scheduled_events = SharedMap::new();
+        let mut scheduled_events = BTreeMap::new();
         for ev in list_of(body, "scheduled_events") {
             let token = ev.get("token").and_then(Value::as_int).unwrap_or(0) as u64;
             let due_tick = ev.get("due_tick").and_then(Value::as_int).unwrap_or(0) as Tick;
@@ -7682,10 +7697,9 @@ impl Restored {
         let deferred_observations: VecDeque<Shared<Observation>> = list_of(body, "deferred_observations").iter().filter_map(Observation::from_value).map(Shared::new).collect();
         let host_inbox: VecDeque<Observation> = list_of(body, "host_inbox").iter().filter_map(Observation::from_value).collect();
         let host_offered_in_tx: Vec<Observation> = body.get("provisional_before").map(|p| list_of(p, "offered").iter().filter_map(Observation::from_value).collect()).unwrap_or_default();
-        let mut applied_outcomes: SharedMap<String, Option<String>> = list_of(body, "applied_outcomes")
+        let mut applied_outcomes: Subjects<Option<String>> = Subjects::from_pairs(labels.clone(), list_of(body, "applied_outcomes")
             .iter()
-            .filter_map(|x| x.as_str().map(|s| (s.to_string(), None)))
-            .collect();
+            .filter_map(|x| x.as_str().map(|s| (s.to_string(), None))));
         if let Some(hashes) = body.get("applied_outcome_hashes") {
             let map = hashes
                 .as_map()
@@ -7701,7 +7715,7 @@ impl Restored {
                 *slot = Some(hash.to_string());
             }
         }
-        let mut outcome_consumed_resources = SharedMap::new();
+        let mut outcome_consumed_resources = Subjects::new(labels.clone());
         if let Some(cr_map) = body.get("outcome_consumed_resources") {
             let map = cr_map
                 .as_map()
@@ -7833,8 +7847,7 @@ impl Restored {
             .map(crate::agency::NegotiationLedger::from_value)
             .unwrap_or_default();
         let reserved = st.get("reservations").unwrap_or(&Value::Null);
-        let held: SharedMap<String, HeldReservation> =
-            reserved.get("held").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(HeldReservation::from_value).map(|h| (h.reservation.reservation_id.clone(), h)).collect();
+        let held: Subjects<HeldReservation> = Subjects::from_pairs(labels.clone(), reserved.get("held").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(HeldReservation::from_value).map(|h| (h.reservation.reservation_id.clone(), h)));
         let capacities = |key: &str| -> BTreeMap<String, usize> {
             reserved.get(key).and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, n)| n.as_int().map(|n| (k.into(), n.max(0) as usize))).collect()).unwrap_or_default()
         };
@@ -7876,7 +7889,7 @@ impl Restored {
             None => None,
             Some(p) => Some((req_str(p, "tx")?, req(p, "body")?.clone())),
         };
-        let mut intents = IntentJournal::new();
+        let mut intents = IntentJournal::in_space(labels.clone());
         if let Some(intents_map) = st.get("intents").and_then(Value::as_map) {
             for (id, iv) in intents_map {
                 intents.insert(id.to_string(), intent_from_value(id, iv)?);
@@ -7931,8 +7944,8 @@ impl Restored {
         };
         let decision_records = list_of(body, "decision_records").iter().map(DecisionRecord::from_value).collect::<Result<Vec<_>>>()?;
         let puts = body.get("put_receipts");
-        let belief_receipts = receipts_from(puts.and_then(|p| p.get("beliefs")))?;
-        let goal_receipts = receipts_from(puts.and_then(|p| p.get("goals")))?;
+        let belief_receipts = receipts_from(labels, puts.and_then(|p| p.get("beliefs")))?;
+        let goal_receipts = receipts_from(labels, puts.and_then(|p| p.get("goals")))?;
         let mut goal_choices = Subjects::new(labels.clone());
         for (agent, choices) in body.get("goal_choices").and_then(Value::as_map).into_iter().flatten() {
             let list = choices.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{agent}'s goal choices are a list")))?;

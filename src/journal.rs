@@ -4,94 +4,157 @@
 use crate::kernel::KernelEvent;
 use crate::types::ActionIntent;
 use crate::vocabulary::event;
-use nexus::{Shared, SharedMap};
+use nexus::{Shared, Labels, Label};
+use crate::subjects::Subjects;
 use std::collections::VecDeque;
 use std::ops::Deref;
 
-/// Every intent by its id, as a map of them reads, kept so that asking for the open ones costs what is open and not
-/// what was ever issued: the journal keeps closed intents until a retention rule removes them (spec 18), and a tick
-/// asks for the open ones for every agent.
-#[derive(Clone, Debug, Default)]
+/// Sparse retry columns. Each actor has just the steps or goals for which it
+/// incurred a delay. The names beside the labels are for canonical export.
+#[derive(Clone, Debug)]
+pub struct Retries<T>(Subjects<Vec<(Label, String, T)>>);
+
+impl<T: Clone> Retries<T> {
+    pub fn new(labels: Labels) -> Self { Self(Subjects::new(labels)) }
+
+    pub fn insert(&mut self, (actor, step): (String, String), value: T) {
+        let key = self.0.labels().intern(&step);
+        let row = self.0.get_or_insert_with(actor, Vec::new);
+        match row.binary_search_by(|x| x.1.cmp(&step)) {
+            Ok(i) => row[i].2 = value,
+            Err(i) => row.insert(i, (key, step, value)),
+        }
+    }
+
+    pub fn get(&self, (actor, step): &(String, String)) -> Option<&T> {
+        let row = self.0.get(actor)?;
+        let key = self.0.labels().find(step)?;
+        row.iter().find(|x| x.0 == key).map(|x| &x.2)
+    }
+
+    pub fn remove(&mut self, (actor, step): &(String, String)) {
+        let Some(key) = self.0.labels().find(step) else { return };
+        let Some(row) = self.0.get_mut(actor) else { return };
+        row.retain(|x| x.0 != key);
+        if row.is_empty() { self.0.remove(actor); }
+    }
+
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    pub fn of(&self, actor: &str) -> impl Iterator<Item=(&String, &T)> {
+        self.0.get(actor).into_iter().flatten().map(|(_, s, v)| (s,v))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item=((&String, &String), &T)> {
+        self.0.iter().flat_map(|(a, row)| row.iter().map(move |(_,s,v)| ((a,s),v)))
+    }
+
+    pub fn rebind(&mut self, labels: Labels) {
+        let mut new = Self::new(labels);
+        for ((actor, step), value) in self.iter() {
+            new.insert((actor.clone(),step.clone()),value.clone());
+        }
+        *self = new;
+    }
+}
+
+impl<T: Clone + PartialEq> PartialEq for Retries<T> {
+    fn eq(&self, other: &Self) -> bool { self.iter().eq(other.iter()) }
+}
+impl<T: Clone + Eq> Eq for Retries<T> {}
+
+/// Intent rows and a compact adjacency list per actor. A mutable borrow
+/// can change terminal status. Reconcile its one pending edge on next write.
+#[derive(Clone, Debug)]
 pub struct IntentJournal {
-    all: SharedMap<String, ActionIntent>,
-    /// `(agent, intent)` of every open intent but `written`.
-    open: SharedMap<(String, String), ()>,
-    /// The intent last given out to be written, whose status is read where it is asked for.
-    written: Option<(String, String)>,
+    all: Subjects<ActionIntent>,
+    open: Subjects<Vec<Label>>,
+    written: Option<Label>,
+    count: usize,
+}
+
+impl Default for IntentJournal {
+    fn default() -> Self { Self::in_space(Labels::default()) }
 }
 
 impl Deref for IntentJournal {
-    type Target = SharedMap<String, ActionIntent>;
-    fn deref(&self) -> &Self::Target {
-        &self.all
-    }
+    type Target = Subjects<ActionIntent>;
+    fn deref(&self) -> &Self::Target { &self.all }
 }
 
 impl IntentJournal {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> Self { Self::default() }
+
+    pub fn in_space(labels: Labels) -> Self {
+        Self { all: Subjects::new(labels.clone()), open: Subjects::new(labels), written: None, count: 0 }
+    }
+
+    fn link(&mut self, key: Label) {
+        let Some(intent) = self.all.at(key).filter(|i| !i.status.is_terminal()) else { return };
+        self.open.get_or_insert_with(intent.agent_id.clone(), Vec::new).push(key);
+        self.count += 1;
+    }
+
+    fn unlink(&mut self, key: Label) {
+        let Some(intent) = self.all.at(key) else { return };
+        if let Some(row) = self.open.get_mut(&intent.agent_id) {
+            if let Some(i) = row.iter().position(|k| *k == key) {
+                row.swap_remove(i);
+                self.count -= 1;
+            }
+            if row.is_empty() { self.open.remove(&intent.agent_id); }
+        }
     }
 
     pub fn insert(&mut self, id: String, intent: ActionIntent) {
-        self.remove(&id);
-        if !intent.status.is_terminal() {
-            self.open.insert((intent.agent_id.clone(), id.clone()), ());
-        }
-        self.all.insert(id, intent);
+        self.settle();
+        let key = self.all.labels().intern(&id);
+        if self.all.has(key) { self.unlink(key); }
+        self.all.put(key, &id, intent);
+        self.link(key);
     }
 
-    /// The intent, writable.
     pub fn get_mut(&mut self, id: &str) -> Option<&mut ActionIntent> {
-        let key = (self.all.get(id)?.agent_id.clone(), id.to_string());
-        self.settle();
-        self.open.remove(&key);
-        self.written = Some(key);
-        self.all.get_mut(id)
+        let key = self.all.label_of(id)?;
+        if self.written != Some(key) {
+            self.settle();
+            self.unlink(key);
+            self.written = Some(key);
+        }
+        self.all.at_mut(key)
     }
 
     pub fn remove(&mut self, id: &str) {
         self.settle();
-        if let Some(intent) = self.all.remove(id) {
-            self.open.remove(&(intent.agent_id.clone(), id.to_string()));
+        if let Some(key) = self.all.label_of(id) {
+            self.unlink(key);
+            self.all.take_at(key);
         }
     }
 
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
+    pub fn clear(&mut self) { *self = Self::in_space(self.all.labels().clone()); }
 
-    /// The open intents, in intent-id order.
     pub fn open(&self) -> Vec<&ActionIntent> {
-        let mut open: Vec<(&String, &ActionIntent)> = self.open.keys().chain(self.written_open()).filter_map(|(_, id)| Some((id, self.all.get(id)?))).collect();
-        open.sort_by_key(|(id, _)| *id);
-        open.into_iter().map(|(_, intent)| intent).collect()
+        let mut open: Vec<_> = self.open.values().flatten().filter_map(|k| self.all.at(*k)).chain(self.written_open()).collect();
+        open.sort_by_key(|i| &i.intent_id);
+        open
     }
 
-    /// How many intents are open.
-    pub fn open_len(&self) -> usize {
-        self.open.len() + self.written_open().into_iter().count()
-    }
+    pub fn open_len(&self) -> usize { self.count + usize::from(self.written_open().is_some()) }
 
-    /// The open intents of one agent, in intent-id order.
     pub fn open_of(&self, agent_id: &str) -> Vec<&ActionIntent> {
-        let mut ids: Vec<&String> = self.open.range((agent_id.to_string(), String::new())..).take_while(|((agent, _), _)| agent == agent_id).map(|((_, id), _)| id).collect();
-        if let Some((_, id)) = self.written_open().filter(|(agent, _)| agent == agent_id) {
-            ids.insert(ids.partition_point(|other| *other < id), id);
-        }
-        ids.into_iter().filter_map(|id| self.all.get(id)).collect()
+        let mut open: Vec<_> = self.open.get(agent_id).into_iter().flatten().filter_map(|k| self.all.at(*k))
+            .chain(self.written_open().filter(|i| i.agent_id == agent_id)).collect();
+        open.sort_by_key(|i| &i.intent_id);
+        open
     }
 
-    /// The intent last written, when it is open as it stands.
-    fn written_open(&self) -> Option<&(String, String)> {
-        self.written.as_ref().filter(|(_, id)| self.all.get(id).is_some_and(|i| !i.status.is_terminal()))
+    fn written_open(&self) -> Option<&ActionIntent> {
+        self.all.at(self.written?).filter(|i| !i.status.is_terminal())
     }
 
-    /// Puts the intent last written back among the open ones, when it is open.
     fn settle(&mut self) {
-        if let Some(key) = self.written_open().cloned() {
-            self.open.insert(key, ());
-        }
-        self.written = None;
+        if let Some(key) = self.written.take() { self.link(key); }
     }
 }
 
@@ -119,7 +182,8 @@ impl Eq for IntentJournal {}
 pub struct EventLog {
     events: VecDeque<Shared<KernelEvent>>,
     /// Entity, event type and correlation id of each goal and plan event, and how many events had been kept with it.
-    latest: SharedMap<(String, String, String), u64>,
+    latest: nexus::KeyMap<(Label, Label, Label), u64>,
+    labels: Labels,
     kept: u64,
 }
 
@@ -127,13 +191,22 @@ impl EventLog {
     pub fn push(&mut self, event: KernelEvent) {
         self.kept += 1;
         if matches!(event.event_type.as_str(), event::GOAL_SELECTED | event::PLAN_GENERATED) {
-            self.latest.insert((event.entity.clone(), event.event_type.clone(), event.correlation_id.clone()), self.kept);
+            let key = self.labels.write(|s| (s.intern(&event.entity), s.intern(&event.event_type), s.intern(&event.correlation_id)));
+            self.latest.insert(key, self.kept);
         }
         self.events.push_back(event.into());
     }
 
     pub fn pop_front(&mut self) {
-        self.events.pop_front();
+        if let Some(e) = self.events.pop_front() {
+            if matches!(e.event_type.as_str(), event::GOAL_SELECTED | event::PLAN_GENERATED) {
+                let space = self.labels.read();
+                let key = (space.find(&e.entity).unwrap(), space.find(&e.event_type).unwrap(), space.find(&e.correlation_id).unwrap());
+                if self.latest.get(&key) == Some(&(self.kept - self.events.len() as u64)) {
+                    self.latest.remove(&key);
+                }
+            }
+        }
     }
 
     pub fn clear(&mut self) {
@@ -147,7 +220,8 @@ impl EventLog {
 
     /// Which of the kept events is the latest goal or plan event of `entity` that answers `correlation_id`.
     pub fn latest(&self, entity: &str, event_type: &str, correlation_id: &str) -> Option<usize> {
-        let at = *self.latest.get(&(entity.to_string(), event_type.to_string(), correlation_id.to_string()))?;
+        let space = self.labels.read();
+        let at = *self.latest.get(&(space.find(entity)?, space.find(event_type)?, space.find(correlation_id)?))?;
         let gone = self.kept - self.events.len() as u64;
         (at > gone).then(|| (at - gone - 1) as usize)
     }
