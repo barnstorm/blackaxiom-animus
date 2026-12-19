@@ -1,6 +1,7 @@
 [package]
 name = "blackaxiom-animus"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "ANIMUS: persistent autonomous agent kernel (beliefs, motivations, planning, reliable execution, variable fidelity, and C ABI)"
 
