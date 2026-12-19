@@ -301,7 +301,7 @@ impl AnimusKernel {
     }
 }
 
-use crate::kernel::AnimusKernel;
+use crate::kernel::{AnimusKernel, Embodied};
 
 /// How beliefs fade, as a table (spec 8): what [`BeliefDecayRule::select`] answers, found by key. The most specific
 /// rule governs: archetype and predicate, then predicate alone, then archetype alone, then every belief. Of two
@@ -345,24 +345,40 @@ impl DecayTable {
     }
 }
 
-/// The queue of due decisions (spec 13: "a queue of due work"): each active actor under the tick its next decision
-/// is due at. The tick reads who is due from the front of it, and does not look at an actor whose tick has not come.
+/// What the kernel keeps about its actors beside their rows, so that a tick finds the actors it concerns by a key
+/// and never by looking at every actor:
+///
+/// - the queue of due decisions (spec 13: "a queue of due work"): each active actor under the tick its next decision
+///   is due at. The tick reads who is due from the front of it;
+/// - who the actors are in their worlds' words ([`Embodied`]): an event finds whom it concerns by the entity it names.
 ///
 /// It follows the actor table by the table's log of written rows, so nothing that writes an actor has to know of
-/// it; and it knows by the table's number when the table it sees is another (a transaction put back, a restore),
-/// and is then made again from every row. It is derived, and never saved.
+/// it; and it knows by the table's number when the table it sees is another (a transaction put back, a restore, a
+/// log that ran over), and is then made again from every row. It is derived, and never saved.
 #[derive(Default)]
-pub(crate) struct DueIndex {
+pub(crate) struct ActorIndex {
     /// The number of the actor table this follows.
     serial: u64,
     /// (due tick, actor's label).
     by_tick: std::collections::BTreeSet<(Tick, u32)>,
     /// The tick each actor is filed under.
     filed: nexus::KeyMap<nexus::Label, Tick>,
+    who: std::sync::Arc<Embodied>,
+    /// What each actor is filed as in `who`.
+    named: nexus::KeyMap<nexus::Label, Named>,
 }
 
-impl DueIndex {
-    fn file(&mut self, who: nexus::Label, due: Option<Tick>) {
+/// What `Embodied` holds of one actor.
+struct Named {
+    /// The id the actor's row is kept under.
+    key: String,
+    entity: String,
+    world: Option<String>,
+    granted: bool,
+}
+
+impl ActorIndex {
+    fn file_due(&mut self, who: nexus::Label, due: Option<Tick>) {
         let was = self.filed.get(&who).copied();
         if was == due {
             return;
@@ -376,26 +392,104 @@ impl DueIndex {
             self.filed.insert(who, due);
         }
     }
+
+    /// Files the actor as its row stands now, or takes it out when it has none.
+    fn file(&mut self, agents: &Subjects<AgentRecord>, at: nexus::Label) {
+        let row = agents.id_at(at).zip(agents.at(at));
+        self.file_due(at, row.filter(|(_, a)| a.lifecycle == AgentLifecycle::Active).map(|(_, a)| a.next_decision_tick));
+        let now = row.map(|(key, a)| Named { key: key.clone(), entity: a.entity_id(), world: a.world_entity.as_ref().map(|e| e.instance_id.clone()), granted: !a.observer_policies.is_empty() });
+        let was = self.named.remove(&at);
+        let same = |a: &Named, b: &Named| a.key == b.key && a.entity == b.entity && a.world == b.world && a.granted == b.granted;
+        if let (Some(was), Some(now)) = (&was, &now) {
+            // The id an entity answers to in a world is the record's own; it is read again below whatever else stands.
+            if same(was, now) && now.world.is_none() {
+                self.named.insert(at, Named { key: now.key.clone(), entity: now.entity.clone(), world: None, granted: now.granted });
+                return;
+            }
+        }
+        let who = std::sync::Arc::make_mut(&mut self.who);
+        // The entities whose actor in a world may be another now.
+        let mut touched: Vec<(String, String)> = Vec::new();
+        if let Some(was) = &was {
+            if let Some(list) = who.by_entity.get_mut(&was.entity) {
+                if let Ok(i) = list.binary_search(&was.key) {
+                    list.remove(i);
+                }
+                if list.is_empty() {
+                    who.by_entity.remove(&was.entity);
+                }
+            }
+            if was.granted {
+                if let Ok(i) = who.granted.binary_search(&was.key) {
+                    who.granted.remove(i);
+                }
+            }
+            if let Some(world) = &was.world {
+                touched.push((world.clone(), was.entity.clone()));
+            }
+        }
+        if let Some(now) = now {
+            let list = who.by_entity.entry(now.entity.clone()).or_default();
+            if let Err(i) = list.binary_search(&now.key) {
+                list.insert(i, now.key.clone());
+            }
+            if now.granted {
+                if let Err(i) = who.granted.binary_search(&now.key) {
+                    who.granted.insert(i, now.key.clone());
+                }
+            }
+            if let Some(world) = &now.world {
+                touched.push((world.clone(), now.entity.clone()));
+            }
+            self.named.insert(at, now);
+        }
+        for (world, entity) in touched {
+            // The last actor, in id order, whose entity in that world this is.
+            let holder = who.by_entity.get(&entity).and_then(|list| {
+                list.iter().rev().filter_map(|key| agents.get(key)).find(|a| a.entity_id() == entity && a.world_entity.as_ref().is_some_and(|e| e.instance_id == world)).map(|a| a.agent_id.clone())
+            });
+            match holder {
+                Some(id) => {
+                    who.by_world.entry(world).or_default().insert(entity, id);
+                }
+                None => {
+                    if let Some(actors) = who.by_world.get_mut(&world) {
+                        actors.remove(&entity);
+                        if actors.is_empty() {
+                            who.by_world.remove(&world);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl AnimusKernel {
-    /// The active actors whose decision is due at `now` and who decide for themselves, in the order of their ids.
-    pub(crate) fn due_actors(&mut self, now: Tick) -> Vec<String> {
+    /// Brings the index up to the actor table as it stands: the rows written since it was last asked, or every row
+    /// when the table is another.
+    pub(crate) fn follow_actors(&mut self) {
         self.agents.keep_log();
-        let written = self.agents.take_written();
-        let due_of = |agents: &Subjects<AgentRecord>, who: nexus::Label| agents.at(who).filter(|a| a.lifecycle == AgentLifecycle::Active).map(|a| a.next_decision_tick);
-        if self.due.serial != self.agents.serial() {
-            self.due = DueIndex { serial: self.agents.serial(), ..Default::default() };
-            for who in self.agents.present() {
-                self.due.file(*who, due_of(&self.agents, *who));
+        let mut written = self.agents.take_written();
+        if self.index.serial != self.agents.serial() {
+            self.index = ActorIndex { serial: self.agents.serial(), ..Default::default() };
+            for at in self.agents.present().to_vec() {
+                self.index.file(&self.agents, at);
             }
         } else {
-            for who in written {
-                self.due.file(who, due_of(&self.agents, who));
+            written.sort_unstable();
+            written.dedup();
+            for at in written {
+                self.index.file(&self.agents, at);
             }
         }
+    }
+
+    /// The active actors whose decision is due at `now` and who decide for themselves, in the order of their ids.
+    pub(crate) fn due_actors(&mut self, now: Tick) -> Vec<String> {
+        self.follow_actors();
         let mut due: Vec<nexus::Label> = self
-            .due
+            .index
             .by_tick
             .range(..=(now, u32::MAX))
             .map(|(_, raw)| nexus::Label::from_raw(*raw))
@@ -404,5 +498,103 @@ impl AnimusKernel {
         let space = self.labels.read();
         due.sort_by_key(|who| space.rank(*who));
         due.into_iter().filter_map(|who| self.agents.id_at(who).cloned()).collect()
+    }
+
+    /// Who the actors are in their worlds' words, as they stand now. A batch of events keeps the one it was given:
+    /// what the batch writes is in the next one.
+    pub(crate) fn embodied(&mut self) -> std::sync::Arc<Embodied> {
+        self.follow_actors();
+        self.index.who.clone()
+    }
+
+    /// The same, made from every row: what the index must equal.
+    #[cfg(test)]
+    pub(crate) fn embodied_afresh(&self) -> Embodied {
+        let mut who = Embodied::default();
+        for (id, agent) in self.agents.iter() {
+            let named = agent.entity_id();
+            if let Some(entity) = &agent.world_entity {
+                who.by_world.entry(entity.instance_id.clone()).or_default().insert(named.clone(), agent.agent_id.clone());
+            }
+            if !agent.observer_policies.is_empty() {
+                who.granted.push(id.clone());
+            }
+            who.by_entity.entry(named).or_default().push(id.clone());
+        }
+        who
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernel::{AnimusKernel, KernelConfig};
+    use crate::types::{AgentLifecycle, AgentRecord};
+    use nexus::RecordRef;
+
+    fn actor(id: &str, world: Option<(&str, &str)>) -> AgentRecord {
+        let mut a = AgentRecord::new(id, "walker");
+        a.world_entity = world.map(|(world, local)| RecordRef::new(world, "person", local).unwrap());
+        a
+    }
+
+    /// The index the kernel keeps equals one made from every row, after each kind of write an actor can get.
+    #[test]
+    fn the_actor_index_follows_every_write_to_an_actor() {
+        let mut k = AnimusKernel::new(KernelConfig::new("index", 1));
+        let check = |k: &mut AnimusKernel, what: &str| {
+            let kept = k.embodied();
+            assert_eq!(*kept, k.embodied_afresh(), "{what}");
+        };
+        check(&mut k, "nobody");
+        for (id, world) in [("agent:2", Some(("w1", "x"))), ("agent:1", Some(("w1", "x"))), ("agent:10", None), ("agent:3", Some(("w2", "x")))] {
+            k.create_agent(actor(id, world)).unwrap();
+        }
+        check(&mut k, "four actors, two of them one entity in one world");
+        assert_eq!(k.embodied().by_world["w1"]["person:x"], "agent:2", "the last in id order answers for the entity");
+
+        k.agents.get_mut("agent:2").unwrap().world_entity = Some(RecordRef::new("w3", "person", "y").unwrap());
+        check(&mut k, "one of the two moved to another world and entity");
+        assert_eq!(k.embodied().by_world["w1"]["person:x"], "agent:1");
+
+        k.agents.get_mut("agent:10").unwrap().observer_policies.insert("policy:watch".into());
+        k.agents.get_mut("agent:1").unwrap().observer_policies.insert("policy:watch".into());
+        check(&mut k, "two granted a policy");
+        assert_eq!(k.embodied().granted, ["agent:1", "agent:10"]);
+        k.agents.get_mut("agent:1").unwrap().observer_policies.clear();
+        k.agents.get_mut("agent:1").unwrap().world_entity = None;
+        check(&mut k, "a grant withdrawn and an entity given up");
+        assert!(!k.embodied().by_world.contains_key("w1"), "a world nobody is in is not kept");
+
+        k.agents.remove("agent:3");
+        check(&mut k, "an actor gone");
+        let kept = k.agents.clone();
+        k.agents.get_mut("agent:10").unwrap().world_entity = Some(RecordRef::new("w1", "person", "z").unwrap());
+        check(&mut k, "written after a copy was taken");
+        k.agents = kept;
+        check(&mut k, "the copy put back");
+        for a in k.agents.values_mut() {
+            a.world_entity = Some(RecordRef::new("w9", "person", "all").unwrap());
+        }
+        check(&mut k, "every row written at once");
+        assert_eq!(k.embodied().by_entity["person:all"], ["agent:1", "agent:10", "agent:2"]);
+    }
+
+    /// The queue names an actor when its tick has come, and not one suspended or whose tick was put off.
+    #[test]
+    fn the_due_queue_follows_the_tick_and_the_lifecycle_of_each_actor() {
+        let mut k = AnimusKernel::new(KernelConfig::new("due", 1));
+        for id in ["agent:b", "agent:a", "agent:c"] {
+            k.create_agent(actor(id, None)).unwrap();
+            k.agents.get_mut(id).unwrap().next_decision_tick = 5;
+        }
+        assert!(k.due_actors(4).is_empty());
+        assert_eq!(k.due_actors(5), ["agent:a", "agent:b", "agent:c"], "in the order of their ids");
+        k.agents.get_mut("agent:b").unwrap().next_decision_tick = 9;
+        k.agents.get_mut("agent:c").unwrap().lifecycle = AgentLifecycle::Suspended;
+        assert_eq!(k.due_actors(8), ["agent:a"]);
+        assert_eq!(k.due_actors(9), ["agent:a", "agent:b"]);
+        k.agents.get_mut("agent:c").unwrap().lifecycle = AgentLifecycle::Active;
+        k.agents.remove("agent:a");
+        assert_eq!(k.due_actors(9), ["agent:b", "agent:c"]);
     }
 }

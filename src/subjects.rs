@@ -181,6 +181,11 @@ impl<T> Subjects<T> {
 
     fn slot_mut(&mut self, label: Label) -> &mut Option<Arc<Row<T>>> {
         if let Some(written) = &mut self.written {
+            if written.len() >= 4096 + 4 * self.present.len() {
+                // Nobody has read the log for a long while: it is let go, and whoever follows the table starts again.
+                written.clear();
+                self.serial = next_serial();
+            }
             written.push(label);
         }
         let i = label.index();

@@ -539,16 +539,17 @@ impl PartialEq for InputRevision {
     }
 }
 
-/// Who the actors are in their worlds' words, as they stand now: made once for a batch of events, so that each event
-/// finds whom it concerns by name instead of asking every actor.
-#[derive(Default)]
-struct Embodied {
+/// Who the actors are in their worlds' words: each event finds whom it concerns by name instead of asking every
+/// actor. Kept by the kernel's `ActorIndex` as actors are written, and handed to a batch of events as it stood when
+/// the batch began.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Embodied {
     /// For each world an actor has an entity in, that entity and the actor's id.
-    by_world: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) by_world: BTreeMap<String, BTreeMap<String, String>>,
     /// The actors, in id order, whose entity (`AgentRecord::entity_id`: their own id when they have none) this is.
-    by_entity: BTreeMap<String, Vec<String>>,
-    /// The actors the host let read something besides.
-    granted: Vec<String>,
+    pub(crate) by_entity: BTreeMap<String, Vec<String>>,
+    /// The actors the host let read something besides, in id order.
+    pub(crate) granted: Vec<String>,
 }
 
 impl Embodied {
@@ -919,8 +920,9 @@ pub struct AnimusKernel {
     /// rest the tick its stored needs are true for. Built again from the records at a restore; never saved,
     /// hashed or exported.
     pub(crate) rest: crate::rest::Rest,
-    /// Who is due to decide, by tick: kept in step with `agents` from the log of the rows written, never saved.
-    pub(crate) due: crate::rest::DueIndex,
+    /// Who is due to decide, by tick, and who the actors are in their worlds' words: kept in step with `agents` from
+    /// the log of the rows written, never saved.
+    pub(crate) index: crate::rest::ActorIndex,
     pub plans: Subjects<ActivePlan>,
     /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
     plan_input_revisions: Subjects<InputRevision>,
@@ -1178,7 +1180,7 @@ impl AnimusKernel {
             fact_types: fact_types.clone(),
             no_beliefs: BeliefStore::in_space(labels.clone(), fact_types, 1),
             rest: crate::rest::Rest::new(labels.clone()),
-            due: Default::default(),
+            index: Default::default(),
             plans: Subjects::new(labels.clone()),
             plan_input_revisions: Subjects::new(labels.clone()),
             need_rules: Vec::new(),
@@ -4095,7 +4097,9 @@ impl AnimusKernel {
             let may = who.as_entity(holder).iter().chain(&who.granted).filter(|id| may_see(ev, id, &self.agents[*id]));
             may.cloned().collect::<BTreeSet<String>>().into_iter().collect()
         } else {
-            self.agents.iter().filter(|(id, a)| may_see(ev, id, a)).map(|(id, _)| id.clone()).collect()
+            // Under any other policy, only an actor the host granted that policy: an actor's own policy is its belief
+            // policy (`policies_of`), which is the case above.
+            who.granted.iter().filter(|id| may_see(ev, id, &self.agents[*id])).cloned().collect()
         };
         rules
             .into_iter()
@@ -4132,21 +4136,6 @@ impl AnimusKernel {
         for obs in observed {
             self.carry_observation(obs);
         }
-    }
-
-    fn embodied(&self) -> Embodied {
-        let mut who = Embodied::default();
-        for (id, agent) in self.agents.iter() {
-            let named = agent.entity_id();
-            if let Some(entity) = &agent.world_entity {
-                who.by_world.entry(entity.instance_id.clone()).or_default().insert(named.clone(), agent.agent_id.clone());
-            }
-            if !agent.observer_policies.is_empty() {
-                who.granted.push(id.clone());
-            }
-            who.by_entity.entry(named).or_default().push(id.clone());
-        }
-        who
     }
 
     /// The actors whose entity is `entity` and that may see `ev`, in id order.
@@ -5698,12 +5687,11 @@ impl AnimusKernel {
         // stable id order. Leave an unserved actor's existing due tick intact: wakes coalesce via min(), and
         // the existing agent record carries owed work across checkpoint and provisional abort.
         // Only actors with goals can be due: decision_due is false for every actor when there are no goals. With
-        // goals, who is due is read from the queue of due decisions (`DueIndex`): the tick lists the actors whose
+        // goals, who is due is read from the queue of due decisions (`ActorIndex`): the tick lists the actors whose
         // tick has come, not every actor.
         let mut due: Vec<_> = if self.goals.is_empty() {
-            // Nobody is filed while nobody can be due; the queue is made again when there are goals.
-            self.agents.take_written();
-            self.due = Default::default();
+            // The index follows the table every tick, so the log of written rows never grows past a tick's writes.
+            self.follow_actors();
             Vec::new()
         } else {
             self.due_actors(now)
