@@ -908,6 +908,12 @@ pub struct AnimusKernel {
     /// Retired agent IDs kept as tombstones so IDs are never reused (spec 7.2).
     retired_ids: BTreeSet<String>,
     pub beliefs: SharedMap<String, BeliefStore>,
+    /// The label space every store of this kernel names things in: the one the composition shares, or the kernel's own.
+    pub(crate) labels: nexus::Labels,
+    /// Which predicates hold free text.
+    pub(crate) fact_types: std::sync::Arc<crate::beliefs::FactTypes>,
+    /// What an actor with no store believes: nothing. One store, so asking costs nothing.
+    pub(crate) no_beliefs: BeliefStore,
     /// Whom the next visit covers (crate::rest::Rest, ANIMUS-WP2): the ids awake, and for each active actor at
     /// rest the tick its stored needs are true for. Built again from the records at a restore; never saved,
     /// hashed or exported.
@@ -1099,8 +1105,37 @@ pub struct AnimusKernel {
 }
 
 impl AnimusKernel {
+    /// The label space this kernel names things in.
+    pub fn labels(&self) -> &nexus::Labels {
+        &self.labels
+    }
+
+    /// Names things in `labels` from here on: the space a composition shares between its engines, so a label is the
+    /// same number in each. `text` names the predicates that hold free text. What the kernel already holds is read
+    /// into the new space. Done at load, before play.
+    pub fn share_labels(&mut self, labels: nexus::Labels, text: &[&str]) {
+        let types = std::sync::Arc::new(crate::beliefs::FactTypes { text: labels.write(|space| text.iter().map(|p| space.intern(p)).collect()) });
+        let ids: Vec<String> = self.beliefs.iter().map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            let moved = BeliefStore::from_value_in(&self.beliefs[&id].to_value(), labels.clone(), types.clone());
+            self.beliefs.insert(id, moved);
+        }
+        self.no_beliefs = BeliefStore::in_space(labels.clone(), types.clone(), 1);
+        self.labels = labels;
+        self.fact_types = types;
+        // What was compiled names the old space.
+        self.rest.rules_seen = Default::default();
+    }
+
+    /// A store with nothing in it, its names in this kernel's label space.
+    pub(crate) fn new_store(&self) -> BeliefStore {
+        BeliefStore::in_space(self.labels.clone(), self.fact_types.clone(), 64)
+    }
+
     pub fn new(cfg: KernelConfig) -> Self {
         let min_res = cfg.min_fidelity_residence_ticks;
+        let labels = nexus::Labels::new(nexus::LabelSpace::new());
+        let fact_types = std::sync::Arc::new(crate::beliefs::FactTypes::default());
         AnimusKernel {
             cfg,
             content: None,
@@ -1124,6 +1159,9 @@ impl AnimusKernel {
             agents: SharedMap::new(),
             retired_ids: BTreeSet::new(),
             beliefs: SharedMap::new(),
+            labels: labels.clone(),
+            fact_types: fact_types.clone(),
+            no_beliefs: BeliefStore::in_space(labels, fact_types, 1),
             rest: Default::default(),
             plans: SharedMap::new(),
             plan_input_revisions: SharedMap::new(),
@@ -2127,7 +2165,8 @@ impl AnimusKernel {
         }
         if collective.autonomous {
             self.wake(&collective.subject_id);
-            self.beliefs.get_or_insert_with(collective.subject_id.clone(), || BeliefStore::new(64));
+            let store = self.new_store();
+            self.beliefs.get_or_insert_with(collective.subject_id.clone(), || store);
         }
         self.collectives.insert(collective.subject_id.clone(), collective);
         Ok(())
@@ -2304,9 +2343,9 @@ impl AnimusKernel {
             if let Some(a) = self.agents.get(member) {
                 goals.retain(|g| !a.ended_goals.contains(&g.id));
             }
-            let empty = BeliefStore::default();
             self.wake(member);
-            let bs = self.beliefs.get(member).unwrap_or(&empty);
+            let empty = &self.no_beliefs;
+            let bs = self.beliefs.get(member).unwrap_or(empty);
             let own = self.agents.get(member).and_then(|a| select_goal(a, bs, &goals, now, self.cfg.goal_hysteresis).map(|g| g.priority_class)).unwrap_or(i64::MIN);
             (own, self.agents.get(member).map_or(false, |a| held_goal(a, bs, &goals).is_some()))
         };
@@ -3444,7 +3483,8 @@ impl AnimusKernel {
                 SyncMode::BoundedStaleness(m) => m.max(0),
             };
             if let Some(bs) = self.beliefs.get(&aid) {
-                for ((subj, pred), belief) in &bs.beliefs {
+                for belief in &bs.beliefs() {
+                    let (subj, pred) = (&belief.subject, &belief.predicate);
                     let bound = self.cfg.fact_staleness_bounds.get(pred).copied().unwrap_or(default_max).max(0);
                     let effective = belief.evidence.get("effective_tick").and_then(Value::as_int).unwrap_or(belief.updated_tick);
                     let age = now.saturating_sub(effective).max(0);
@@ -3462,8 +3502,8 @@ impl AnimusKernel {
             for (fact, evidence) in stale_keys {
                 let key = format!("{}.{}", fact.0, fact.1);
                 self.wake(&aid);
-                if let Some(belief) = self.beliefs.get_mut(&aid).and_then(|bs| bs.beliefs.get_mut(&fact)) {
-                    belief.evidence = evidence;
+                if let Some(bs) = self.beliefs.get_mut(&aid) {
+                    bs.update(&fact.0, &fact.1, |belief| belief.evidence = evidence);
                 }
                 self.record_event(&aid, event::OBSERVATION_STALE, &key, "STALE_BELIEF");
                 if let Some(plan) = self.plans.get_mut(&aid) {
@@ -3754,7 +3794,8 @@ impl AnimusKernel {
             let ids: Vec<String> = self.agents.keys().cloned().collect();
             for aid in &ids {
                 self.wake(aid);
-                self.beliefs.get_or_insert_with(aid.clone(), || BeliefStore::new(64));
+                let store = self.new_store();
+                self.beliefs.get_or_insert_with(aid.clone(), || store);
             }
             // Step 7: Establish world snapshots and event cursors for registered providers.
             // Isolate individual unavailable providers (V-017) when another provider is healthy; fail
@@ -3879,7 +3920,7 @@ impl AnimusKernel {
         // A write of the beliefs map is preceded by a wake (3.5 point 1); the id names no actor yet, so this is
         // nothing for now.
         self.wake(&id);
-        self.beliefs.insert(id.clone(), BeliefStore::new(64));
+        self.beliefs.insert(id.clone(), self.new_store());
         let has_entity = agent.world_entity.is_some();
         self.wake(&id);
         self.agents.insert(id.clone(), agent);
@@ -4318,7 +4359,7 @@ impl AnimusKernel {
                 let (subject, predicate) = (subject.to_string(), predicate.to_string());
                 let sources = sources.unwrap_or(&[]).iter().map(|s| s.to_string()).collect();
                 let belief = Belief { subject: subject.clone(), predicate: predicate.clone(), value: value.clone(), confidence, sources, updated_tick: tick, expiry_tick: None, inferred: false, evidence: evidence(), placed: true };
-                bs.beliefs.insert((subject, predicate), belief);
+                bs.put(belief);
                 true
             }),
         };
@@ -4790,30 +4831,38 @@ impl AnimusKernel {
     /// The world that owns beliefs took these of the actor's: each that still says what was put is the world's too
     /// (`Belief::placed`).
     fn place(&mut self, agent_id: &str, put: &[(String, String, Value)]) {
-        let held = |b: &Belief, value: &Value| !b.placed && b.value == *value;
         let Some(bs) = self.beliefs.get(agent_id) else { return };
-        if !put.iter().any(|(s, p, v)| bs.belief(s, p).is_some_and(|b| held(b, v))) {
+        // The rows that still say what was put, and are not yet the world's.
+        let held: Vec<crate::beliefs::FactKey> = {
+            let space = bs.labels().read();
+            put.iter()
+                .filter_map(|(s, p, v)| {
+                    let key = crate::beliefs::FactKey::new(space.find(s)?, space.find(p)?);
+                    let row = bs.row(key).filter(|row| !row.placed)?;
+                    (bs.types().find_cell(key.predicate(), v, &space).as_ref() == Some(&row.value)).then_some(key)
+                })
+                .collect()
+        };
+        if held.is_empty() {
             return;
         }
         self.wake(&agent_id);
         let bs = self.beliefs.get_mut(agent_id).expect("held");
-        for (subject, predicate, value) in put {
-            if let Some(b) = bs.beliefs.get_mut(&(subject.clone(), predicate.clone())).filter(|b| held(b, value)) {
-                b.placed = true;
-            }
+        for key in held {
+            bs.row_mut(key).expect("held").placed = true;
         }
     }
 
     /// The world that owns beliefs holds none of the actor's for certain: each is put again by its next telling.
     fn unplace(&mut self, agent_id: &str) {
-        let placed: Vec<(String, String)> = self.beliefs.get(agent_id).map_or_else(Vec::new, |bs| bs.beliefs.iter().filter(|(_, b)| b.placed).map(|(k, _)| k.clone()).collect());
+        let placed: Vec<crate::beliefs::FactKey> = self.beliefs.get(agent_id).map_or_else(Vec::new, |bs| bs.rows().iter().filter(|row| row.placed).map(|row| row.key).collect());
         if placed.is_empty() {
             return;
         }
         self.wake(&agent_id);
         let bs = self.beliefs.get_mut(agent_id).expect("held");
         for key in placed {
-            bs.beliefs.get_mut(&key).expect("held").placed = false;
+            bs.row_mut(key).expect("held").placed = false;
         }
     }
 
@@ -4917,11 +4966,10 @@ impl AnimusKernel {
         // and a gap does not widen that. An actor that believes the same thing from elsewhere is told nothing.
         for fact in &snap.facts {
             if fact.arguments.is_empty() {
-                let key = (fact.subject.clone(), fact.predicate.clone());
                 let mut holders: BTreeSet<String> = self
                     .beliefs
                     .iter()
-                    .filter(|(_, bs)| bs.beliefs.get(&key).is_some_and(|b| belief_from_provider(b, pid)))
+                    .filter(|(_, bs)| bs.belief(&fact.subject, &fact.predicate).is_some_and(|b| belief_from_provider(&b, pid)))
                     .map(|(id, _)| id.clone())
                     .collect();
                 for obs in self.observation_queue.iter().chain(self.deferred_observations.iter()) {
@@ -4972,7 +5020,7 @@ impl AnimusKernel {
                     .beliefs
                     .get(agent_id)
                     .and_then(|bs| bs.belief(s, p))
-                    .is_some_and(|b| belief_from_provider(b, pid));
+                    .is_some_and(|b| belief_from_provider(&b, pid));
                 let in_pending = self.observation_queue.iter().chain(self.deferred_observations.iter()).any(|obs| {
                     obs.recipient == *agent_id && obs.subject == s && obs.predicate == p && source_matches_provider(&obs.source, pid)
                 });
@@ -5323,7 +5371,8 @@ impl AnimusKernel {
             let mut formed_or_confirmed = false;
             if !self.beliefs.contains_key(&obs.recipient) && self.collectives.contains_key(&obs.recipient) {
                 self.wake(&obs.recipient);
-                self.beliefs.insert(obs.recipient.clone(), BeliefStore::new(64));
+                let store = self.new_store();
+                self.beliefs.insert(obs.recipient.clone(), store);
             }
             // The observation forms or confirms a belief: the actor is pulled into the next visit first
             // (3.5 point 1). The wake above serves the collective's fresh store only, which this branch does
@@ -5504,7 +5553,7 @@ impl AnimusKernel {
                 .agents
                 .values()
                 .filter_map(|a| a.location.clone().map(|l| (a.agent_id.clone(), l)))
-                .filter(|(id, l)| self.beliefs.get(id).map_or(true, |b| *b.get(l, place::OFFERS) == Value::Unknown))
+                .filter(|(id, l)| self.beliefs.get(id).map_or(true, |b| b.get(l, place::OFFERS) == Value::Unknown))
                 .collect();
             for (agent_id, location) in asks {
                 for world in &worlds {
@@ -5670,8 +5719,8 @@ impl AnimusKernel {
             }
             // Clear retry state on any goal that has already met its completion predicate.
             {
-                let empty = BeliefStore::default();
-                let bs = self.beliefs.get(&aid).unwrap_or(&empty);
+                let empty = &self.no_beliefs;
+                let bs = self.beliefs.get(&aid).unwrap_or(empty);
                 let done_ids: Vec<String> = goals.iter().filter(|g| self.goal_is_complete(g, bs)).map(|g| g.id.clone()).collect();
                 for gid in done_ids {
                     self.goal_retry_state.remove(&(aid.clone(), gid));
@@ -5680,8 +5729,8 @@ impl AnimusKernel {
             // The goal that holds the actor until its boundary, when its current current goal may not be interrupted (spec 9.2;
             // evaluates separate `completion_predicate` when configured, tw 408).
             let held: Option<&GoalDef> = {
-                let empty = BeliefStore::default();
-                held_goal_with_completion(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, &self.goal_completion_predicates)
+                let empty = &self.no_beliefs;
+                held_goal_with_completion(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(empty), &goals, &self.goal_completion_predicates)
             };
             // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
             // took is its intent this turn. It goes on choosing its own goal and revising its own plan below. While a
@@ -5719,8 +5768,8 @@ impl AnimusKernel {
                 // A held goal is the goal, and no stage is put the choice of another (addendum A6.4: "Give applicable
                 // hard constraints and interruption rules precedence over scores"): `goal.held` names the goal that the
                 // scores would have taken instead, when there is one.
-                let empty = BeliefStore::default();
-                let instead = select_goal_by_score(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(&empty), &goals, now, self.cfg.goal_hysteresis).filter(|g| g.id != goal.id).map(|g| g.id.clone());
+                let empty = &self.no_beliefs;
+                let instead = select_goal_by_score(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(empty), &goals, now, self.cfg.goal_hysteresis).filter(|g| g.id != goal.id).map(|g| g.id.clone());
                 if let Some(instead) = instead {
                     self.record_event(&aid, event::GOAL_HELD, &goal.id, "UNINTERRUPTIBLE");
                     self.detail_last_event(Value::map([("instead_of", instead.as_str().into())]));
@@ -6085,7 +6134,7 @@ impl AnimusKernel {
         self.wake(aid);
         let checked = match (self.agents.get(aid), self.beliefs.get(aid)) {
             (Some(agent), Some(bs)) => crate::motivation::check_step(agent, bs, actions, step),
-            (Some(agent), None) => crate::motivation::check_step(agent, &BeliefStore::default(), actions, step),
+            (Some(agent), None) => crate::motivation::check_step(agent, &self.no_beliefs, actions, step),
             (None, _) => Err("UNKNOWN_ACTION"),
         };
         if let Err(reason) = checked {
@@ -6244,8 +6293,8 @@ impl AnimusKernel {
         let Some((collective_id, assignment_id, step, goal_id)) = self.assigned_step(aid) else { return false };
         let now = self.tick;
         if let Some(point) = self.decision_point.as_mut() {
-            let empty = BeliefStore::default();
-            let bs = self.beliefs.get(aid).unwrap_or(&empty);
+            let empty = &self.no_beliefs;
+            let bs = self.beliefs.get(aid).unwrap_or(empty);
             let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.to_string(), tick: now, goal_id: goal_id.clone(), candidates: vec![candidate_for(bs, &step)], relationships: bs.relationships.clone() };
             if point.decide(&request) != crate::decision::DecisionAnswer::Choose(0) {
                 return false;
@@ -6335,8 +6384,8 @@ impl AnimusKernel {
     }
 
     fn basis_of(&self, agent_id: &str, step: &str, keys: &[String]) -> Value {
-        let empty = BeliefStore::default();
-        let bs = self.beliefs.get(agent_id).unwrap_or(&empty);
+        let empty = &self.no_beliefs;
+        let bs = self.beliefs.get(agent_id).unwrap_or(empty);
         let (action_id, params) = crate::motivation::split_grounded(step);
         let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
         let choice = self.goal_choices.get(agent_id).and_then(|c| c.iter().find(|b| b.goal_id == goal_id));
@@ -7169,9 +7218,9 @@ impl AnimusKernel {
         // defaulted on the way in (a damaged one) shows as a difference, and the snapshot is refused with this kernel as
         // it was (spec 17: "Reject incompatible state without changing the source snapshot"; BA-CAR-001 AN-11.T3).
         let mut scratch = self.scratch();
-        Restored::read(&body)?.apply(&mut scratch);
+        Restored::read(&body, &self.labels, &self.fact_types)?.apply(&mut scratch);
         given_back(&body, &scratch.snapshot_body(), "")?;
-        Restored::read(&body)?.apply(self);
+        Restored::read(&body, &self.labels, &self.fact_types)?.apply(self);
         // The resting state is built again from the restored records (3.7): every actor awake, nothing behind,
         // swept at the restored tick, the rules as loaded.
         self.rebuild_rest();
@@ -7512,7 +7561,7 @@ struct Restored {
 
 impl Restored {
     /// Reads a snapshot body at `SCHEMA_VERSION`. Touches nothing until it has read all of it.
-    fn read(body: &Value) -> Result<Self> {
+    fn read(body: &Value, labels: &nexus::Labels, types: &std::sync::Arc<crate::beliefs::FactTypes>) -> Result<Self> {
         let st = req(body, "state")?;
         let tick = req_int(st, "tick")?;
         // Additions to schema 1; a snapshot without them restores them empty.
@@ -7689,7 +7738,7 @@ impl Restored {
         let beliefs: SharedMap<String, BeliefStore> = st
             .get("beliefs")
             .and_then(Value::as_map)
-            .map(|m| m.iter().map(|(id, bv)| (id.into(), BeliefStore::from_value(bv))).collect())
+            .map(|m| m.iter().map(|(id, bv)| (id.into(), BeliefStore::from_value_in(bv, labels.clone(), types.clone()))).collect())
             .unwrap_or_default();
         let plans: SharedMap<String, ActivePlan> = st
             .get("plans")

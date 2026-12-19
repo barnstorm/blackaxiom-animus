@@ -110,7 +110,7 @@ fn held(k: &AnimusKernel, agent: &str, key: &str) -> Value {
 
 fn sources_of(k: &AnimusKernel, agent: &str, key: &str) -> BTreeSet<String> {
     let (subject, predicate) = key.rsplit_once('.').unwrap();
-    k.beliefs[agent].beliefs.get(&(subject.to_string(), predicate.to_string())).map(|b| b.sources.clone()).unwrap_or_default()
+    k.beliefs[agent].belief(subject, predicate).map(|b| b.sources.clone()).unwrap_or_default()
 }
 
 fn plan_on(dependency: &str) -> ActivePlan {
@@ -219,7 +219,7 @@ fn a_refused_observation_is_carried_forward_on_the_own_provider_path() {
     assert_eq!((k.deferred_events(), k.deferred_observations()), (0, 0));
     assert_eq!(k.backpressure_rejections, 0, "still nothing refused");
     // In order and complete: memory keeps the newest 64, and they are the last 64.
-    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes().iter().map(|e| e.value.as_int().unwrap()).collect();
     assert_eq!(notes, (193..=256).collect::<Vec<i64>>());
 }
 
@@ -401,7 +401,7 @@ fn a_gap_resynchronizes_the_affected_scope() {
 
 /// The last note the actor received (its newest episode): what was delivered last, whatever the belief reconciled to.
 fn last_note(k: &AnimusKernel, agent: &str) -> i64 {
-    k.beliefs[agent].episodes.back().and_then(|e| e.value.as_int()).unwrap()
+    k.beliefs[agent].episodes().last().and_then(|e| e.value.as_int()).unwrap()
 }
 
 fn told(k: &mut AnimusKernel, agent: &str, note: i64, tick: i64) -> Result<()> {
@@ -437,7 +437,7 @@ fn a_host_observation_waits_in_its_own_lane_and_neither_stream_starves() {
     told(&mut k, "agent:a", 1000, 2).unwrap();
     k.step(3, 10).unwrap();
     assert_eq!((k.deferred_events(), k.deferred_observations()), (0, 0), "and the world's events went on all the same");
-    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes().iter().map(|e| e.value.as_int().unwrap()).collect();
     assert_eq!(notes, (1..=8).chain([999, 9, 10, 1000]).collect::<Vec<i64>>(), "each stream in its own order");
     assert_eq!(k.backpressure_rejections, 0);
 
@@ -448,7 +448,7 @@ fn a_host_observation_waits_in_its_own_lane_and_neither_stream_starves() {
     assert_eq!(told(&mut k, "agent:a", 3000, 3).unwrap_err().code, ErrorCode::WorkLimitReached);
     assert_eq!(k.backpressure_rejections, 1);
     k.step(4, 10).unwrap();
-    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes().iter().map(|e| e.value.as_int().unwrap()).collect();
     assert_eq!(notes[notes.len() - 4..], [2000, 2001, 2002, 2003]);
 }
 
@@ -506,7 +506,7 @@ fn a_queue_bound_of_zero_takes_one_host_observation_a_step_and_carries_the_kerne
         k.step(tick, 10).unwrap();
         assert_eq!((last_note(&k, "agent:a"), k.deferred_events()), (900 + tick, 3 - tick as usize));
     }
-    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes().iter().map(|e| e.value.as_int().unwrap()).collect();
     assert_eq!(notes, [1, 901, 2, 902, 3, 903]);
     assert_eq!(k.backpressure_rejections, 3, "one refusal a step, and nothing of the kernel's own");
 }
@@ -528,7 +528,7 @@ fn an_observation_accepted_while_a_transaction_is_prepared_survives_its_abort() 
     k.abort_provisional("tx:1").unwrap();
     assert_eq!(held(&k, "agent:a", "counter.news"), Value::Unknown, "the aborted cycle's delivery is undone");
     k.step(1, 10).unwrap();
-    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes().iter().map(|e| e.value.as_int().unwrap()).collect();
     assert_eq!(notes, [1, 2], "both observations the kernel took are delivered, in order");
 }
 
@@ -555,7 +555,7 @@ fn carried_events_stop_at_their_limit_and_nothing_is_lost() {
         k.step(tick, 10).unwrap();
         assert!(k.deferred_events() <= 3, "tick {tick}: {} carried", k.deferred_events());
     }
-    let notes: Vec<i64> = k.beliefs["agent:a"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+    let notes: Vec<i64> = k.beliefs["agent:a"].episodes().iter().map(|e| e.value.as_int().unwrap()).collect();
     assert_eq!(notes, (1..=12).collect::<Vec<i64>>(), "every event, in order");
     assert_eq!(cursor_of(&k), 12);
 
@@ -619,7 +619,7 @@ fn a_kernel_told_to_catch_up_perceives_in_one_tick_all_its_world_did() {
     };
     let newest = |k: &AnimusKernel| -> Vec<Value> { k.agents.keys().map(|id| held(k, id, "counter.news")).collect() };
     let in_order = |k: &AnimusKernel| {
-        let notes: Vec<i64> = k.beliefs["agent:5"].episodes.iter().map(|e| e.value.as_int().unwrap()).collect();
+        let notes: Vec<i64> = k.beliefs["agent:5"].episodes().iter().map(|e| e.value.as_int().unwrap()).collect();
         assert_eq!(notes, (937..=1000).collect::<Vec<i64>>(), "every event, in order");
         assert_eq!((k.backpressure_rejections, k.deferred_events(), k.deferred_observations()), (0, 0, 0));
         assert_eq!(k.filter_events(None, Some(event::OBSERVATION_BACKLOG)).len(), 0);
@@ -1195,8 +1195,8 @@ fn resynchronize_reconciles_pending_pre_gap_and_query_observations() {
 
     assert_eq!(held(&k, "agent:a", "lantern.open"), Value::Bool(false), "contradicted pre-gap fact is corrected to snapshot value");
     assert_eq!(sources_of(&k, "agent:a", "lantern.open"), BTreeSet::from(["snapshot:provider:world".to_string()]));
-    let lantern_episodes: Vec<&Value> = k.beliefs["agent:a"]
-        .episodes
+    let lantern_episodes_all = k.beliefs["agent:a"].episodes();
+    let lantern_episodes: Vec<&Value> = lantern_episodes_all
         .iter()
         .filter(|e| e.subject == "lantern" && e.predicate == "open")
         .map(|e| &e.value)
@@ -1266,8 +1266,8 @@ fn resynchronize_reconciles_pending_pre_gap_and_query_observations() {
     for kx in [&kq, &kqr] {
         assert_eq!(held(kx, "agent:loc", "place:market.access"), Value::from("closed"), "pending query:<pid> observation refreshed from snapshot");
         assert_eq!(sources_of(kx, "agent:loc", "place:market.access"), BTreeSet::from(["snapshot:provider:world".to_string()]));
-        let access_eps: Vec<&Value> = kx.beliefs["agent:loc"]
-            .episodes
+        let access_eps_all = kx.beliefs["agent:loc"].episodes();
+        let access_eps: Vec<&Value> = access_eps_all
             .iter()
             .filter(|e| e.subject == "place:market" && e.predicate == "access")
             .map(|e| &e.value)
@@ -1639,8 +1639,8 @@ fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_vi
             assert_eq!(held(kx, "agent:a", "gate.open"), Value::Bool(true));
             assert_eq!(held(kx, "agent:a", "lantern.open"), Value::Bool(false), "carried pre-gap lantern corrected to snapshot false");
             assert_eq!(sources_of(kx, "agent:a", "lantern.open"), BTreeSet::from(["snapshot:edict:world".to_string()]));
-            let lantern_eps: Vec<&Value> = kx.beliefs["agent:a"]
-                .episodes
+            let lantern_eps_all = kx.beliefs["agent:a"].episodes();
+            let lantern_eps: Vec<&Value> = lantern_eps_all
                 .iter()
                 .filter(|e| e.subject == "lantern" && e.predicate == "open")
                 .map(|e| &e.value)
@@ -1654,8 +1654,8 @@ fn contract_resynchronize_preserves_and_reconciles_deferred_events_with_nexus_vi
                 "deferred composition event perceived via nexus_view and reconciled to snapshot value"
             );
             assert_eq!(sources_of(kx, "agent:a", "person:a.note"), BTreeSet::from(["snapshot:edict:world".to_string()]));
-            let note_eps: Vec<&Value> = kx.beliefs["agent:a"]
-                .episodes
+            let note_eps_all = kx.beliefs["agent:a"].episodes();
+            let note_eps: Vec<&Value> = note_eps_all
                 .iter()
                 .filter(|e| e.subject == "person:a" && e.predicate == "note")
                 .map(|e| &e.value)
@@ -1832,7 +1832,7 @@ fn polling_provider_marks_freshness_and_enforces_bounded_staleness() {
 
     // Tick 2: age of facts (effective_tick=1) is 1 <= 2 -> snapshot-polled and marked fresh (stale=false).
     k.step(2, 10).unwrap();
-    let price_belief = k.beliefs["agent:a"].beliefs.get(&("market".into(), "price".into())).expect("polled price belief");
+    let price_belief = k.beliefs["agent:a"].belief("market", "price").expect("polled price belief");
     assert_eq!(price_belief.value, Value::Int(10));
     assert_eq!(price_belief.evidence.get("freshness").and_then(Value::as_str), Some("snapshot_polled"));
     assert_eq!(price_belief.evidence.get("stale").and_then(Value::as_bool), Some(false));
@@ -1844,8 +1844,8 @@ fn polling_provider_marks_freshness_and_enforces_bounded_staleness() {
 
     // Tick 4: age of market.price (effective_tick=1) is 3 > per-class bound 2 (while weather.clear is 3 <= default 5).
     k.step(4, 10).unwrap();
-    let price_belief = k.beliefs["agent:a"].beliefs.get(&("market".into(), "price".into())).unwrap();
-    let weather_belief = k.beliefs["agent:a"].beliefs.get(&("weather".into(), "clear".into())).unwrap();
+    let price_belief = k.beliefs["agent:a"].belief("market", "price").unwrap();
+    let weather_belief = k.beliefs["agent:a"].belief("weather", "clear").unwrap();
     assert_eq!(price_belief.evidence.get("stale").and_then(Value::as_bool), Some(true), "price exceeds its 2-tick class bound");
     assert_eq!(weather_belief.evidence.get("stale").and_then(Value::as_bool), Some(false), "weather stays within default 5-tick bound");
     assert!(!k.plans["agent:a"].valid, "plan depending on stale fact class must be invalidated");

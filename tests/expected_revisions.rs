@@ -258,7 +258,7 @@ fn a_step_grounded_on_a_world_that_moved_is_refused_by_the_world_and_the_actor_r
             break;
         }
     }
-    assert_eq!(k.beliefs["agent:1"].get("place:a", "guarded"), &Value::Bool(true), "the keeper re-read the world");
+    assert_eq!(k.beliefs["agent:1"].get("place:a", "guarded"), Value::Bool(true), "the keeper re-read the world");
     assert!(rejections(&k).contains(&("UNBELIEVED_BINDING".to_string(), Some("action:calm?target=place:a".into()))), "the stale binding was revalidated and dropped: {:?}", rejections(&k));
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].parameters.get("target"), Some(&"place:b".into()), "the keeper replanned to the place it may still calm");
@@ -343,7 +343,7 @@ fn a_restored_kernel_names_the_revision_it_reads_after_the_load() {
 
     let mut r = keeper("rev:save");
     r.restore_snapshot(&snap).unwrap();
-    assert_eq!(r.beliefs["agent:1"].get("place:a", "restless"), &Value::Bool(true), "the beliefs the world gave are restored");
+    assert_eq!(r.beliefs["agent:1"].get("place:a", "restless"), Value::Bool(true), "the beliefs the world gave are restored");
     r.start().unwrap();
     // While the kernel was saved, the world moved on something the step does not rest on.
     w.0.borrow_mut().set("place:c", "restless", false.into());

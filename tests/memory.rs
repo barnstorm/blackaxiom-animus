@@ -224,15 +224,15 @@ fn episodic_memory_is_saved_and_restored_and_stays_bounded() {
     }
     k.start().unwrap();
     k.step(1, 100).unwrap();
-    let episodes = &k.beliefs["agent:a"].episodes;
+    let episodes = &k.beliefs["agent:a"].episodes();
     assert_eq!(episodes.len(), 64, "episodic memory is bounded");
-    assert_eq!(episodes.front().unwrap().subject, "stall:6", "the oldest are dropped first");
-    assert_eq!(episodes.back().unwrap().subject, "stall:69");
+    assert_eq!(episodes.first().unwrap().subject, "stall:6", "the oldest are dropped first");
+    assert_eq!(episodes.last().unwrap().subject, "stall:69");
     let snapshot = k.export_snapshot();
     let mut restored = AnimusKernel::new(KernelConfig::new("memory", 1));
     restored.restore_snapshot(&snapshot).unwrap();
-    assert_eq!(restored.beliefs["agent:a"].episodes, k.beliefs["agent:a"].episodes, "memory is in the snapshot");
-    assert_eq!(restored.beliefs["agent:b"].episodes.len(), 0);
+    assert_eq!(restored.beliefs["agent:a"].episodes(), k.beliefs["agent:a"].episodes(), "memory is in the snapshot");
+    assert_eq!(restored.beliefs["agent:b"].episode_count(), 0);
     assert_eq!(restored.state_hash(), k.state_hash(), "memory is part of the canonical state");
 }
 
@@ -242,7 +242,7 @@ fn a_snapshot_written_before_memory_was_saved_still_loads() {
     k.push_observation(dealt("agent:a", "merchant:1", "worth", 400.into(), 0)).unwrap();
     k.start().unwrap();
     k.step(1, 100).unwrap();
-    assert_eq!(k.beliefs["agent:a"].episodes.len(), 1);
+    assert_eq!(k.beliefs["agent:a"].episode_count(), 1);
     let Value::Map(mut top) = k.export_snapshot() else { unreachable!() };
     {
         let Value::Map(body) = top.get_mut("body").unwrap() else { unreachable!() };
@@ -257,8 +257,8 @@ fn a_snapshot_written_before_memory_was_saved_still_loads() {
     top.insert("checksum".into(), checksum.into());
     let mut old = AnimusKernel::new(KernelConfig::new("memory", 1));
     old.restore_snapshot(&Value::Map(top)).unwrap();
-    assert_eq!(old.beliefs["agent:a"].episodes.len(), 0, "a snapshot from before has no memory, and loads");
-    assert_eq!(old.beliefs["agent:a"].get("merchant:1", "worth"), &400.into(), "its beliefs are intact");
+    assert_eq!(old.beliefs["agent:a"].episode_count(), 0, "a snapshot from before has no memory, and loads");
+    assert_eq!(old.beliefs["agent:a"].get("merchant:1", "worth"), 400.into(), "its beliefs are intact");
 }
 
 // -------------------------------------------------------------------------- relationship summaries are a projection

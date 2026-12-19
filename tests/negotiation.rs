@@ -119,7 +119,7 @@ fn two_actors_with_different_preferences_propose_revise_accept_and_reject() {
     step_once(&mut k);
     assert_eq!((status(&k, "proposal.1"), price(&k, "proposal.1")), (ProposalStatus::Proposed, Some(100)));
     assert_eq!(k.intents["offer:1"].status, IntentStatus::Committed, "the message intent is closed with its outcome");
-    assert_eq!(k.beliefs["agent:buyer"].get("proposal.1", negotiation::OFFER), &Value::Unknown, "not perceived yet: the buyer has not answered");
+    assert_eq!(k.beliefs["agent:buyer"].get("proposal.1", negotiation::OFFER), Value::Unknown, "not perceived yet: the buyer has not answered");
     assert_eq!(journal(&k).len(), 1);
 
     // Tick 2: the buyer has perceived it. 100 is more than it pays: it revises the price to its own limit.

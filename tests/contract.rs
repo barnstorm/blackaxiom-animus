@@ -133,8 +133,8 @@ fn a_history_gap_from_the_world_resynchronizes_the_scope() {
     DecisionCollector::collect_decisions(&mut k, "tx:1", 1, &world, &observer, 100).unwrap();
     // The world's tick stood: each collection here is committed, as the composition commits it.
     DecisionCollector::commit_decisions(&mut k, "tx:1").unwrap();
-    assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), &Value::Bool(true));
-    assert_eq!(k.beliefs["agent:b"].beliefs.get(&("bridge".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["tiny:world".to_string()]));
+    assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), Value::Bool(true));
+    assert_eq!(k.beliefs["agent:b"].belief("bridge", "open").unwrap().sources, BTreeSet::from(["tiny:world".to_string()]));
     // agent:a learned from the world that the market is open (the world's word, which a resynchronization may correct;
     // a belief from elsewhere it may not, V-005); each plans on what it holds.
     k.beliefs.get_mut("agent:a").unwrap().observe(Observation { recipient: "agent:a".into(), subject: "market:1".into(), predicate: "open".into(), value: true.into(), tick: 0, source: "tiny:world".into(), confidence: 1000, expiry_tick: None, evidence: Value::Null });
@@ -153,11 +153,11 @@ fn a_history_gap_from_the_world_resynchronizes_the_scope() {
     DecisionCollector::collect_decisions(&mut k, "tx:2", 2, &world, &observer, 100).unwrap();
     DecisionCollector::commit_decisions(&mut k, "tx:2").unwrap();
 
-    assert_eq!(k.beliefs["agent:a"].get("market:1", "open"), &Value::Bool(false), "the world's fact replaced the stale belief");
-    assert_eq!(k.beliefs["agent:a"].beliefs.get(&("market:1".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["snapshot:tiny:world".to_string()]));
-    assert_eq!(k.beliefs["agent:b"].get("market:1", "open"), &Value::Unknown, "a fact reaches only the beliefs it concerns (V-005)");
-    assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), &Value::Bool(true), "the lost event is not guessed: what the world's facts do not say stands");
-    assert_eq!(k.beliefs["agent:b"].get("quay", "open"), &Value::Unknown, "the event the journal can no longer serve was not perceived either");
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "open"), Value::Bool(false), "the world's fact replaced the stale belief");
+    assert_eq!(k.beliefs["agent:a"].belief("market:1", "open").unwrap().sources, BTreeSet::from(["snapshot:tiny:world".to_string()]));
+    assert_eq!(k.beliefs["agent:b"].get("market:1", "open"), Value::Unknown, "a fact reaches only the beliefs it concerns (V-005)");
+    assert_eq!(k.beliefs["agent:b"].get("bridge", "open"), Value::Bool(true), "the lost event is not guessed: what the world's facts do not say stands");
+    assert_eq!(k.beliefs["agent:b"].get("quay", "open"), Value::Unknown, "the event the journal can no longer serve was not perceived either");
     assert!(!k.plans["agent:a"].valid, "a plan resting on a changed fact is invalid");
     assert!(!k.plans["agent:b"].valid, "a plan resting on a belief learned from the world is suspended though the value stands");
     assert!(k.agents["agent:b"].next_decision_tick <= 2, "and the actor wakes");
@@ -171,7 +171,7 @@ fn a_history_gap_from_the_world_resynchronizes_the_scope() {
     // The stream goes on strictly after that cursor.
     world.submit(&state("op:3", "tower")).unwrap();
     DecisionCollector::collect_decisions(&mut k, "tx:3", 3, &world, &observer, 100).unwrap();
-    assert_eq!(k.beliefs["agent:b"].get("tower", "open"), &Value::Bool(true));
+    assert_eq!(k.beliefs["agent:b"].get("tower", "open"), Value::Bool(true));
     assert_eq!(k.resync_count, 1, "no second gap");
     assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("nexus")).and_then(Value::as_int), Some(3));
 }
@@ -254,8 +254,8 @@ fn a_history_gap_answered_to_a_kernel_with_its_own_world_resynchronizes_too() {
     k.step(1, 100).unwrap();
 
     assert!(k.inspect().failed_providers.is_empty(), "a world that answers HISTORY_GAP answered; it is not a failed provider");
-    assert_eq!(k.beliefs["agent:a"].get("market:1", "open"), &Value::Bool(false));
-    assert_eq!(k.beliefs["agent:a"].beliefs.get(&("market:1".to_string(), "open".to_string())).unwrap().sources, BTreeSet::from(["snapshot:tiny:world".to_string()]));
+    assert_eq!(k.beliefs["agent:a"].get("market:1", "open"), Value::Bool(false));
+    assert_eq!(k.beliefs["agent:a"].belief("market:1", "open").unwrap().sources, BTreeSet::from(["snapshot:tiny:world".to_string()]));
     assert!(!k.plans["agent:a"].valid);
     assert_eq!(k.canonical_state().get("provider_cursors").and_then(|c| c.get("tiny:world")).and_then(Value::as_int), Some(2), "the cursor is the snapshot's");
     let resyncs: Vec<_> = k.filter_events(None, Some(animus::vocabulary::event::PROVIDER_RESYNCHRONIZED)).into_iter().cloned().collect();
@@ -316,10 +316,10 @@ fn a_filtered_streams_cursor_follows_its_page_and_invisible_events_are_not_gaps(
     restricted.set(false);
     k.step(1, 100).unwrap();
 
-    assert_eq!(k.beliefs["agent:a"].get("bridge", "open"), &Value::Bool(true));
-    assert_eq!(k.beliefs["agent:a"].get("tower", "open"), &Value::Bool(true), "the visible event after invisible ones was perceived");
+    assert_eq!(k.beliefs["agent:a"].get("bridge", "open"), Value::Bool(true));
+    assert_eq!(k.beliefs["agent:a"].get("tower", "open"), Value::Bool(true), "the visible event after invisible ones was perceived");
     for hidden in ["quay", "gate", "wall", "door"] {
-        assert_eq!(k.beliefs["agent:a"].get(hidden, "open"), &Value::Unknown, "{hidden} is not the observer's to read");
+        assert_eq!(k.beliefs["agent:a"].get(hidden, "open"), Value::Unknown, "{hidden} is not the observer's to read");
     }
     assert_eq!(cursor(&k), Some(6), "the cursor is the page's next cursor, past what the observer may not read");
     assert_eq!(k.resync_count, 0, "invisible events are not taken for a gap");
@@ -328,10 +328,10 @@ fn a_filtered_streams_cursor_follows_its_page_and_invisible_events_are_not_gaps(
     // The next poll asks after it: a new public event is perceived once, and nothing older is read again.
     commit(&mut k, "op:7", "bell");
     k.step(2, 100).unwrap();
-    assert_eq!(k.beliefs["agent:a"].get("bell", "open"), &Value::Bool(true));
+    assert_eq!(k.beliefs["agent:a"].get("bell", "open"), Value::Bool(true));
     assert_eq!(cursor(&k), Some(7));
     assert_eq!(k.resync_count, 0);
-    assert_eq!(k.beliefs["agent:a"].episodes.iter().filter(|e| e.subject == "bridge").count(), 1, "perceived once");
+    assert_eq!(k.beliefs["agent:a"].episodes().iter().filter(|e| e.subject == "bridge").count(), 1, "perceived once");
 }
 
 
@@ -481,9 +481,9 @@ fn committed_world_events_address_the_bound_actor_after_restore() {
     DecisionCollector::observe_events(&mut restored, &page.events).unwrap();
     restored.step(1, 100).unwrap();
 
-    assert_eq!(restored.beliefs["agent:listener"].get("person:listener", "heard"), &"news".into());
-    assert_eq!(restored.beliefs["agent:bystander"].get("person:listener", "spoke"), &"news".into());
-    assert_eq!(restored.beliefs["agent:bystander"].get("person:listener", "heard"), &Value::Unknown);
+    assert_eq!(restored.beliefs["agent:listener"].get("person:listener", "heard"), "news".into());
+    assert_eq!(restored.beliefs["agent:bystander"].get("person:listener", "spoke"), "news".into());
+    assert_eq!(restored.beliefs["agent:bystander"].get("person:listener", "heard"), Value::Unknown);
     assert!(world.events[0].payload.get("agents").is_none());
 
     // Learning the local actor's identity must not grant access to a restricted event. It is a new committed
@@ -493,7 +493,7 @@ fn committed_world_events_address_the_bound_actor_after_restore() {
     world.events[0].payload = Value::map([("recipient", "person:listener".into()), ("message", "private".into())]);
     DecisionCollector::observe_events(&mut restored, &world.events.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
     restored.step(2, 100).unwrap();
-    assert_eq!(restored.beliefs["agent:listener"].get("person:listener", "heard"), &"news".into());
+    assert_eq!(restored.beliefs["agent:listener"].get("person:listener", "heard"), "news".into());
 }
 
 #[test]
@@ -747,7 +747,8 @@ fn committed_events_reach_the_kernel_once_per_scope_through_the_composition() {
 
     // What B4 perceived waits in the queue for the kernel's next cycle (spec 5.3, steps 3 and 4).
     kernel.step(2, 100).unwrap();
-    let episodes: Vec<&str> = kernel.beliefs["agent:reader"].episodes.iter().map(|o| o.value.as_str().expect("text")).collect();
+    let all = kernel.beliefs["agent:reader"].episodes();
+    let episodes: Vec<&str> = all.iter().map(|o| o.value.as_str().expect("text")).collect();
     assert_eq!(episodes, vec!["first", "second"], "each committed event is perceived once: the first at B2, the second at B4");
 
     // The kernel's cursor for the composition's world is where the composition's own is (its checkpoint, and the

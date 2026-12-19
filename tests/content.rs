@@ -150,7 +150,7 @@ fn beliefs_fade_by_content_rule_and_a_forgotten_fact_invalidates_the_plan() {
     assert_eq!(kernel.plans["agent:1"].steps, vec!["travel_to_market", "trade_at_market"]);
     kernel.step(3, 100).unwrap();
     // 1000 -> 700 -> 400 -> 100, at or below the floor of 200: forgotten, never fabricated back.
-    assert_eq!(kernel.beliefs["agent:1"].get("market", "has_food"), &Value::Unknown);
+    assert_eq!(kernel.beliefs["agent:1"].get("market", "has_food"), Value::Unknown);
     // The route belief is exempt (per_tick 0 beats the wildcard), and the plan that needed the stock is void.
     assert_eq!(kernel.beliefs["agent:1"].confidence("route:settlement>market", "open"), 1000);
     assert!(kernel.plans.get("agent:1").map_or(true, |p| !p.valid || p.steps != vec!["travel_to_market", "trade_at_market"]));

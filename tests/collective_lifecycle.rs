@@ -521,7 +521,7 @@ fn a_failed_step_brings_the_configured_response() {
     assert_eq!(escalated, vec![("assignment.0".to_string(), "GATE_JAMMED".to_string())]);
     step_once(&mut k);
     step_once(&mut k);
-    assert_eq!(k.beliefs["agent:guard_b"].get("collective:watch", collective::ASSIGNMENT_ESCALATED), &Value::from("failed"), "the leader learns of it as an observation");
+    assert_eq!(k.beliefs["agent:guard_b"].get("collective:watch", collective::ASSIGNMENT_ESCALATED), Value::from("failed"), "the leader learns of it as an observation");
     assert_eq!(k.assignments.len(), 1, "a suspended step is not handed out again");
     assert!(k.take_dispatched().is_empty());
 

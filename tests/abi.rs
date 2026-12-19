@@ -94,7 +94,7 @@ fn an_observation_goes_in_an_intent_comes_out_and_its_outcome_goes_in() {
         // makes possible leaves as an executor intent.
         assert_eq!(send(inst, r#"{"type":"observation","recipient":"agent:c1","subject":"ridge","predicate":"reachable","value":true,"tick":2,"source":"host","confidence":1000}"#), AL_OK);
         assert_eq!(al_step(inst, 3, 100), AL_OK);
-        assert_eq!(kernel(inst).beliefs["agent:c1"].get("ridge", "reachable"), &Value::Bool(true));
+        assert_eq!(kernel(inst).beliefs["agent:c1"].get("ridge", "reachable"), Value::Bool(true));
         let out = polled(inst);
         assert_eq!(out.iter().map(kind).collect::<Vec<_>>(), ["intent"]);
         let intent = &out[0];
@@ -150,7 +150,7 @@ fn a_full_queue_an_unknown_message_and_a_malformed_one_are_each_answered_with_th
         assert_eq!(send(inst, &observation(3)), AL_OK);
         assert_eq!(al_step(inst, 2, 100), AL_OK);
         let beliefs = &kernel(inst).beliefs["agent:c1"];
-        assert!((1..=3).all(|n| beliefs.get(&format!("post:{n}"), "manned") == &Value::Bool(true)));
+        assert!((1..=3).all(|n| beliefs.get(&format!("post:{n}"), "manned") == Value::Bool(true)));
 
         // A message of a type the kernel does not take is refused; it was accepted and dropped.
         assert_eq!(send(inst, r#"{"type":"weather.report","rain":true}"#), AL_UNSUPPORTED);
@@ -806,7 +806,7 @@ fn host_adapter_supports_observe_interrupt_checkpoint_and_publish_interest() {
     // Execute delivers check_gate intent to the adapter.
     k.step_with_adapter(1, 10, &mut adapter).unwrap();
     assert_eq!(k.agents["agent:1"].fidelity, FidelityProfile::Embodied, "publish_interest drove fidelity transition");
-    assert_eq!(k.beliefs["agent:1"].get("gate", "open"), &Value::Bool(true), "observe delivered host observation");
+    assert_eq!(k.beliefs["agent:1"].get("gate", "open"), Value::Bool(true), "observe delivered host observation");
     assert_eq!(adapter.executed.len(), 1, "execute handed dispatched intent to host adapter");
     let intent_id = adapter.executed[0].intent_id.clone();
 

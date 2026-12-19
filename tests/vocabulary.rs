@@ -502,7 +502,7 @@ fn a_package_loads_and_runs_with_no_vocabulary_at_all() {
     assert_eq!(kernel.agents["agent:1"].current_goal.as_deref(), Some("acquire_food"));
     assert_eq!(kernel.plans["agent:1"].steps, vec!["travel_to_market", "trade_at_market"]);
     // The collective sent a guard to the gate on the captain's belief, and the order arrived as a belief.
-    assert_eq!(kernel.beliefs["agent:guard1"].get("gate", "ordered_to"), &Value::Bool(true));
+    assert_eq!(kernel.beliefs["agent:guard1"].get("gate", "ordered_to"), Value::Bool(true));
     // A name no vocabulary holds does not stop it either.
     let mut odd = reference();
     odd.actions[0].required_capabilities.insert("never_declared".into());

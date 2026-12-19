@@ -5,7 +5,7 @@
 //! All three are content. A kernel with none of it behaves exactly as before.
 
 use crate::agency::{AssignmentRecord, AssignmentStatus, CollectiveAgent};
-use crate::beliefs::{BeliefStore, Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
+use crate::beliefs::{Observation, PerceptionRecipients, PerceptionRule, PerceptionSource};
 use crate::fidelity::FidelityCheckpoint;
 use crate::kernel::AnimusKernel;
 use crate::types::{AgentLifecycle, FidelityProfile};
@@ -541,10 +541,10 @@ impl AnimusKernel {
 
     /// The most confident integer belief about `{target}.<predicate>` among the collective's sources.
     fn collective_factor(&self, sources: &[String], target: &str, predicate: &str) -> Option<(i64, String)> {
-        let key = (target.to_string(), predicate.to_string());
+        let key = self.no_beliefs.key_of(target, predicate)?;
         sources
             .iter()
-            .filter_map(|s| self.beliefs.get(s).and_then(|b| b.beliefs.get(&key)).and_then(|b| b.value.as_int().map(|v| (b.confidence, v, s.clone()))))
+            .filter_map(|s| self.beliefs.get(s).and_then(|b| b.row(key)).and_then(|b| b.value.as_int().map(|v| (b.confidence, v, s.clone()))))
             .max_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)))
             .map(|(_, v, s)| (v, s))
     }
@@ -653,12 +653,13 @@ impl AnimusKernel {
             if def.speaks_for.is_none() {
                 // A collective is not an actor: the wake is nothing for it (ANIMUS-WP2 3.5 point 1's letter).
                 self.wake(&def.id);
-                self.beliefs.get_or_insert_with(def.id.clone(), || BeliefStore::new(64));
+                let store = self.new_store();
+                self.beliefs.get_or_insert_with(def.id.clone(), || store);
             }
             let sources = self.collective_sources(&def);
-            let empty = BeliefStore::default();
+            let empty = &self.no_beliefs;
             let targets: BTreeSet<String> =
-                sources.iter().flat_map(|s| self.beliefs.get(s).unwrap_or(&empty).subjects_with(&def.target_believed, def.target_equals.as_ref())).map(str::to_string).collect();
+                sources.iter().flat_map(|s| self.beliefs.get(s).unwrap_or(empty).subjects_with(&def.target_believed, def.target_equals.as_ref())).collect();
             let candidates: Vec<UtilityCandidate> = targets
                 .iter()
                 .filter(|t| self.collective_cooldowns.get(&(def.id.clone(), (*t).clone())).map_or(true, |until| now >= *until))
@@ -753,10 +754,10 @@ impl AnimusKernel {
             .into_iter()
             .map(|s| {
                 Value::map([
+                    ("available", bs.get(&s, AFFORDANCE_AVAILABLE)),
+                    ("offers", bs.get(&s, AFFORDANCE_OFFERS)),
+                    ("at", bs.get(&s, AFFORDANCE_AT)),
                     ("id", s.into()),
-                    ("available", bs.get(&s, AFFORDANCE_AVAILABLE).clone()),
-                    ("offers", bs.get(&s, AFFORDANCE_OFFERS).clone()),
-                    ("at", bs.get(&s, AFFORDANCE_AT).clone()),
                 ])
             })
             .collect()

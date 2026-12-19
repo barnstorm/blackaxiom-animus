@@ -113,7 +113,7 @@ fn equal_facts_and_different_preferences_give_different_goals() {
         tell(&mut k, id, "raiders.near", 200, 0);
     }
     k.step(1, 10).unwrap();
-    let held = |id: &str| k.beliefs[id].beliefs.values().map(|b| (b.subject.clone(), b.predicate.clone(), b.value.clone())).collect::<Vec<_>>();
+    let held = |id: &str| k.beliefs[id].beliefs().into_iter().map(|b| (b.subject.clone(), b.predicate.clone(), b.value.clone())).collect::<Vec<_>>();
     assert_eq!(held("agent:bold"), held("agent:wary"), "the facts each holds are the same");
     assert_eq!(k.agents["agent:bold"].current_goal.as_deref(), Some("goal:hunt"));
     assert_eq!(k.agents["agent:wary"].current_goal.as_deref(), Some("goal:guard"));

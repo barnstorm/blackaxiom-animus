@@ -283,8 +283,8 @@ fn the_same_action_is_taken_from_a_graph_world_and_a_contract_world() {
     graph.step(1, 100).unwrap();
     contract.step(1, 100).unwrap();
     for k in [&graph, &contract] {
-        assert_eq!(k.beliefs["agent:1"].get("forge", "offers"), &Value::List(vec!["example:smith".into()]), "what the forge offers, as the world said it");
-        assert_eq!(k.beliefs["agent:1"].get("yard", "offers"), &Value::List(vec!["example:trade".into()]));
+        assert_eq!(k.beliefs["agent:1"].get("forge", "offers"), Value::List(vec!["example:smith".into()]), "what the forge offers, as the world said it");
+        assert_eq!(k.beliefs["agent:1"].get("yard", "offers"), Value::List(vec!["example:trade".into()]));
     }
     assert_eq!(graph.beliefs["agent:1"].get("yard", "offers"), contract.beliefs["agent:1"].get("yard", "offers"), "the same beliefs from both worlds");
     let (from_graph, from_contract) = (graph.take_dispatched(), contract.take_dispatched());

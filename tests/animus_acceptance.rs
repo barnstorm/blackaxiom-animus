@@ -498,7 +498,7 @@ fn animus_100pct_modules_query_dag_scheduler_traces_and_full_restore() {
     let snap = k.export_snapshot();
     let mut restored = AnimusKernel::new(KernelConfig::new("full_animus", 5));
     restored.restore_snapshot(&snap).unwrap();
-    assert_eq!(restored.beliefs["agent:1"].get("forge", "ready"), &Value::Bool(true));
+    assert_eq!(restored.beliefs["agent:1"].get("forge", "ready"), Value::Bool(true));
     assert!(restored.fidelity.leases.current("agent:1").is_some());
 
     // 6. Reference Faction/Task assignment module (spec 14.2)

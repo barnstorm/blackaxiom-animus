@@ -347,7 +347,7 @@ fn an_v039_an_abort_restores_what_the_cycle_changed() {
     assert_eq!(k.agents["agent:1"].current_goal.as_deref(), Some("goal:open"));
     assert_eq!(k.plans["agent:1"].steps, vec!["action:open"]);
     assert_eq!((k.agents["agent:1"].needs.get("hunger"), agents["agent:1"].needs.get("hunger")), (Some(&7), None), "the need advanced");
-    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), &true.into(), "the waiting belief was formed");
+    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), true.into(), "the waiting belief was formed");
     assert!(k.event_log.len() > log.len(), "the cycle logged its decisions");
     assert_eq!(k.intents.len(), 1, "the intent is in the journal");
     let reached = k.state_hash();
@@ -376,7 +376,7 @@ fn an_v039_an_abort_restores_what_the_cycle_changed() {
     // decides as that one did.
     k.prepare_provisional("tx:1").unwrap();
     k.step(1, 100).unwrap();
-    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), &true.into(), "the waiting belief is formed now");
+    assert_eq!(k.beliefs["agent:1"].get("door", "closed"), true.into(), "the waiting belief is formed now");
     assert_eq!(k.plans["agent:1"].steps, vec!["action:open"]);
     assert_eq!(k.take_dispatched().len(), 1);
     assert_eq!(k.state_hash(), reached, "tick for tick, the same state the aborted cycle reached: nothing of it leaks into the next");

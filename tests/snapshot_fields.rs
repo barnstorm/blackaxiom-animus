@@ -316,7 +316,7 @@ fn fixture() -> AnimusKernel {
     k.interrupt_for_urgent("agent:4", "routine", "patrol_reorder").unwrap();
     assert_eq!(k.activities["activity.1"].interruption_cause.as_deref(), Some("patrol_reorder"));
     assert_eq!(k.assignments.len(), 3, "the collective sent all three members somewhere");
-    assert!(k.beliefs["agent:1"].get("site:b", "ordered_to") == &Value::Bool(true), "the order reached agent:1");
+    assert!(k.beliefs["agent:1"].get("site:b", "ordered_to") == Value::Bool(true), "the order reached agent:1");
     // A fidelity transition at a safe point (agent:5 has nothing out), one applied at once (agent:1's intent
     // failed, so it is at one), and a request waiting for a safe point (agent:3 has an intent out).
     assert!(k.request_fidelity("agent:5", FidelityProfile::Embodied, Some("executor:host")).unwrap().is_some(), "a transition at a safe point");
@@ -958,7 +958,7 @@ fn memory_bounds_proposals_leases_and_cohorts_restore_as_saved() {
         }
         x.step(2, 100).unwrap();
     }
-    assert_eq!(r.beliefs["agent:1"].episodes, k.beliefs["agent:1"].episodes);
+    assert_eq!(r.beliefs["agent:1"].episodes(), k.beliefs["agent:1"].episodes());
     assert_eq!(r.state_hash(), k.state_hash());
 }
 

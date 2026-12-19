@@ -208,13 +208,13 @@ fn the_kernel_asks_the_world_about_space_and_keeps_its_ids_opaque() {
     k.start().unwrap();
     k.step(1, 100).unwrap();
     let bs = &k.beliefs["agent:a"];
-    assert_eq!(bs.get("mine shaft:2", AFFORDANCE_OFFERS), &Value::List(vec!["dig".into()]));
-    assert_eq!(bs.get("mine shaft:2", "within"), &"hill".into());
-    assert_eq!(bs.get("mine shaft:2", "capacity"), &3.into());
-    assert_eq!(bs.get("mine shaft:2", "hazard"), &Value::List(vec![]));
-    assert_eq!(bs.get("mine shaft:2", "access"), &Value::Unknown, "what the place did not say is unknown, not invented");
-    assert_eq!(bs.get("mine shaft:2", "route"), &route, "the estimate as the world gave it");
-    let evidence = bs.beliefs[&("mine shaft:2".to_string(), "route".to_string())].evidence.clone();
+    assert_eq!(bs.get("mine shaft:2", AFFORDANCE_OFFERS), Value::List(vec!["dig".into()]));
+    assert_eq!(bs.get("mine shaft:2", "within"), "hill".into());
+    assert_eq!(bs.get("mine shaft:2", "capacity"), 3.into());
+    assert_eq!(bs.get("mine shaft:2", "hazard"), Value::List(vec![]));
+    assert_eq!(bs.get("mine shaft:2", "access"), Value::Unknown, "what the place did not say is unknown, not invented");
+    assert_eq!(bs.get("mine shaft:2", "route"), route, "the estimate as the world gave it");
+    let evidence = bs.belief("mine shaft:2", "route").unwrap().evidence.clone();
     assert_eq!(evidence.get("provider"), Some(&"tiny:space".into()));
     assert_eq!(evidence.get("query").and_then(|q| q.get("who")), Some(&"person:a".into()), "asked in the actor's name");
     // The ids reached the world exactly as the actor uses them, and the route was asked in the actor's name.

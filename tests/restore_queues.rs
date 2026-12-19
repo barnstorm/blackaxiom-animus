@@ -95,6 +95,6 @@ fn a_snapshot_from_before_the_queues_were_saved_loads_with_none() {
     old.start().unwrap();
     old.step(10, 100).unwrap();
     assert!(scheduled(&old).is_empty(), "nothing was scheduled in a save that keeps no queue");
-    assert!(old.beliefs["agent:a"].beliefs.is_empty(), "and nothing was pending");
+    assert!(old.beliefs["agent:a"].is_empty(), "and nothing was pending");
     assert_eq!(old.schedule_event(1, 0, "check", "agent:a"), 1, "the token counter starts afresh");
 }

@@ -336,7 +336,7 @@ fn belief_request(holder: &str, subject: &str, predicate: &str, value: Value, co
 /// (`core:set_belief`: the holder, the proposition, the confidence it was observed at, the observation's source
 /// and the perception rule as the channel). The kernel keeps the belief locally: it is the projection (NEXUS
 fn held(k: &AnimusKernel, subject: &str, predicate: &str) -> animus::Belief {
-    k.beliefs["agent:a"].beliefs[&(subject.to_string(), predicate.to_string())].clone()
+    k.beliefs["agent:a"].belief(subject, predicate).unwrap().clone()
 }
 
 fn publish_stock(world: &BeliefWorld, amount: i64) {

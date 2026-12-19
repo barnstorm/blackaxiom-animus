@@ -459,7 +459,7 @@ impl AgentActionDef {
             return (vec![self.to_goap()], false);
         }
         let (bindings, truncated) = self.bindings(beliefs, location);
-        (bindings.iter().map(|b| self.bound(b)).collect(), truncated)
+        (bindings.iter().map(|b| self.bound(&b)).collect(), truncated)
     }
 
     /// As [`ground_at`](Self::ground_at), each with its place in that order, without those that need what `facts` say
@@ -468,7 +468,8 @@ impl AgentActionDef {
         let (bindings, truncated) = if self.parameters.is_empty() { (Bindings::none(), false) } else { self.bindings(beliefs, location) };
         // An action of negative cost is left for the search to refuse.
         let ruled_out = |fact: &str, wanted: &Value| self.cost >= 0 && facts.rule_out(fact, wanted);
-        let usable = |(i, targets): (usize, &[&str])| {
+        let usable = |(i, targets): (usize, Vec<&str>)| {
+            let targets = &targets[..];
             let preconditions = self.filled(&self.preconditions, targets);
             (!preconditions.iter().any(|(fact, wanted)| ruled_out(fact, wanted)))
                 .then(|| (i, GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions, effects: self.filled(&self.predicted_effects, targets) }))
@@ -486,11 +487,11 @@ impl AgentActionDef {
         if self.parameters.is_empty() {
             return (self.id == step).then(|| self.to_goap());
         }
-        self.bindings(beliefs, location).0.iter().find(|b| self.bound_id(b) == step).map(|b| self.bound(b))
+        self.bindings(beliefs, location).0.iter().find(|b| self.bound_id(b) == step).map(|b| self.bound(&b))
     }
 
     /// The bindings of the action's parameters that the beliefs hold, in the order `ground_at` gives them.
-    fn bindings<'a>(&self, beliefs: &'a BeliefStore, location: Option<&str>) -> (Bindings<'a>, bool) {
+    fn bindings(&self, beliefs: &BeliefStore, location: Option<&str>) -> (Bindings, bool) {
         let mut truncated = false;
         let mut bindings = Bindings::none();
         for p in &self.parameters {
@@ -500,7 +501,7 @@ impl AgentActionDef {
                     let held = beliefs.get(c, predicate);
                     match wanted {
                         Value::Str(w) if w == "$location" => location.map_or(false, |l| held.as_str() == Some(l)),
-                        w => held == w,
+                        w => held == *w,
                     }
                 })
             });
@@ -517,8 +518,8 @@ impl AgentActionDef {
                         truncated = true;
                         break 'outer;
                     }
-                    next.targets.extend_from_slice(b);
-                    next.targets.push(*c);
+                    next.targets.extend(b.iter().map(|t| t.to_string()));
+                    next.targets.push(c.clone());
                     next.count += 1;
                 }
             }
@@ -571,20 +572,20 @@ impl AgentActionDef {
 }
 
 /// What an action's first parameters may be bound to: `count` bindings side by side, of `width` targets each.
-struct Bindings<'a> {
-    targets: Vec<&'a str>,
+struct Bindings {
+    targets: Vec<String>,
     width: usize,
     count: usize,
 }
 
-impl<'a> Bindings<'a> {
+impl Bindings {
     /// The one binding of no parameters.
     fn none() -> Self {
         Bindings { targets: Vec::new(), width: 0, count: 1 }
     }
 
-    fn iter(&self) -> impl Iterator<Item = &[&'a str]> {
-        (0..self.count).map(|i| &self.targets[i * self.width..(i + 1) * self.width])
+    fn iter(&self) -> impl Iterator<Item = Vec<&str>> {
+        (0..self.count).map(|i| self.targets[i * self.width..(i + 1) * self.width].iter().map(String::as_str).collect())
     }
 }
 
@@ -861,12 +862,12 @@ pub fn check_step(agent: &AgentRecord, beliefs: &BeliefStore, actions: &[AgentAc
     for p in &def.parameters {
         let Some(target) = params.get(&p.name).and_then(Value::as_str) else { return Err("UNBELIEVED_BINDING") };
         let held = beliefs.get(target, &p.believed);
-        let believed = *held != Value::Unknown && p.equals.as_ref().map_or(true, |e| held == e);
+        let believed = held != Value::Unknown && p.equals.as_ref().map_or(true, |e| held == *e);
         let also = p.also.iter().all(|(predicate, wanted)| {
             let held = beliefs.get(target, predicate);
             match wanted {
                 Value::Str(w) if w == "$location" => agent.location.as_deref().map_or(false, |l| held.as_str() == Some(l)),
-                w => held == w,
+                w => held == *w,
             }
         });
         if !believed || !also {

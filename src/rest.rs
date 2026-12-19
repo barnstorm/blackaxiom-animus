@@ -10,7 +10,7 @@
 //! restored tick ([`AnimusKernel::rebuild_rest`]). A prepared transaction captures it with the rest of the
 //! cycle and an abort puts it back.
 
-use crate::beliefs::{BeliefDecayRule, BeliefStore, InferenceRule};
+use crate::beliefs::{BeliefDecayRule, BeliefStore, Fading, InferenceRule};
 use crate::motivation::NeedRule;
 use crate::types::{AgentLifecycle, AgentRecord};
 use nexus::{SharedMap, Tick};
@@ -35,6 +35,10 @@ pub(crate) struct Rest {
     /// No need is named by two rules in `rules_seen.0`. While this is false no actor may rest, so the closed
     /// form of 3.4 is never used with two rules on one need.
     pub(crate) closed_form: bool,
+    /// `rules_seen.1` in labels, in the same order.
+    pub(crate) inferences: Vec<crate::beliefs::CompiledInference>,
+    /// `rules_seen.2` as a table: how a predicate fades for an archetype.
+    pub(crate) decay: DecayTable,
 }
 
 impl Default for Rest {
@@ -46,6 +50,8 @@ impl Default for Rest {
             walk_at: None,
             rules_seen: (Vec::new(), Vec::new(), Vec::new()),
             closed_form: true,
+            inferences: Vec::new(),
+            decay: DecayTable::default(),
         }
     }
 }
@@ -191,6 +197,15 @@ impl AnimusKernel {
         let closed_form = closed_form_of(&self.need_rules);
         self.rest.rules_seen = (self.need_rules.clone(), self.inference_rules.clone(), self.belief_decay.clone());
         self.rest.closed_form = closed_form;
+        self.compile_rules();
+    }
+
+    /// The inference and decay rules in labels: done when the rules change, never where they are run.
+    fn compile_rules(&mut self) {
+        let (types, inference, decay) = (&self.fact_types, &self.inference_rules, &self.belief_decay);
+        let (inferences, decay) = self.labels.write(|space| (inference.iter().map(|r| r.compile(types, space)).collect(), DecayTable::compile(decay, space)));
+        self.rest.inferences = inferences;
+        self.rest.decay = decay;
     }
 
     /// The tick's visit (3.6): walks `awake` in key order with a cursor, not a list made beforehand, so an
@@ -222,20 +237,25 @@ impl AnimusKernel {
                 continue;
             }
             // -- today's loop body, unchanged, for this one actor --
-            let archetype = self.agents.get(&id).map(|a| a.archetype.clone()).unwrap_or_default();
+            let archetype = self.agents.get(&id).and_then(|a| self.labels.find(&a.archetype)).unwrap_or(nexus::Label::NONE);
+            let decay = &self.rest.decay;
             let mut inferred: Vec<(String, String, String)> = Vec::new();
             if let Some(bs) = self.beliefs.get_mut(&id) {
                 // Fading is the kernel's own working state (spec 8) and is not put to the world: the world's
                 // record keeps the last confidence committed for the belief.
-                let gone = bs.fade(now, &archetype, &self.belief_decay);
+                let gone = if decay.is_empty() && !bs.rows().iter().any(|row| row.expiry_tick.is_some()) { Vec::new() } else { bs.fade_by(now, |predicate| decay.fading(archetype, predicate)) };
                 inferred = bs
-                    .apply_inferences(now, &self.inference_rules)
+                    .infer(now, &self.rest.inferences)
                     .into_iter()
+                    .map(|n| &self.inference_rules[n])
                     .map(|r| (r.id.clone(), r.output_subject.clone(), r.output_predicate.clone()))
                     .collect();
-                if let Some(plan) = self.plans.get_mut(&id) {
-                    for key in &gone {
-                        plan.notify_fact_changed(key);
+                if !gone.is_empty() {
+                    if let Some(plan) = self.plans.get_mut(&id) {
+                        let space = self.labels.read();
+                        for key in &gone {
+                            plan.notify_fact_changed(&format!("{}.{}", space.name(key.subject()), space.name(key.predicate())));
+                        }
                     }
                 }
             }
@@ -260,14 +280,7 @@ impl AnimusKernel {
             // and its stored needs are true for this one.
             let may_rest = self.rest.closed_form
                 && inferred.is_empty()
-                && self.beliefs.get(&id).map_or(true, |bs| {
-                    !bs.beliefs.iter().any(|((_, predicate), b)| {
-                        b.expiry_tick.is_some()
-                            || (!b.inferred
-                                && BeliefDecayRule::select(&self.belief_decay, &archetype, predicate)
-                                    .is_some_and(|r| r.per_tick > 0))
-                    })
-                });
+                && self.beliefs.get(&id).map_or(true, |bs| !bs.fades(|predicate| self.rest.decay.fading(archetype, predicate)));
             if may_rest {
                 self.rest.awake.remove(&id);
                 self.rest.needs_as_of.insert(id.clone(), now);
@@ -291,7 +304,50 @@ impl AnimusKernel {
             rest.awake.insert(id, ());
         }
         self.rest = rest;
+        self.compile_rules();
     }
 }
 
 use crate::kernel::AnimusKernel;
+
+/// How beliefs fade, as a table (spec 8): what [`BeliefDecayRule::select`] answers, found by key. The most specific
+/// rule governs: archetype and predicate, then predicate alone, then archetype alone, then every belief. Of two
+/// rules as specific, the first listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecayTable {
+    both: nexus::KeyMap<(nexus::Label, nexus::Label), Fading>,
+    predicate: nexus::KeyMap<nexus::Label, Fading>,
+    archetype: nexus::KeyMap<nexus::Label, Fading>,
+    any: Option<Fading>,
+}
+
+impl DecayTable {
+    pub(crate) fn compile(rules: &[BeliefDecayRule], space: &mut nexus::LabelSpace) -> DecayTable {
+        let mut table = DecayTable::default();
+        for r in rules {
+            let fading = Fading { per_tick: r.per_tick, forget_at: r.forget_at };
+            let archetype = r.archetype.as_deref().map(|a| space.intern(a));
+            match (archetype, r.predicate.as_str()) {
+                (Some(a), "*") => drop(table.archetype.entry(a).or_insert(fading)),
+                (None, "*") => drop(table.any.get_or_insert(fading)),
+                (Some(a), p) => drop(table.both.entry((a, space.intern(p))).or_insert(fading)),
+                (None, p) => drop(table.predicate.entry(space.intern(p)).or_insert(fading)),
+            }
+        }
+        table
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.both.is_empty() && self.predicate.is_empty() && self.archetype.is_empty() && self.any.is_none()
+    }
+
+    /// How a belief about `predicate` fades for an actor of `archetype`.
+    pub(crate) fn fading(&self, archetype: nexus::Label, predicate: nexus::Label) -> Option<Fading> {
+        if !self.both.is_empty() {
+            if let Some(f) = self.both.get(&(archetype, predicate)) {
+                return Some(*f);
+            }
+        }
+        self.predicate.get(&predicate).or_else(|| self.archetype.get(&archetype)).copied().or(self.any)
+    }
+}

@@ -336,7 +336,7 @@ fn belief_request(holder: &str, subject: &str, predicate: &str, value: Value, co
 /// (`core:set_belief`: the holder, the proposition, the confidence it was observed at, the observation's source
 /// and the perception rule as the channel). The kernel keeps the belief locally: it is the projection (NEXUS
 fn held(k: &AnimusKernel, subject: &str, predicate: &str) -> animus::Belief {
-    k.beliefs["agent:a"].beliefs[&(subject.to_string(), predicate.to_string())].clone()
+    k.beliefs["agent:a"].belief(subject, predicate).unwrap().clone()
 }
 
 fn publish_stock(world: &BeliefWorld, amount: i64) {
@@ -358,7 +358,7 @@ fn ignoring(mut rule: PerceptionRule) -> PerceptionRule {
 }
 
 fn episodes(k: &AnimusKernel) -> usize {
-    k.beliefs["agent:a"].episodes.len()
+    k.beliefs["agent:a"].episode_count()
 }
 
 /// Where no world owns beliefs, a repeat leaves no trace: the belief keeps its tick and its evidence, nothing is
@@ -591,7 +591,7 @@ fn that_the_world_holds_a_belief_is_saved_with_it() {
     let saved = k.beliefs["agent:a"].to_value();
     assert!(nexus::json::encode(&saved).contains("\"placed\":true"));
     let back = animus::BeliefStore::from_value(&saved);
-    assert_eq!(back.beliefs[&("market:1".to_string(), "stock".to_string())], held(&k, "market:1", "stock"));
+    assert_eq!(back.belief("market:1", "stock").unwrap(), held(&k, "market:1", "stock"));
 }
 
 /// The word is part of the rule as a package says it: absent means remember, and a package without it reads and

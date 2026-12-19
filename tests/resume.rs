@@ -133,7 +133,7 @@ fn kernel() -> AnimusKernel {
 }
 
 fn raids(bs: &animus::beliefs::BeliefStore) -> Vec<(String, Tick)> {
-    bs.episodes.iter().map(|e| (e.value.as_str().unwrap_or("").to_string(), e.tick)).collect()
+    bs.episodes().iter().map(|e| (e.value.as_str().unwrap_or("").to_string(), e.tick)).collect()
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn company() -> AnimusKernel {
 
 /// The raids the resident heard of, and when (its told beliefs of the two sites are not raids).
 fn raids_of(k: &AnimusKernel) -> Vec<(String, Tick)> {
-    k.beliefs["agent:a"].episodes.iter().filter(|e| e.predicate == "raided_by").map(|e| (e.value.as_str().unwrap_or("").to_string(), e.tick)).collect()
+    k.beliefs["agent:a"].episodes().iter().filter(|e| e.predicate == "raided_by").map(|e| (e.value.as_str().unwrap_or("").to_string(), e.tick)).collect()
 }
 
 /// The decision events of the ticks after a restore, as the kernel's journal holds them.
@@ -339,7 +339,7 @@ fn a_restored_kernel_goes_on_as_the_uninterrupted_one_after_a_fidelity_change_an
     assert_eq!(k2.tick(), 4);
     assert_eq!(raids_of(&k2), raids_of(&k), "the same events, perceived at the same ticks");
     assert_eq!(raids_of(&k), vec![("voss".to_string(), 1), ("hale".to_string(), 2), ("pike".to_string(), 3), ("nash".to_string(), 4)]);
-    assert_eq!(k2.beliefs["agent:b"].get("site:y", "ordered_to"), &Value::Bool(true), "the order reached the watchman after the restore as before it");
+    assert_eq!(k2.beliefs["agent:b"].get("site:y", "ordered_to"), Value::Bool(true), "the order reached the watchman after the restore as before it");
     assert_eq!(events_after(&k2, 1), events_after(&k, 1), "the same decision events in the ticks after the restore");
     assert!(events_after(&k2, 1).iter().any(|e| e.2 == "plan.generated"), "the watchmen planned on their orders: {:?}", events_after(&k2, 1));
     let dispatched = |k: &AnimusKernel| k.intents.values().map(|i| (i.intent_id.clone(), i.agent_id.clone(), i.parameters.clone())).collect::<Vec<_>>();

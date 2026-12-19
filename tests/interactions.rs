@@ -213,7 +213,7 @@ fn an_actor_asks_the_world_as_itself_and_grounds_only_on_what_it_may_read() {
     );
     assert_eq!(hide.ground(&k.beliefs["agent:told"]).iter().map(|g| g.id.clone()).collect::<Vec<_>>(), vec!["action:hide?place=cellar"]);
     assert!(hide.ground(&k.beliefs["agent:not"]).is_empty(), "no candidate from a fact it may not read");
-    assert_eq!(k.beliefs["agent:not"].get("cellar", "offers"), &Value::Unknown);
+    assert_eq!(k.beliefs["agent:not"].get("cellar", "offers"), Value::Unknown);
 }
 
 // ---------------------------------------------------------------------------- two representations of a place
@@ -317,10 +317,10 @@ fn the_tick_discovers_the_same_interaction_in_two_representations_of_a_place() {
     let mut sent = vec![];
     for k in [&mut graph, &mut physical] {
         k.start().unwrap();
-        assert!(k.beliefs.get("agent:1").map_or(true, |b| b.get("forge", "offers") == &Value::Unknown), "nothing known before the tick");
+        assert!(k.beliefs.get("agent:1").map_or(true, |b| b.get("forge", "offers") == Value::Unknown), "nothing known before the tick");
         k.step(1, 10).unwrap();
         k.step(2, 10).unwrap();
-        assert_eq!(k.beliefs["agent:1"].get("forge", "offers"), &Value::List(vec!["example:smith".into()]));
+        assert_eq!(k.beliefs["agent:1"].get("forge", "offers"), Value::List(vec!["example:smith".into()]));
         let out = k.take_dispatched();
         assert_eq!(out.len(), 1, "{out:?}");
         sent.push((out[0].action_type.clone(), out[0].parameters.clone()));
