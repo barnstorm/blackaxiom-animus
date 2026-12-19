@@ -604,6 +604,10 @@ impl HeldReservation {
 /// Default ticks before an agent retries an action that failed on the same targets.
 pub const DEFAULT_FAILURE_COOLDOWN: Tick = 4;
 
+/// A goal proved out of reach is looked at again after this many ticks, though nothing the actor believes has changed:
+/// what else a plan may rest on (a capability granted, an action added) is not a belief.
+pub const OUT_OF_REACH_TICKS: Tick = 100;
+
 /// Belief receipts kept (oldest dropped first).
 pub const MAX_BELIEF_RECEIPTS: usize = 1024;
 
@@ -3256,13 +3260,41 @@ impl AnimusKernel {
         }
     }
 
-    /// Whether `goal_id` is currently blocked for `agent_id` by its goal `retry_policy` (backoff or exhausted).
+    /// Whether `goal_id` is currently blocked for `agent_id` by its goal `retry_policy` (backoff or exhausted), or,
+    /// with no policy of its own, because it was proved out of reach ([`Self::set_aside`]).
     fn goal_retry_blocked(&self, agent_id: &str, goal_id: &str, now: Tick) -> bool {
-        let Some(policy) = self.goal_retry_policies.get(goal_id) else { return false };
         let Some(&(attempts, until)) = self.goal_retry_state.get(&(agent_id.to_string(), goal_id.to_string())) else {
             return false;
         };
-        attempts >= policy.max_retries || now < until
+        self.goal_retry_policies.get(goal_id).is_some_and(|policy| attempts >= policy.max_retries) || now < until
+    }
+
+    /// Sets aside a goal the search proved no plan reaches (spec 9.2: "failure cooldowns"), so that the actor turns to
+    /// its next goal and does not search again for what it knows it cannot have. The proof rests on what the actor
+    /// believes and on the steps it may take: the goal is a candidate again when a belief changes
+    /// ([`Self::take_up_again`]) or a step's cooldown ends, and is looked at again in any case after
+    /// [`OUT_OF_REACH_TICKS`]. Kept with the goals' retry state, at no attempts.
+    fn set_aside(&mut self, aid: &str, goal_id: &str, now: Tick) {
+        let cooled = self.failure_cooldowns.of(aid).map(|(_, until)| *until).filter(|until| *until > now).min();
+        let until = now.saturating_add(OUT_OF_REACH_TICKS).min(cooled.unwrap_or(Tick::MAX));
+        let Some(beliefs) = self.beliefs.get_mut(aid) else { return };
+        beliefs.settle();
+        self.goal_retry_state.insert((aid.to_string(), goal_id.to_string()), (0, until));
+        self.wake(aid);
+        if let Some(a) = self.agents.get_mut(aid) {
+            a.next_decision_tick = a.next_decision_tick.min(now + 1);
+        }
+    }
+
+    /// The goals set aside are candidates again once the actor believes something else than it did.
+    fn take_up_again(&mut self, aid: &str) {
+        if self.goal_retry_state.is_empty() || self.beliefs.get(aid).is_some_and(BeliefStore::settled) {
+            return;
+        }
+        let aside: Vec<String> = self.goal_retry_state.of(aid).filter(|(_, (attempts, _))| *attempts == 0).map(|(goal, _)| goal.clone()).collect();
+        for goal in aside {
+            self.goal_retry_state.remove(&(aid.to_string(), goal));
+        }
     }
 
     /// Whether `executor_id` is permitted to carry out `action_id` under `action_executors` (spec §10.1, tw 407).
@@ -5059,7 +5091,7 @@ impl AnimusKernel {
         self.wake_at(actor);
         let bs = self.beliefs.at_mut(actor).expect("held");
         for key in held {
-            bs.row_mut(key).expect("held").placed = true;
+            bs.mark_placed(key, true);
         }
     }
 
@@ -5072,7 +5104,7 @@ impl AnimusKernel {
         self.wake(&agent_id);
         let bs = self.beliefs.get_mut(agent_id).expect("held");
         for key in placed {
-            bs.row_mut(key).expect("held").placed = false;
+            bs.mark_placed(key, false);
         }
     }
 
@@ -6006,6 +6038,7 @@ impl AnimusKernel {
                 self.beliefs.get_mut(&aid).unwrap().bind(&program.layout);
             }
             let (mut goals, actions, mut compiled) = (program.goals, program.defs, program.conditions);
+            self.take_up_again(&aid);
             // A goal the world ended for this actor, or whose goal retry_policy is cooling/exhausted (spec §9.2, tw 408),
             // is not its candidate again until permitted.
             let open = |g: &GoalDef| !self.agents[&aid].ended_goals.contains(&g.id) && !self.goal_retry_blocked(&aid, &g.id, now);
@@ -6375,6 +6408,12 @@ impl AnimusKernel {
                                 };
                                 self.record_stage_event(&aid, event::PLAN_REJECTED, &goal.id, reason, named, work);
                                 self.note_goal_failure(&aid, &goal, Some(reason));
+                                // Only what the kernel's own stages chose and proved: a provider or a host that
+                                // decides is offered every goal.
+                                let own = self.decision_point.is_none() && goal_provider == REFERENCE_PROVIDER && plan_provider == REFERENCE_PROVIDER;
+                                if own && reason == "PROVEN_INFEASIBLE" && goal.interruptible && !self.goal_retry_policies.contains_key(&goal.id) {
+                                    self.set_aside(&aid, &goal.id, now);
+                                }
                             }
                         }
                         }
@@ -7550,18 +7589,17 @@ impl AnimusKernel {
                     ),
                 );
             }
-            if !self.goal_retry_state.is_empty() {
-                m.insert(
-                    "goal_retry_state".into(),
-                    Value::List(
-                        self.goal_retry_state
-                            .iter()
-                            .map(|((agent, goal), (attempts, until))| {
-                                Value::map([("agent", agent.as_str().into()), ("goal", goal.as_str().into()), ("attempts", (*attempts as i64).into()), ("until", (*until).into())])
-                            })
-                            .collect(),
-                    ),
-                );
+            // A goal set aside is one no longer once a belief has changed: the next decision would say so.
+            let retries: Vec<Value> = self
+                .goal_retry_state
+                .iter()
+                .filter(|((agent, _), (attempts, _))| *attempts > 0 || self.beliefs.get(agent.as_str()).is_some_and(BeliefStore::settled))
+                .map(|((agent, goal), (attempts, until))| {
+                    Value::map([("agent", agent.as_str().into()), ("goal", goal.as_str().into()), ("attempts", (*attempts as i64).into()), ("until", (*until).into())])
+                })
+                .collect();
+            if !retries.is_empty() {
+                m.insert("goal_retry_state".into(), Value::List(retries));
             }
             // Proposals an Observation deployment emitted and the host has not taken (V-003): written when there are any.
             if !self.observation_proposals.is_empty() {
@@ -8142,11 +8180,19 @@ impl Restored {
                 agents.insert(id.to_string(), a);
             }
         }
-        let beliefs: Subjects<BeliefStore> = st
+        let mut beliefs: Subjects<BeliefStore> = st
             .get("beliefs")
             .and_then(Value::as_map)
             .map(|m| Subjects::from_pairs(labels.clone(), m.iter().map(|(id, bv)| (id.to_string(), BeliefStore::from_value_in(bv, labels.clone(), types.clone())))))
             .unwrap_or_else(|| Subjects::new(labels.clone()));
+        // Goals were set aside on what these actors believed, and they believe it still.
+        for ((agent, _), (attempts, _)) in goal_retry_state.iter() {
+            if *attempts == 0 {
+                if let Some(store) = beliefs.get_mut(agent) {
+                    store.settle();
+                }
+            }
+        }
         let mut plans = crate::plan::Plans::new(labels.clone());
         for (id, pv) in st.get("plans").and_then(Value::as_map).into_iter().flat_map(|m| m.iter()) {
             if let Some(plan) = ActivePlan::from_value(pv) {

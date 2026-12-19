@@ -438,6 +438,9 @@ pub struct BeliefStore {
     episodes: Arc<VecDeque<Shared<Obs>>>,
     pub max_episodes: usize,
     pub relationships: BTreeMap<String, i64>,
+    /// Whether no belief has come, gone or changed its value since [`settle`](Self::settle): what was proved from
+    /// the beliefs then is true of them still.
+    settled: bool,
 }
 
 impl Default for BeliefStore {
@@ -473,7 +476,7 @@ impl BeliefStore {
 
     /// A store whose names are labels of `labels`: what a kernel gives each of its actors.
     pub fn in_space(labels: Labels, types: Arc<FactTypes>, max_episodes: usize) -> Self {
-        BeliefStore { labels, types, positions: Arc::default(), rows: Arc::new(Vec::new()), sides: Arc::new(Vec::new()), episodes: Arc::new(VecDeque::new()), max_episodes: max_episodes.max(1), relationships: BTreeMap::new() }
+        BeliefStore { labels, types, positions: Arc::default(), rows: Arc::new(Vec::new()), sides: Arc::new(Vec::new()), episodes: Arc::new(VecDeque::new()), max_episodes: max_episodes.max(1), relationships: BTreeMap::new(), settled: false }
     }
 
     pub fn labels(&self) -> &Labels {
@@ -521,6 +524,7 @@ impl BeliefStore {
     }
 
     fn erase(&mut self, i: usize) {
+        self.settled = false;
         let rows = Arc::make_mut(&mut self.rows);
         let key = rows.swap_remove(i).key;
         Arc::make_mut(&mut self.sides).swap_remove(i);
@@ -567,9 +571,11 @@ impl BeliefStore {
         }
     }
 
-    /// The row about `key`, to write. The caller keeps what the row says consistent.
-    pub fn row_mut(&mut self, key: FactKey) -> Option<&mut FactRow> {
-        self.position(key).ok().map(|i| &mut Arc::make_mut(&mut self.rows)[i])
+    /// Marks whether the world holds the belief about `key` as the actor does. What the belief says is as it was.
+    pub(crate) fn mark_placed(&mut self, key: FactKey, placed: bool) {
+        if let Ok(i) = self.position(key) {
+            Arc::make_mut(&mut self.rows)[i].placed = placed;
+        }
     }
 
     /// The key of `subject.predicate`, when both are names the space holds: a fact about anything else is not held.
@@ -594,6 +600,14 @@ impl BeliefStore {
                 evidence: obs.evidence.clone(),
             }
         })
+    }
+
+    pub(crate) fn settle(&mut self) {
+        self.settled = true;
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        self.settled
     }
 
     /// Keeps `obs` in episodic memory, dropping the oldest episode over the bound.
@@ -661,6 +675,7 @@ impl BeliefStore {
     }
 
     fn write_row(&mut self, at: Result<usize, usize>, row: FactRow, side: Side) {
+        self.settled &= at.is_ok_and(|i| self.rows[i].value == row.value);
         let (rows, sides) = (Arc::make_mut(&mut self.rows), Arc::make_mut(&mut self.sides));
         match at {
             Ok(i) => {
@@ -696,6 +711,7 @@ impl BeliefStore {
         let changed = row.value != value;
         if changed {
             row.value = value;
+            self.settled = false;
         }
         row.confidence = confidence;
         row.updated_tick = tick;
