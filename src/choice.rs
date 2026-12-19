@@ -8,7 +8,6 @@
 
 use crate::beliefs::{cited_value, FactRow, Side};
 use crate::motivation::{GoalDef, UtilityBreakdown, UtilityInput};
-use crate::subjects::Subjects;
 use nexus::{Labels, Shared, Value};
 use std::sync::{Arc, OnceLock};
 
@@ -223,17 +222,22 @@ impl Basis {
 /// The explanation of each intent the kernel keeps one for, by the intent's id.
 #[derive(Clone, Debug)]
 pub struct Explanations {
-    rows: Subjects<Basis>,
+    rows: crate::rows::Rows<Basis>,
 }
 
 impl Explanations {
-    pub(crate) fn new(labels: Labels) -> Explanations {
-        Explanations { rows: Subjects::new(labels) }
+    pub(crate) fn new() -> Explanations {
+        Explanations { rows: crate::rows::Rows::new() }
     }
 
-    /// The same explanations, each as a host reads it, under another label space.
-    pub(crate) fn under(&self, labels: Labels) -> Explanations {
-        Explanations { rows: Subjects::from_pairs(labels, self.rows.iter().map(|(id, basis)| (id.clone(), Basis::read(basis.value().clone())))) }
+    /// The same explanations, each as a host reads it: what is kept when the label space they name beliefs in
+    /// is replaced.
+    pub(crate) fn as_read(&self) -> Explanations {
+        let mut rows = crate::rows::Rows::new();
+        for (_, id, basis) in self.rows.each() {
+            rows.insert(id.clone(), Basis::read(basis.value().clone()));
+        }
+        Explanations { rows }
     }
 
     pub fn get(&self, intent_id: &str) -> Option<&Value> {
@@ -269,7 +273,7 @@ impl Explanations {
     }
 
     pub(crate) fn remove(&mut self, intent_id: &str) {
-        self.rows.remove(intent_id);
+        self.rows.discard(intent_id);
     }
 }
 

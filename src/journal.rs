@@ -6,6 +6,7 @@ use crate::types::ActionIntent;
 use crate::vocabulary::event;
 use nexus::{Shared, Labels, Label};
 use crate::subjects::Subjects;
+use crate::rows::{Rows, RowNo};
 use std::collections::VecDeque;
 use std::ops::Deref;
 
@@ -63,13 +64,14 @@ impl<T: Clone + PartialEq> PartialEq for Retries<T> {
 }
 impl<T: Clone + Eq> Eq for Retries<T> {}
 
-/// Intent rows and a compact adjacency list per actor. A mutable borrow
-/// can change terminal status. Reconcile its one pending edge on next write.
+/// Intent rows, and for each actor the row numbers of its open intents. An intent's id is made when the intent
+/// is, so it is a row here and not a name in the label space. A mutable borrow can change terminal status.
+/// Reconcile its one pending edge on next write.
 #[derive(Clone, Debug)]
 pub struct IntentJournal {
-    all: Subjects<ActionIntent>,
-    open: Subjects<Vec<Label>>,
-    written: Option<Label>,
+    all: Rows<ActionIntent>,
+    open: Subjects<Vec<RowNo>>,
+    written: Option<RowNo>,
     count: usize,
 }
 
@@ -78,7 +80,7 @@ impl Default for IntentJournal {
 }
 
 impl Deref for IntentJournal {
-    type Target = Subjects<ActionIntent>;
+    type Target = Rows<ActionIntent>;
     fn deref(&self) -> &Self::Target { &self.all }
 }
 
@@ -86,16 +88,16 @@ impl IntentJournal {
     pub fn new() -> Self { Self::default() }
 
     pub fn in_space(labels: Labels) -> Self {
-        Self { all: Subjects::new(labels.clone()), open: Subjects::new(labels), written: None, count: 0 }
+        Self { all: Rows::new(), open: Subjects::new(labels), written: None, count: 0 }
     }
 
-    fn link(&mut self, key: Label) {
+    fn link(&mut self, key: RowNo) {
         let Some(intent) = self.all.at(key).filter(|i| !i.status.is_terminal()) else { return };
         self.open.get_or_insert_with(intent.agent_id.clone(), Vec::new).push(key);
         self.count += 1;
     }
 
-    fn unlink(&mut self, key: Label) {
+    fn unlink(&mut self, key: RowNo) {
         let Some(intent) = self.all.at(key) else { return };
         if let Some(row) = self.open.get_mut(&intent.agent_id) {
             if let Some(i) = row.iter().position(|k| *k == key) {
@@ -108,14 +110,13 @@ impl IntentJournal {
 
     pub fn insert(&mut self, id: String, intent: ActionIntent) {
         self.settle();
-        let key = self.all.labels().intern(&id);
-        if self.all.has(key) { self.unlink(key); }
-        self.all.put(key, &id, intent);
+        if let Some(key) = self.all.row_of(&id) { self.unlink(key); }
+        let key = self.all.insert(id, intent);
         self.link(key);
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut ActionIntent> {
-        let key = self.all.label_of(id)?;
+        let key = self.all.row_of(id)?;
         if self.written != Some(key) {
             self.settle();
             self.unlink(key);
@@ -126,13 +127,13 @@ impl IntentJournal {
 
     pub fn remove(&mut self, id: &str) {
         self.settle();
-        if let Some(key) = self.all.label_of(id) {
+        if let Some(key) = self.all.row_of(id) {
             self.unlink(key);
             self.all.take_at(key);
         }
     }
 
-    pub fn clear(&mut self) { *self = Self::in_space(self.all.labels().clone()); }
+    pub fn clear(&mut self) { *self = Self::in_space(self.open.labels().clone()); }
 
     pub fn open(&self) -> Vec<&ActionIntent> {
         let mut open: Vec<_> = self.open.values().flatten().filter_map(|k| self.all.at(*k)).chain(self.written_open()).collect();
