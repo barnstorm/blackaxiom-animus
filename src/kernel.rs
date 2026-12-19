@@ -805,6 +805,7 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("decision_profiles", "content"),
     ("decision_providers", "host"),
     ("reference", "host"),
+    ("programs", "rebuilt"),
     ("decision_records", "snapshot:/decision_records"),
     ("goal_choices", "snapshot:/goal_choices"),
     ("intent_basis", "snapshot:/intent_basis"),
@@ -878,6 +879,16 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("negotiations", "snapshot:/state/negotiations"),
 ];
 
+/// The public definition vectors also support manual configuration. Compare
+/// them once at a decision boundary, never per actor or per search.
+#[derive(Default)]
+struct Programs {
+    profiles: BTreeMap<String, ArchetypeProfile>,
+    completion: BTreeMap<String, crate::reference::GoapState>,
+    base: crate::compiled::Program,
+    by_profile: nexus::KeyMap<nexus::Label, crate::compiled::Program>,
+}
+
 pub struct AnimusKernel {
     pub cfg: KernelConfig,
     pub content: Option<ContentIdentity>,
@@ -949,6 +960,7 @@ pub struct AnimusKernel {
     decision_providers: BTreeMap<String, Box<dyn DecisionProvider>>,
     /// The kernel's own provider, under [`REFERENCE_PROVIDER`]: always there.
     reference: ReferenceProvider,
+    programs: Programs,
     /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): tick, subject, provider, stage,
     /// request hash, result hash, and result. It is the accepted result ledger of A12: saved in the snapshot
     /// (`/decision_records`, in the state hash) and given back by a restore, bounded by `MAX_DECISION_RECORDS` (the
@@ -1143,6 +1155,7 @@ impl AnimusKernel {
         self.no_beliefs = BeliefStore::in_space(labels.clone(), types.clone(), 1);
         self.labels = labels;
         self.fact_types = types;
+        self.compile_profiles();
         // What was compiled names the old space, and so does who is awake.
         self.rebuild_rest();
         self.rest.rules_seen = Default::default();
@@ -1209,6 +1222,7 @@ impl AnimusKernel {
             decision_profiles: BTreeMap::new(),
             decision_providers: BTreeMap::new(),
             reference: ReferenceProvider,
+            programs: Programs::default(),
             decision_records: Vec::new(),
             goal_choices: Subjects::new(labels.clone()),
             intent_basis: Subjects::new(labels.clone()),
@@ -3244,6 +3258,18 @@ impl AnimusKernel {
     fn plan_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::PlanRequest) -> Result<(crate::decision::PlanOutcome, PlanInput)> {
         let name = profile.and_then(|p| p.plan.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
         if name == REFERENCE_PROVIDER {
+            // A suffix repair can ask for a synthetic goal. Only use the
+            // pinned program for its own goal and action definitions.
+            let p = self.program_of(&request.agent_id);
+            if std::ptr::eq(&*request.actions, &*p.defs) {
+                if let Some(index) = p.goals.iter().position(|g| g == &request.goal) {
+                    let (result, cut, work) = crate::compiled::plan(
+                        &request.agent, &request.beliefs, &request.goal.id, &p.conditions[index].desired.facts,
+                        &p.defs, &p.actions, &request.excluded, request.budget, request.temporal.map(|tc| (tc, request.tick)),
+                    )?;
+                    return Ok((crate::decision::PlanOutcome { result, cut, work: Some(work) }, PlanInput::Request));
+                }
+            }
             return Ok((self.reference.plan(request)?, PlanInput::Request));
         }
         let request_hash = request.revision();
@@ -3896,6 +3922,7 @@ impl AnimusKernel {
         if !matches!(self.state, InstanceState::Ready | InstanceState::Paused) {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("cannot start from {}", self.state.as_str())));
         }
+        self.compile_profiles();
         self.state = InstanceState::Running;
         Ok(())
     }
@@ -5725,8 +5752,10 @@ impl AnimusKernel {
         }
         *decision_budget -= due.len();
         self.decision_work_spent += due.len();
-        // The goals and actions each profile offers, made once for the tick however many actors share it.
-        let mut offered: BTreeMap<Option<String>, (Shared<Vec<GoalDef>>, Shared<Vec<AgentActionDef>>, Shared<Vec<crate::compiled::CompiledGoal>>)> = BTreeMap::new();
+        if !due.is_empty() && (*self.programs.base.goals != self.goals || *self.programs.base.defs != self.actions
+            || self.programs.completion != self.goal_completion_predicates || self.programs.profiles != self.profiles) {
+            self.compile_profiles();
+        }
         for aid in due {
             // The actor's stored needs are settled before anything of its decision reads them (3.5 point 2).
             self.wake(&aid);
@@ -5740,18 +5769,15 @@ impl AnimusKernel {
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
             let mut awaiting_outcome = !self.intents.open_of(&aid).is_empty();
-            let (mut goals, actions, mut compiled) = if self.profile_is_missing(&aid) {
-                Default::default()
+            let program = if self.profile_is_missing(&aid) {
+                crate::compiled::Program::default()
             } else {
-                let profile = self.profile_id_of(&aid).map(str::to_string);
-                if !offered.contains_key(&profile) {
-                    let (goals, actions) = self.offered_by(profile.as_deref());
-                    // The goals as they are evaluated: compiled once for everyone of the profile.
-                    let compiled = self.labels.write(|space| goals.iter().map(|g| crate::compiled::CompiledGoal::compile(g, self.goal_completion_predicates.get(&g.id), &self.fact_types, space)).collect::<Vec<_>>());
-                    offered.insert(profile.clone(), (Shared::new(goals), Shared::new(actions), Shared::new(compiled)));
-                }
-                offered[&profile].clone()
+                self.program_of(&aid).clone()
             };
+            if self.beliefs.get(&aid).is_some_and(|bs| !bs.uses(&program.layout)) {
+                self.beliefs.get_mut(&aid).unwrap().bind(&program.layout);
+            }
+            let (mut goals, actions, mut compiled) = (program.goals, program.defs, program.conditions);
             // A goal the world ended for this actor, or whose goal retry_policy is cooling/exhausted (spec §9.2, tw 408),
             // is not its candidate again until permitted.
             let open = |g: &GoalDef| !self.agents[&aid].ended_goals.contains(&g.id) && !self.goal_retry_blocked(&aid, &g.id, now);
@@ -6483,6 +6509,32 @@ impl AnimusKernel {
             .map(String::as_str)
             .or_else(|| self.agents.get(agent_id).map(|a| a.archetype.as_str()))
             .or_else(|| self.collectives.contains_key(agent_id).then_some("collective"))
+    }
+
+    fn compile_profiles(&mut self) {
+        self.programs = self.labels.write(|space| {
+            let mut compile = |id| {
+                let (goals, defs) = self.offered_by(id);
+                crate::compiled::Program::compile(goals, defs, &self.goal_completion_predicates, &self.fact_types, space)
+            };
+            let base = compile(None);
+            let profiles: Vec<_> = self.profiles.keys().map(|id| (id, compile(Some(id.as_str())))).collect();
+            Programs {
+                profiles: self.profiles.clone(),
+                completion: self.goal_completion_predicates.clone(),
+                base,
+                by_profile: profiles.into_iter().map(|(id, p)| (space.intern(id),p)).collect(),
+            }
+        });
+        for id in self.agents.keys() {
+            let layout = self.program_of(id).layout.clone();
+            if let Some(bs) = self.beliefs.get_mut(id) { bs.bind(&layout); }
+        }
+    }
+
+    fn program_of(&self, agent: &str) -> &crate::compiled::Program {
+        self.profile_id_of(agent).and_then(|id| self.labels.find(id))
+            .and_then(|label| self.programs.by_profile.get(&label)).unwrap_or(&self.programs.base)
     }
 
     /// The goals and actions the profile offers; all the kernel has when no such profile is registered.

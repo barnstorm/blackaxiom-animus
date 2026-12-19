@@ -365,6 +365,40 @@ pub struct Fading {
     pub forget_at: i64,
 }
 
+/// A profile assigns each statically known fact a compact column number.
+/// Actor rows contain offsets only for their own profile. A missing value
+/// costs one sentinel, without allocating evidence or a dummy belief.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Columns {
+    pub slots: nexus::KeyMap<FactKey, usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Positions {
+    layout: Arc<Columns>,
+    offsets: Vec<usize>,
+    // Runtime subjects (e.g. the target of a grounded action).
+    dynamic: nexus::KeyMap<FactKey, usize>,
+}
+
+impl Positions {
+    fn put(&mut self, key: FactKey, i: usize) {
+        if let Some(&col) = self.layout.slots.get(&key) {
+            self.offsets[col] = i;
+        } else {
+            self.dynamic.insert(key,i);
+        }
+    }
+
+    fn remove(&mut self, key: FactKey) {
+        if let Some(&col) = self.layout.slots.get(&key) {
+            self.offsets[col] = usize::MAX;
+        } else {
+            self.dynamic.remove(&key);
+        }
+    }
+}
+
 /// Per-agent belief table, bounded episodic memory, and relationship summaries (spec 8).
 ///
 /// Episodic memory is every observation the agent received, newest last, bounded to `max_episodes`. It is read
@@ -378,7 +412,8 @@ pub struct Fading {
 pub struct BeliefStore {
     labels: Labels,
     types: Arc<FactTypes>,
-    /// In key order. Shared with every copy of the store until one of them writes a row: a copy costs nothing, and a
+    positions: Arc<Positions>,
+    /// Dense live rows. Shared with every copy of the store until one of them writes a row: a copy costs nothing, and a
     /// write copies the rows and leaves what stands beside them.
     rows: Arc<Vec<FactRow>>,
     /// Beside the rows, one for each.
@@ -402,7 +437,9 @@ impl PartialEq for BeliefStore {
             return false;
         }
         if self.labels.same_space(&other.labels) && self.types == other.types {
-            self.rows == other.rows && self.sides == other.sides && self.episodes == other.episodes
+            self.len() == other.len() && self.episodes == other.episodes && self.rows.iter().enumerate().all(|(i,r)| {
+                other.position(r.key).is_ok_and(|j| other.rows[j] == *r && self.sides[i] == other.sides[j])
+            })
         } else {
             self.rows.len() == other.rows.len() && self.episodes.len() == other.episodes.len() && self.to_value() == other.to_value()
         }
@@ -419,7 +456,7 @@ impl BeliefStore {
 
     /// A store whose names are labels of `labels`: what a kernel gives each of its actors.
     pub fn in_space(labels: Labels, types: Arc<FactTypes>, max_episodes: usize) -> Self {
-        BeliefStore { labels, types, rows: Arc::new(Vec::new()), sides: Arc::new(Vec::new()), episodes: Arc::new(VecDeque::new()), max_episodes: max_episodes.max(1), relationships: BTreeMap::new() }
+        BeliefStore { labels, types, positions: Arc::default(), rows: Arc::new(Vec::new()), sides: Arc::new(Vec::new()), episodes: Arc::new(VecDeque::new()), max_episodes: max_episodes.max(1), relationships: BTreeMap::new() }
     }
 
     pub fn labels(&self) -> &Labels {
@@ -430,7 +467,7 @@ impl BeliefStore {
         &self.types
     }
 
-    /// The rows, in key order.
+    /// The live rows, in storage order.
     pub fn rows(&self) -> &[FactRow] {
         &self.rows
     }
@@ -444,7 +481,35 @@ impl BeliefStore {
     }
 
     fn position(&self, key: FactKey) -> Result<usize, usize> {
-        self.rows.binary_search_by_key(&key, |r| r.key)
+        let pos = &self.positions;
+        match pos.layout.slots.get(&key) {
+            Some(&slot) => Some(pos.offsets[slot]).filter(|i| *i != usize::MAX),
+            None => pos.dynamic.get(&key).copied(),
+        }.ok_or(self.rows.len())
+    }
+
+    pub(crate) fn uses(&self, cols: &Arc<Columns>) -> bool {
+        Arc::ptr_eq(&self.positions.layout, cols)
+    }
+
+    pub(crate) fn bind(&mut self, cols: &Arc<Columns>) {
+        if self.uses(cols) { return; }
+        let mut pos = Positions { layout: cols.clone(), offsets: vec![usize::MAX; cols.slots.len()], dynamic: Default::default() };
+        for (i,row) in self.rows.iter().enumerate() { pos.put(row.key,i); }
+        self.positions = Arc::new(pos);
+    }
+
+    pub(crate) fn column(&self, index: usize) -> Option<&FactRow> {
+        self.rows.get(self.positions.offsets[index])
+    }
+
+    fn erase(&mut self, i: usize) {
+        let rows = Arc::make_mut(&mut self.rows);
+        let key = rows.swap_remove(i).key;
+        Arc::make_mut(&mut self.sides).swap_remove(i);
+        let pos = Arc::make_mut(&mut self.positions);
+        pos.remove(key);
+        if let Some(moved) = rows.get(i) { pos.put(moved.key,i); }
     }
 
     /// The row about `key`, when the actor holds a belief about it.
@@ -586,8 +651,10 @@ impl BeliefStore {
                 sides[i] = side;
             }
             Err(i) => {
-                rows.insert(i, row);
-                sides.insert(i, side);
+                debug_assert_eq!(i, rows.len());
+                Arc::make_mut(&mut self.positions).put(row.key, i);
+                rows.push(row);
+                sides.push(side);
             }
         }
     }
@@ -728,8 +795,7 @@ impl BeliefStore {
     pub fn forget_key(&mut self, key: FactKey) -> bool {
         match self.position(key) {
             Ok(i) => {
-                Arc::make_mut(&mut self.rows).remove(i);
-                Arc::make_mut(&mut self.sides).remove(i);
+                self.erase(i);
                 true
             }
             Err(_) => false,
@@ -764,8 +830,7 @@ impl BeliefStore {
             }
             if forget {
                 gone.push(self.rows[i].key);
-                Arc::make_mut(&mut self.rows).remove(i);
-                Arc::make_mut(&mut self.sides).remove(i);
+                self.erase(i);
             } else {
                 i += 1;
             }

@@ -4,7 +4,7 @@
 //! with `{parameter}` standing for what an action is bound to. That text is the load edge. Here it is compiled, once,
 //! into fact keys and cells over the label space, so that:
 //!
-//! - whether an actor believes a condition is a search of its belief table for a number, compared with a number;
+//! - whether an actor believes a condition is a read at a fixed profile column;
 //! - grounding an action binds labels, and builds no text;
 //! - the search runs on the numbers of the facts the goal and the actions speak of, and nothing else.
 //!
@@ -54,6 +54,8 @@ pub struct Facts {
     pub facts: Vec<(FactKey, Cell)>,
     /// One of them can never be believed: it has no subject, or the value it must have is the unknown.
     never: bool,
+    layout: Option<std::sync::Arc<crate::beliefs::Columns>>,
+    columns: Vec<usize>,
 }
 
 impl Facts {
@@ -66,12 +68,18 @@ impl Facts {
             })
             .collect();
         let never = facts.iter().any(|(key, want)| key.subject().is_none() || *want == Cell::Unknown);
-        Facts { facts, never }
+        Facts { facts, never, ..Default::default() }
     }
 
     /// Whether the actor believes every one, with the value it names. An unknown belief satisfies nothing.
     pub fn believed(&self, beliefs: &BeliefStore) -> bool {
-        !self.never && self.facts.iter().all(|(key, want)| beliefs.row(*key).is_some_and(|row| row.value == *want))
+        if self.never { return false; }
+        if self.layout.as_ref().is_some_and(|layout| beliefs.uses(layout)) {
+            return self.facts.iter().zip(&self.columns).all(|((_, want), &slot)| {
+                beliefs.column(slot).is_some_and(|row| row.value == *want)
+            });
+        }
+        self.facts.iter().all(|(key, want)| beliefs.row(*key).is_some_and(|row| row.value == *want))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -741,4 +749,46 @@ pub fn binding_holds(def: &AgentActionDef, beliefs: &BeliefStore, location: Opti
         let at = Whereabouts::of(location, space);
         action.params.iter().zip(targets).all(|(p, target)| target.and_then(|t| space.find(t)).is_some_and(|t| p.admits(beliefs, t, at)))
     })
+}
+
+/// Immutable decision data shared by actors of a profile.
+#[derive(Clone, Default)]
+pub(crate) struct Program {
+    pub goals: nexus::Shared<Vec<GoalDef>>,
+    pub defs: nexus::Shared<Vec<AgentActionDef>>,
+    pub conditions: nexus::Shared<Vec<CompiledGoal>>,
+    pub actions: nexus::Shared<Vec<CompiledAction>>,
+    pub layout: std::sync::Arc<crate::beliefs::Columns>,
+}
+
+impl Program {
+    pub fn compile(goals: Vec<GoalDef>, defs: Vec<AgentActionDef>, completion: &std::collections::BTreeMap<String, GoapState>, types: &FactTypes, space: &mut LabelSpace) -> Self {
+        let mut conditions: Vec<_> = goals.iter().map(|g| CompiledGoal::compile(g, completion.get(&g.id), types, space)).collect();
+        let actions = compile_actions(&defs, types, space);
+        let mut layout = crate::beliefs::Columns::default();
+        let mut slot = |key| {
+            let n = layout.slots.len();
+            *layout.slots.entry(key).or_insert(n)
+        };
+        for g in &mut conditions {
+            for tests in [&mut g.eligibility, &mut g.desired].into_iter().chain(&mut g.completion) {
+                tests.columns = tests.facts.iter().map(|(key,_)| slot(*key)).collect();
+            }
+            for (term,_) in &g.terms {
+                if let TermInput::Belief(Some(key)) = term { slot(*key); }
+            }
+        }
+        for action in &actions {
+            for c in action.needs.iter().chain(&action.makes) {
+                if let KeyRef::Fixed(key) = c.key { slot(key); }
+            }
+        }
+        let layout = std::sync::Arc::new(layout);
+        for g in &mut conditions {
+            for tests in [&mut g.eligibility, &mut g.desired].into_iter().chain(&mut g.completion) {
+                tests.layout = Some(layout.clone());
+            }
+        }
+        Self { goals: goals.into(), defs: defs.into(), actions: actions.into(), conditions: conditions.into(), layout }
+    }
 }
