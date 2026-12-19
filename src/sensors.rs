@@ -31,12 +31,10 @@ impl Sensor {
                 _ => cell.to_value(&wire.labels().read())?,
             }
         };
-        if path.parts.len() == 1 { return Some(value); }
+        if path.parts.len() == 1 {
+            return Some(value);
+        }
         path.parts[1..].iter().try_fold(&value, |v, part| v.get(part)).cloned()
-    }
-
-    pub fn matches(&self, event: &TypedEvent, wire: &Wire, payload: &Value) -> bool {
-        [0,1,2,4].into_iter().all(|i| self.operands[i].is_none() || self.read(i,event,wire,payload).is_some())
     }
 }
 
@@ -46,28 +44,55 @@ pub(crate) struct Sensors {
     code: Vec<Sensor>,
     by_type: KeyMap<HookKey, Vec<usize>>,
     any: Vec<usize>,
+    alias_types: nexus::KeySet<Label>,
+    alias_all: bool,
+    pub ignored: nexus::KeySet<Label>,
 }
 
 impl Sensors {
     pub fn compile(rules: &[PerceptionRule], wire: &Wire) -> Self {
-        let mut sensors = Self { rules: rules.to_vec(), ..Self::default() };
+        let mut sensors = Self {
+            rules: rules.to_vec(),
+            ..Self::default()
+        };
         let payload = |s: &PerceptionSource| match s {
             PerceptionSource::Payload(p) => Some(p.clone()),
             _ => None,
         };
-        for (i,r) in rules.iter().enumerate() {
+        for (i, r) in rules.iter().enumerate() {
             let kind = (r.event_type != "*").then(|| wire.labels().intern(&r.event_type));
             let recipients = match &r.recipients {
                 PerceptionRecipients::Payload(p) => Some(p.clone()),
                 _ => None,
             };
-            let paths = [payload(&r.subject), payload(&r.predicate), payload(&r.value), r.confidence_from.clone(), recipients];
-            let operands = paths.into_iter().chain(r.evidence_fields.iter().cloned().map(Some)).map(|path| {
-                let parts: Vec<_> = path?.split('.').map(str::to_owned).collect();
-                let first = wire.labels().intern(&parts[0]);
-                let slot = kind.and_then(|ty| wire.schemas(|s| s.event(ty)?.slot_of(first)));
-                Some(Path { first, slot, parts })
-            }).collect();
+            let paths = [
+                payload(&r.subject),
+                payload(&r.predicate),
+                payload(&r.value),
+                r.confidence_from.clone(),
+                recipients,
+            ];
+            let operands: Vec<_> = paths
+                .into_iter()
+                .chain(r.evidence_fields.iter().cloned().map(Some))
+                .map(|path| {
+                    let parts: Vec<_> = path?.split('.').map(str::to_owned).collect();
+                    let first = wire.labels().intern(&parts[0]);
+                    let slot = kind.and_then(|ty| wire.schemas(|s| s.event(ty)?.slot_of(first)));
+                    Some(Path { first, slot, parts })
+                })
+                .collect();
+            if r.repeat == crate::beliefs::Repeat::Ignore {
+                sensors.ignored.insert(wire.labels().intern(&r.id));
+            }
+            if operands.iter().flatten().any(|op| op.parts[0] == "agents") {
+                match kind {
+                    Some(ty) => {
+                        sensors.alias_types.insert(ty);
+                    }
+                    None => sensors.alias_all = true,
+                }
+            }
             sensors.code.push(Sensor { rule: i, operands });
             if let Some(ty) = kind {
                 sensors.by_type.entry(HookKey::event(ty)).or_default().push(i);
@@ -84,7 +109,11 @@ impl Sensors {
         sensors
     }
 
-    pub fn for_event(&self, ty: Label) -> impl Iterator<Item=&Sensor> {
+    pub fn needs_aliases(&self, ty: Label) -> bool {
+        self.alias_all || self.alias_types.contains(&ty)
+    }
+
+    pub fn for_event(&self, ty: Label) -> impl Iterator<Item = &Sensor> {
         self.by_type.get(&HookKey::event(ty)).unwrap_or(&self.any).iter().map(|i| &self.code[*i])
     }
 }

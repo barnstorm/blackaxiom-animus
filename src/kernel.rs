@@ -6,7 +6,7 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule, Repeat};
+use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
 use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::journal::{EventLog, IntentJournal};
@@ -4126,35 +4126,43 @@ impl AnimusKernel {
         // Who may see it is asked only of an event some rule makes something of: most of what a world commits back are
         // the echoes of the actors' own beliefs, one for each belief put, and asking every actor about each of them
         // costs the square of how many there are.
-        let mut rules = self.sensors.for_event(typed.event_type)
-            .filter(|sensor| sensor.matches(typed, &self.wire, &ev.payload)).peekable();
-        if rules.peek().is_none() {
-            return Vec::new();
-        }
+        let mut rules = self.sensors.for_event(typed.event_type).peekable();
+        if rules.peek().is_none() { return Vec::new(); }
+        // Only a broadcast needs all recipients. Resolve a named recipient
+        // directly, even under public visibility, and retain payload order.
         let public = ev.visibility == PUBLIC_POLICY;
-        let visible: Vec<String> = if public {
-            self.agents.keys().filter(|id| self.hears_broadcasts(id)).cloned().collect()
-        } else if ev.visibility == WITNESSED {
-            let mut seen_by = BTreeSet::new();
-            for witness in ev.witnessed_by() {
-                seen_by.extend(who.as_entity(witness).iter().cloned());
-                if self.agents.contains_key(witness) {
-                    seen_by.insert(witness.to_string());
+        let audience = std::cell::OnceCell::new();
+        let visible = || audience.get_or_init(|| {
+            let visible: Vec<String> = if public {
+                self.agents.keys().filter(|id| self.hears_broadcasts(id)).cloned().collect()
+            } else if ev.visibility == WITNESSED {
+                let mut seen_by = BTreeSet::new();
+                for witness in ev.witnessed_by() {
+                    seen_by.extend(who.as_entity(witness).iter().cloned());
+                    if self.agents.contains_key(witness) {
+                        seen_by.insert(witness.to_string());
+                    }
                 }
-            }
-            seen_by.into_iter().collect()
-        } else if let Some(holder) = ev.visibility.strip_prefix(world::BELIEF_POLICY_PREFIX) {
-            let may = who.as_entity(holder).iter().chain(&who.granted).filter(|id| may_see(ev, id, &self.agents[*id]));
-            may.cloned().collect::<BTreeSet<String>>().into_iter().collect()
-        } else {
-            // Under any other policy, only an actor the host granted that policy: an actor's own policy is its belief
-            // policy (`policies_of`), which is the case above.
-            who.granted.iter().filter(|id| may_see(ev, id, &self.agents[*id])).cloned().collect()
+                seen_by.into_iter().collect()
+            } else if let Some(holder) = ev.visibility.strip_prefix(world::BELIEF_POLICY_PREFIX) {
+                let may = who.as_entity(holder).iter().chain(&who.granted).filter(|id| may_see(ev, id, &self.agents[*id]));
+                may.cloned().collect::<BTreeSet<String>>().into_iter().collect()
+            } else {
+                // Under any other policy, only an actor the host granted that policy: an actor's own policy is its belief
+                // policy (`policies_of`), which is the case above.
+                who.granted.iter().filter(|id| may_see(ev, id, &self.agents[*id])).cloned().collect()
+            };
+            visible
+        });
+        let permitted = |id: &str| {
+            self.agents.get(id).is_some_and(|agent| {
+                if public { self.hears_broadcasts(id) } else { may_see(ev, id, agent) }
+            })
         };
         let subject = subject_of(ev);
         rules.flat_map(|sensor| {
-            self.perception_rules[sensor.rule].observe_fields(&ev.event_id, &ev.event_type, &subject, &visible, now, pid,
-                |i,_| sensor.read(i,typed,&self.wire,&ev.payload))
+            self.perception_rules[sensor.rule].observe_fields(&ev.event_id, &ev.event_type, &subject,
+                || visible().clone(), permitted, now, pid, |i, _| sensor.read(i, typed, &self.wire, &ev.payload))
         }).collect()
     }
 
@@ -4195,7 +4203,7 @@ impl AnimusKernel {
     /// added under `agents` for the perception rules. Its payload, its parties and its visibility are its own.
     /// Only the perception rules read them there, so an event no rule makes anything of is seen as it is.
     fn nexus_view<'a>(&self, event: &'a nexus::Event, who: &Embodied) -> Cow<'a, nexus::Event> {
-        if !self.labels.find(&event.event_type).is_some_and(|ty| self.sensors.for_event(ty).next().is_some()) {
+        if !self.labels.find(&event.event_type).is_some_and(|ty| self.sensors.needs_aliases(ty)) {
             return Cow::Borrowed(event);
         }
         let fields = who.by_world.get(&event.source).map(|actors| event.actor_fields(|entity| actors.get(entity).cloned())).unwrap_or_default();
@@ -5427,7 +5435,7 @@ impl AnimusKernel {
     /// an observation would change nothing but the tick and the evidence of the belief.
     fn is_ignored_repeat(&self, obs: &Observation, beliefs_world: bool) -> bool {
         let Some(rule) = obs.evidence.get("rule").and_then(Value::as_str) else { return false };
-        if !self.perception_rules.iter().any(|r| r.repeat == Repeat::Ignore && r.id == rule) {
+        if !self.labels.find(rule).is_some_and(|id| self.sensors.ignored.contains(&id)) {
             return false;
         }
         let Some(bs) = self.beliefs.get(&obs.recipient) else { return false };
@@ -5451,7 +5459,8 @@ impl AnimusKernel {
 
     fn deliver_queued(&mut self, now: Tick) {
         let beliefs_world = self.beliefs_world();
-        let some_ignore = self.perception_rules.iter().any(|r| r.repeat == Repeat::Ignore);
+        self.sync_sensors();
+        let some_ignore = !self.sensors.ignored.is_empty();
         loop {
             // Carried observations go back into the queue as it empties, behind what was already there; then the
             // host's lane (spec 13: a fair queue).

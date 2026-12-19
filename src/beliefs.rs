@@ -1186,12 +1186,13 @@ impl PerceptionRule {
         if self.event_type != "*" && self.event_type != event_type {
             return Vec::new();
         }
-        self.observe_fields(event_id, event_type, subject, visible, tick, source,
+        self.observe_fields(event_id, event_type, subject, || visible.to_vec(), |id| visible.iter().any(|v| v == id), tick, source,
             |_,path| path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).cloned())
     }
 
     pub(crate) fn observe_fields(&self, event_id: &str, event_type: &str, subject: &str,
-        visible: &[String], tick: Tick, source: &str, field: impl Fn(usize,&str)->Option<Value>) -> Vec<Observation> {
+        audience: impl FnOnce() -> Vec<String>, permitted: impl Fn(&str) -> bool,
+        tick: Tick, source: &str, field: impl Fn(usize,&str)->Option<Value>) -> Vec<Observation> {
         let read = |n, src: &PerceptionSource| match src {
             PerceptionSource::EventSubject => Some(subject.into()),
             PerceptionSource::Literal(v) => Some(v.clone()),
@@ -1211,16 +1212,14 @@ impl PerceptionRule {
             .and_then(|v| v.as_int())
             .unwrap_or(self.confidence);
         let recipients: Vec<String> = match &self.recipients {
-            PerceptionRecipients::Visible => visible.to_vec(),
-            PerceptionRecipients::Payload(path) => {
-                let named: Vec<String> = match field(4,path) {
-                    Some(Value::Str(s)) => vec![s.to_string()],
-                    Some(Value::List(l)) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-                    _ => Vec::new(),
-                };
-                named.into_iter().filter(|r| visible.contains(r)).collect()
-            }
+            PerceptionRecipients::Visible => audience(),
+            PerceptionRecipients::Payload(path) => match field(4, path) {
+                Some(Value::Str(s)) if permitted(&s) => vec![s.to_string()],
+                Some(Value::List(l)) => l.iter().filter_map(Value::as_str).filter(|id| permitted(id)).map(str::to_owned).collect(),
+                _ => Vec::new(),
+            },
         };
+        if recipients.is_empty() { return Vec::new(); }
         let mut evidence = BTreeMap::from([("event_type".into(), Value::from(event_type)), ("rule".into(), Value::from(self.id.as_str()))]);
         for (i,path) in self.evidence_fields.iter().enumerate() {
             if let Some(v) = field(5+i,path) {
