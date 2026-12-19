@@ -34,18 +34,57 @@ pub struct Subjects<T> {
     runs: Vec<Option<Arc<Run<T>>>>,
     /// Who has a row, in the order of their ids' text.
     present: Arc<Vec<Label>>,
+    /// Which table this is: every table, and every copy of one, has its own number. What is derived from a table
+    /// remembers the number, and knows by it when the table it sees is another (a transaction put back, a restore).
+    serial: u64,
+    /// The rows written since the log was last taken, when the table keeps one: what an index over the table reads
+    /// to follow it, in place of looking at every row.
+    written: Option<Vec<Label>>,
+}
+
+fn next_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl<T> Clone for Subjects<T> {
+    /// A copy is another table: it has its own number, and its log starts empty.
     fn clone(&self) -> Self {
-        Subjects { labels: self.labels.clone(), runs: self.runs.clone(), present: self.present.clone() }
+        Subjects { labels: self.labels.clone(), runs: self.runs.clone(), present: self.present.clone(), serial: next_serial(), written: self.written.as_ref().map(|_| Vec::new()) }
     }
 }
 
 impl<T> Subjects<T> {
     /// An empty table whose subjects are named in `labels`.
     pub fn new(labels: Labels) -> Self {
-        Subjects { labels, runs: Vec::new(), present: Arc::new(Vec::new()) }
+        Subjects { labels, runs: Vec::new(), present: Arc::new(Vec::new()), serial: next_serial(), written: None }
+    }
+
+    /// As [`new`](Self::new), keeping a log of the rows written.
+    pub fn logged(labels: Labels) -> Self {
+        Subjects { written: Some(Vec::new()), ..Subjects::new(labels) }
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Keeps a log from now on, when the table kept none. It counts as another table: what followed it starts again.
+    pub fn keep_log(&mut self) {
+        if self.written.is_none() {
+            self.written = Some(Vec::new());
+            self.serial = next_serial();
+        }
+    }
+
+    /// The id of the subject with this label, when it has a row.
+    pub fn id_at(&self, label: Label) -> Option<&String> {
+        self.row(label).map(|row| &row.id)
+    }
+
+    /// The rows written (given, changed or taken away) since this was last asked; a row may be named more than once.
+    pub fn take_written(&mut self) -> Vec<Label> {
+        self.written.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     pub fn labels(&self) -> &Labels {
@@ -141,6 +180,9 @@ impl<T> Subjects<T> {
     }
 
     fn slot_mut(&mut self, label: Label) -> &mut Option<Arc<Row<T>>> {
+        if let Some(written) = &mut self.written {
+            written.push(label);
+        }
         let i = label.index();
         if self.runs.len() <= i / RUN {
             self.runs.resize_with(i / RUN + 1, || None);
@@ -196,6 +238,8 @@ impl<T> Subjects<T> {
     pub fn clear(&mut self) {
         self.runs.clear();
         self.present = Arc::new(Vec::new());
+        // Whatever followed the table starts again.
+        self.serial = next_serial();
     }
 }
 
@@ -203,10 +247,15 @@ impl<T: Clone> Subjects<T> {
     /// A table of these subjects.
     pub fn from_pairs(labels: Labels, pairs: impl IntoIterator<Item = (String, T)>) -> Self {
         let mut table = Subjects::new(labels);
+        table.extend(pairs);
+        table
+    }
+
+    pub fn extend(&mut self, pairs: impl IntoIterator<Item = (String, T)>) {
+        let table = self;
         for (id, value) in pairs {
             table.insert(id, value);
         }
-        table
     }
 
     /// The subject's row, to write, by its label. The row is copied first when a copy of the table shares it.
@@ -231,6 +280,9 @@ impl<T: Clone> Subjects<T> {
 
     /// Every row, to write, in the order of the ids' text.
     pub fn values_mut(&mut self) -> std::vec::IntoIter<&mut T> {
+        if let Some(written) = &mut self.written {
+            written.extend(self.present.iter().copied());
+        }
         let labels = self.labels.clone();
         let space = labels.read();
         let mut rows: Vec<(u64, &mut T)> = Vec::with_capacity(self.present.len());

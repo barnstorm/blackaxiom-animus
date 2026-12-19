@@ -919,6 +919,8 @@ pub struct AnimusKernel {
     /// rest the tick its stored needs are true for. Built again from the records at a restore; never saved,
     /// hashed or exported.
     pub(crate) rest: crate::rest::Rest,
+    /// Who is due to decide, by tick: kept in step with `agents` from the log of the rows written, never saved.
+    pub(crate) due: crate::rest::DueIndex,
     pub plans: Subjects<ActivePlan>,
     /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
     plan_input_revisions: Subjects<InputRevision>,
@@ -1165,6 +1167,7 @@ impl AnimusKernel {
             fact_types: fact_types.clone(),
             no_beliefs: BeliefStore::in_space(labels.clone(), fact_types, 1),
             rest: crate::rest::Rest::new(labels.clone()),
+            due: Default::default(),
             plans: Subjects::new(labels.clone()),
             plan_input_revisions: Subjects::new(labels.clone()),
             need_rules: Vec::new(),
@@ -5678,20 +5681,16 @@ impl AnimusKernel {
         // With room, keep the stable id order. Under overload use oldest due tick first and rotate ties in
         // stable id order. Leave an unserved actor's existing due tick intact: wakes coalesce via min(), and
         // the existing agent record carries owed work across checkpoint and provisional abort.
-        // Only actors with goals can be due: decision_due is false for every actor when there are no goals, so
-        // the list of every active actor is built only then (ANIMUS-WP2 3.6). With goals the tick still lists
-        // every actor to find the due ones; indexing it is a later package.
+        // Only actors with goals can be due: decision_due is false for every actor when there are no goals. With
+        // goals, who is due is read from the queue of due decisions (`DueIndex`): the tick lists the actors whose
+        // tick has come, not every actor.
         let mut due: Vec<_> = if self.goals.is_empty() {
+            // Nobody is filed while nobody can be due; the queue is made again when there are goals.
+            self.agents.take_written();
+            self.due = Default::default();
             Vec::new()
         } else {
-            self.agents
-                .iter()
-                .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<String>>()
-                .into_iter()
-                .filter(|id| self.decision_due(id, now))
-                .collect()
+            self.due_actors(now)
         };
         if due.len() > *decision_budget {
             let rotating_first = (now.saturating_sub(1) as usize) % due.len();

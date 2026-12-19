@@ -344,3 +344,65 @@ impl DecayTable {
         self.predicate.get(&predicate).or_else(|| self.archetype.get(&archetype)).copied().or(self.any)
     }
 }
+
+/// The queue of due decisions (spec 13: "a queue of due work"): each active actor under the tick its next decision
+/// is due at. The tick reads who is due from the front of it, and does not look at an actor whose tick has not come.
+///
+/// It follows the actor table by the table's log of written rows, so nothing that writes an actor has to know of
+/// it; and it knows by the table's number when the table it sees is another (a transaction put back, a restore),
+/// and is then made again from every row. It is derived, and never saved.
+#[derive(Default)]
+pub(crate) struct DueIndex {
+    /// The number of the actor table this follows.
+    serial: u64,
+    /// (due tick, actor's label).
+    by_tick: std::collections::BTreeSet<(Tick, u32)>,
+    /// The tick each actor is filed under.
+    filed: nexus::KeyMap<nexus::Label, Tick>,
+}
+
+impl DueIndex {
+    fn file(&mut self, who: nexus::Label, due: Option<Tick>) {
+        let was = self.filed.get(&who).copied();
+        if was == due {
+            return;
+        }
+        if let Some(was) = was {
+            self.by_tick.remove(&(was, who.raw()));
+            self.filed.remove(&who);
+        }
+        if let Some(due) = due {
+            self.by_tick.insert((due, who.raw()));
+            self.filed.insert(who, due);
+        }
+    }
+}
+
+impl AnimusKernel {
+    /// The active actors whose decision is due at `now` and who decide for themselves, in the order of their ids.
+    pub(crate) fn due_actors(&mut self, now: Tick) -> Vec<String> {
+        self.agents.keep_log();
+        let written = self.agents.take_written();
+        let due_of = |agents: &Subjects<AgentRecord>, who: nexus::Label| agents.at(who).filter(|a| a.lifecycle == AgentLifecycle::Active).map(|a| a.next_decision_tick);
+        if self.due.serial != self.agents.serial() {
+            self.due = DueIndex { serial: self.agents.serial(), ..Default::default() };
+            for who in self.agents.present() {
+                self.due.file(*who, due_of(&self.agents, *who));
+            }
+        } else {
+            for who in written {
+                self.due.file(who, due_of(&self.agents, who));
+            }
+        }
+        let mut due: Vec<nexus::Label> = self
+            .due
+            .by_tick
+            .range(..=(now, u32::MAX))
+            .map(|(_, raw)| nexus::Label::from_raw(*raw))
+            .filter(|who| self.agents.id_at(*who).is_some_and(|id| self.decides_individually(id)))
+            .collect();
+        let space = self.labels.read();
+        due.sort_by_key(|who| space.rank(*who));
+        due.into_iter().filter_map(|who| self.agents.id_at(who).cloned()).collect()
+    }
+}
