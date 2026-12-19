@@ -259,7 +259,7 @@ pub struct PlanRequest {
     /// The search's node expansions the stage may spend (spec 10.2: "limits for node expansions").
     pub budget: u64,
     /// The subject's record: its capabilities say which actions it may plan, and where it is is a fact (spec 10.2).
-    pub agent: AgentRecord,
+    pub agent: crate::subjects::Held<AgentRecord>,
     pub beliefs: BeliefStore,
     pub goal: GoalDef,
     pub actions: Shared<Vec<AgentActionDef>>,

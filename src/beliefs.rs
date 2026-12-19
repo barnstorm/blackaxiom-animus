@@ -1022,6 +1022,11 @@ impl BeliefStore {
         }
     }
 
+    /// As [`cite_parts`](Self::cite_parts), of a belief named in text as [`cite`](Self::cite) takes it.
+    pub(crate) fn cite_parts_named(&self, key: &str) -> Option<(FactRow, Arc<Side>)> {
+        key.rsplit_once('.').and_then(|(s, p)| self.key_of(s, p)).and_then(|k| self.cite_parts(k))
+    }
+
     /// As [`cite`](Self::cite), of a fact by its key.
     pub fn cite_key(&self, key: FactKey) -> Value {
         let space = self.labels.read();

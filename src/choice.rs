@@ -8,8 +8,9 @@
 
 use crate::beliefs::{cited_value, FactRow, Side};
 use crate::motivation::{GoalDef, UtilityBreakdown, UtilityInput};
+use crate::subjects::Subjects;
 use nexus::{Labels, Shared, Value};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// One goal's score.
 #[derive(Clone, Copy, Debug)]
@@ -79,8 +80,8 @@ pub(crate) fn cite_keys(goal: &GoalDef) -> Vec<&str> {
 /// An actor's goal evaluations: scored at a decision, or read back from a snapshot.
 #[derive(Clone, Debug)]
 pub(crate) enum GoalChoices {
-    Scored(Scored),
-    Read(Vec<UtilityBreakdown>),
+    Scored(Shared<Scored>),
+    Read(Shared<Vec<UtilityBreakdown>>),
 }
 
 impl GoalChoices {
@@ -88,7 +89,7 @@ impl GoalChoices {
     pub fn breakdowns(&self) -> Vec<UtilityBreakdown> {
         match self {
             GoalChoices::Scored(scored) => (0..scored.items.len()).map(|at| scored.breakdown(at)).collect(),
-            GoalChoices::Read(read) => read.clone(),
+            GoalChoices::Read(read) => (**read).clone(),
         }
     }
 
@@ -102,5 +103,192 @@ impl GoalChoices {
 
     pub fn to_value(&self) -> Value {
         Value::List(self.breakdowns().iter().map(UtilityBreakdown::to_value).collect())
+    }
+
+    /// Where the goal is among those evaluated.
+    fn place(&self, goal_id: &str) -> Option<usize> {
+        match self {
+            GoalChoices::Scored(scored) => scored.goals.iter().position(|g| g.id == goal_id),
+            GoalChoices::Read(read) => read.iter().position(|b| b.goal_id == goal_id),
+        }
+    }
+
+    fn at(&self, at: usize) -> UtilityBreakdown {
+        match self {
+            GoalChoices::Scored(scored) => scored.breakdown(at),
+            GoalChoices::Read(read) => read[at].clone(),
+        }
+    }
+
+    /// The events behind the beliefs the goal at `at` rests on, added to `out`.
+    fn cited_events(&self, at: usize, out: &mut Vec<String>) {
+        match self {
+            GoalChoices::Scored(scored) => {
+                let from = scored.items[at].cited as usize;
+                let to = scored.items.get(at + 1).map_or(scored.cited.len(), |next| next.cited as usize);
+                for (_, side) in scored.cited[from..to].iter().flatten() {
+                    crate::kernel::collect_evidence_events(&side.evidence, out);
+                }
+            }
+            GoalChoices::Read(read) => crate::kernel::collect_cited_belief_events(&read[at].beliefs, out),
+        }
+    }
+}
+
+/// Why an intent was issued (spec 19): the goal it serves with its score, and the beliefs its action rests on.
+/// Kept as what the dispatch read; the explanation a host reads is made from it when one is first asked for.
+#[derive(Clone, Debug)]
+pub struct Basis {
+    parts: Option<Parts>,
+    made: OnceLock<Value>,
+}
+
+#[derive(Clone, Debug)]
+struct Parts {
+    agent: String,
+    step: String,
+    goal: String,
+    /// The actor's goal evaluation at the dispatch, and the goal's place in it.
+    choice: Option<(GoalChoices, usize)>,
+    /// The step's fact keys, and each as the actor believed it.
+    keys: Vec<String>,
+    cited: Vec<CitedParts>,
+    labels: Labels,
+}
+
+impl Basis {
+    pub(crate) fn of(agent: &str, step: &str, goal: String, choices: Option<&GoalChoices>, keys: Vec<String>, cited: Vec<CitedParts>, labels: Labels) -> Basis {
+        let choice = choices.and_then(|c| c.place(&goal).map(|at| (c.clone(), at)));
+        Basis { parts: Some(Parts { agent: agent.to_string(), step: step.to_string(), goal, choice, keys, cited, labels }), made: OnceLock::new() }
+    }
+
+    /// An explanation read back from a snapshot.
+    pub(crate) fn read(value: Value) -> Basis {
+        Basis { parts: None, made: value.into() }
+    }
+
+    /// The explanation as a host reads it.
+    pub fn value(&self) -> &Value {
+        self.made.get_or_init(|| {
+            let parts = self.parts.as_ref().expect("an explanation is made from what the dispatch read, or was read whole");
+            let (action_id, params) = crate::motivation::split_grounded(&parts.step);
+            let choice = parts.choice.as_ref().map(|(choices, at)| choices.at(*at));
+            let space = parts.labels.read();
+            Value::map([
+                ("agent", parts.agent.as_str().into()),
+                ("action", action_id.as_str().into()),
+                ("parameters", params),
+                ("goal", parts.goal.as_str().into()),
+                ("utility", choice.as_ref().map_or(Value::Null, |c| c.utility.into())),
+                ("terms", choice.as_ref().map_or(Value::List(vec![]), |c| Value::List(c.terms.iter().map(|(n, v)| Value::map([("term", n.as_str().into()), ("value", v.map_or(Value::Unknown, Value::Int))])).collect()))),
+                ("goal_beliefs", choice.map_or(Value::List(vec![]), |c| Value::List(c.beliefs))),
+                ("action_beliefs", Value::List(parts.keys.iter().zip(&parts.cited).map(|(key, held)| cited_value(key, held.as_ref().map(|(row, side)| (row, side)), &space)).collect())),
+            ])
+        })
+    }
+
+    /// The actor and the goal the intent served.
+    pub(crate) fn agent_and_goal(&self) -> (&str, &str) {
+        match &self.parts {
+            Some(parts) => (&parts.agent, &parts.goal),
+            None => {
+                let text = |key| self.value().get(key).and_then(Value::as_str).unwrap_or_default();
+                (text("agent"), text("goal"))
+            }
+        }
+    }
+
+    /// The events behind the beliefs the explanation cites, the goal's and then the action's, added to `out`.
+    pub(crate) fn cited_events(&self, out: &mut Vec<String>) {
+        match &self.parts {
+            Some(parts) => {
+                if let Some((choices, at)) = &parts.choice {
+                    choices.cited_events(*at, out);
+                }
+                for (_, side) in parts.cited.iter().flatten() {
+                    crate::kernel::collect_evidence_events(&side.evidence, out);
+                }
+            }
+            None => {
+                for key in ["goal_beliefs", "action_beliefs"] {
+                    if let Some(list) = self.value().get(key).and_then(Value::as_list) {
+                        crate::kernel::collect_cited_belief_events(list, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The explanation of each intent the kernel keeps one for, by the intent's id.
+#[derive(Clone, Debug)]
+pub struct Explanations {
+    rows: Subjects<Basis>,
+}
+
+impl Explanations {
+    pub(crate) fn new(labels: Labels) -> Explanations {
+        Explanations { rows: Subjects::new(labels) }
+    }
+
+    /// The same explanations, each as a host reads it, under another label space.
+    pub(crate) fn under(&self, labels: Labels) -> Explanations {
+        Explanations { rows: Subjects::from_pairs(labels, self.rows.iter().map(|(id, basis)| (id.clone(), Basis::read(basis.value().clone())))) }
+    }
+
+    pub fn get(&self, intent_id: &str) -> Option<&Value> {
+        self.rows.get(intent_id).map(Basis::value)
+    }
+
+    pub fn contains_key(&self, intent_id: &str) -> bool {
+        self.rows.contains_key(intent_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
+        self.rows.iter().map(|(id, basis)| (id, basis.value()))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Value> + '_ {
+        self.rows.values().map(Basis::value)
+    }
+
+    pub(crate) fn basis(&self, intent_id: &str) -> Option<&Basis> {
+        self.rows.get(intent_id)
+    }
+
+    pub(crate) fn insert(&mut self, intent_id: String, basis: Basis) {
+        self.rows.insert(intent_id, basis);
+    }
+
+    pub(crate) fn remove(&mut self, intent_id: &str) {
+        self.rows.remove(intent_id);
+    }
+}
+
+impl PartialEq for Explanations {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl std::ops::Index<&String> for Explanations {
+    type Output = Value;
+    fn index(&self, intent_id: &String) -> &Value {
+        self.get(intent_id).expect("an explanation is kept for the intent")
+    }
+}
+
+impl std::ops::Index<&str> for Explanations {
+    type Output = Value;
+    fn index(&self, intent_id: &str) -> &Value {
+        self.get(intent_id).expect("an explanation is kept for the intent")
     }
 }

@@ -28,6 +28,44 @@ struct Row<T> {
 
 type Run<T> = [Option<Arc<Row<T>>>; RUN];
 
+/// A row as it stood when it was taken hold of: read through it, with nothing copied. The table copies the row
+/// before its next write to it, as it does for any copy of the table.
+pub struct Held<T>(Arc<Row<T>>);
+
+impl<T> std::ops::Deref for Held<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0.value
+    }
+}
+
+impl<T> Clone for Held<T> {
+    fn clone(&self) -> Self {
+        Held(self.0.clone())
+    }
+}
+
+impl<T> From<T> for Held<T> {
+    /// A value of no table, held alike.
+    fn from(value: T) -> Self {
+        Held(Arc::new(Row { id: String::new(), value }))
+    }
+}
+
+impl<T: PartialEq> PartialEq for Held<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.value == other.0.value
+    }
+}
+
+impl<T: Eq> Eq for Held<T> {}
+
+impl<T: fmt::Debug> fmt::Debug for Held<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.value.fmt(f)
+    }
+}
+
 /// One table: a `T` for each subject that has one.
 pub struct Subjects<T> {
     labels: Labels,
@@ -129,6 +167,12 @@ impl<T> Subjects<T> {
     }
 
     /// The subject's row, by its id.
+    /// The subject's row as it stands, held without a copy.
+    pub fn hold(&self, id: &str) -> Option<Held<T>> {
+        let label = self.labels.find(id)?;
+        self.runs.get(label.index() / RUN)?.as_ref()?[label.index() % RUN].clone().filter(|_| self.has(label)).map(Held)
+    }
+
     pub fn get(&self, id: &str) -> Option<&T> {
         self.at(self.labels.find(id)?)
     }
@@ -210,23 +254,17 @@ impl<T> Subjects<T> {
     }
 
     /// Gives the subject `label`, whose id is `id`, the row `value`; what it had.
-    pub fn put(&mut self, label: Label, id: &str, value: T) -> Option<Arc<T>>
-    where
-        T: Clone,
-    {
+    pub fn put(&mut self, label: Label, id: &str, value: T) -> Option<Held<T>> {
         let old = self.slot_mut(label).replace(Arc::new(Row { id: id.to_string(), value }));
         if old.is_none() {
             let at = self.place(label).unwrap_or_else(|at| at);
             Arc::make_mut(&mut self.present).insert(at, label);
         }
-        old.map(|row| Arc::new(row.value.clone()))
+        old.map(Held)
     }
 
     /// Gives the subject with this id the row `value`; what it had.
-    pub fn insert(&mut self, id: String, value: T) -> Option<Arc<T>>
-    where
-        T: Clone,
-    {
+    pub fn insert(&mut self, id: String, value: T) -> Option<Held<T>> {
         let label = self.labels.intern(&id);
         self.put(label, &id, value)
     }

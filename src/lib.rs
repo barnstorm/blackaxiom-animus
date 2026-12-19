@@ -16,6 +16,7 @@ pub mod journal;
 pub mod kernel;
 pub mod calibration;
 pub(crate) mod choice;
+pub use choice::{Basis, Explanations};
 pub mod compiled;
 pub mod life;
 pub mod modules;

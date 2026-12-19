@@ -342,7 +342,7 @@ impl KernelEvent {
 }
 
 /// Extracts deduplicated causal event identifiers from an observation/belief `evidence` value.
-fn collect_evidence_events(evidence: &Value, out: &mut Vec<String>) {
+pub(crate) fn collect_evidence_events(evidence: &Value, out: &mut Vec<String>) {
     for key in ["event", "event_id"] {
         if let Some(id) = evidence.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
             if !out.iter().any(|e| e == id) {
@@ -360,7 +360,7 @@ fn collect_evidence_events(evidence: &Value, out: &mut Vec<String>) {
 }
 
 /// Extracts causal event identifiers from cited belief entries (`UtilityBreakdown::beliefs` or `intent_basis`).
-fn collect_cited_belief_events(cited: &[Value], out: &mut Vec<String>) {
+pub(crate) fn collect_cited_belief_events(cited: &[Value], out: &mut Vec<String>) {
     for b in cited {
         if let Some(ev) = b.get("evidence") {
             collect_evidence_events(ev, out);
@@ -652,7 +652,7 @@ struct CycleState {
     plans: Subjects<ActivePlan>,
     plan_input_revisions: Subjects<InputRevision>,
     goal_choices: Subjects<crate::choice::GoalChoices>,
-    intent_basis: Subjects<Value>,
+    intent_basis: crate::choice::Explanations,
     intent_basis_order: VecDeque<String>,
     intent_steps: Subjects<String>,
     failure_cooldowns: crate::journal::Retries<Tick>,
@@ -977,7 +977,7 @@ pub struct AnimusKernel {
     /// Why each recent intent was issued: its goal with the utility terms, and every belief its target and
     /// preconditions rested on, cited with evidence (spec 19). Bounded by `MAX_INTENT_BASIS`; saved in the snapshot
     /// (`/intent_basis`) and left out of the state hash ([`UNHASHED`]).
-    pub intent_basis: Subjects<Value>,
+    pub intent_basis: crate::choice::Explanations,
     intent_basis_order: VecDeque<String>,
     /// The grounded plan step each outstanding intent carries out, until its outcome is applied.
     intent_steps: Subjects<String>,
@@ -1141,14 +1141,14 @@ impl AnimusKernel {
         self.plans = Subjects::from_pairs(labels.clone(), self.plans.iter().map(|(id, p)| (id.clone(), p.clone())));
         self.plan_input_revisions = Subjects::from_pairs(labels.clone(), self.plan_input_revisions.iter().map(|(id, r)| (id.clone(), r.clone())));
         // A scored evaluation names its beliefs in the old space: it is kept as what it says.
-        self.goal_choices = Subjects::from_pairs(labels.clone(), self.goal_choices.iter().map(|(id, c)| (id.clone(), crate::choice::GoalChoices::Read(c.breakdowns()))));
+        self.goal_choices = Subjects::from_pairs(labels.clone(), self.goal_choices.iter().map(|(id, c)| (id.clone(), crate::choice::GoalChoices::Read(Shared::new(c.breakdowns())))));
         let mut intents = IntentJournal::in_space(labels.clone());
         for (id, intent) in self.intents.iter() { intents.insert(id.clone(), intent.clone()); }
         self.intents = intents;
         self.failure_cooldowns.rebind(labels.clone());
         self.action_retry_counts.rebind(labels.clone());
         self.goal_retry_state.rebind(labels.clone());
-        self.intent_basis = Subjects::from_pairs(labels.clone(), self.intent_basis.iter().map(|(id, row)| (id.clone(), row.clone())));
+        self.intent_basis = self.intent_basis.under(labels.clone());
         self.intent_steps = Subjects::from_pairs(labels.clone(), self.intent_steps.iter().map(|(id, row)| (id.clone(), row.clone())));
         self.applied_outcomes = Subjects::from_pairs(labels.clone(), self.applied_outcomes.iter().map(|(id, row)| (id.clone(), row.clone())));
         self.outcome_consumed_resources = Subjects::from_pairs(labels.clone(), self.outcome_consumed_resources.iter().map(|(id, row)| (id.clone(), row.clone())));
@@ -1241,7 +1241,7 @@ impl AnimusKernel {
             wire: nexus::Wire::open(labels.clone()),
             decision_records: Vec::new(),
             goal_choices: Subjects::new(labels.clone()),
-            intent_basis: Subjects::new(labels.clone()),
+            intent_basis: crate::choice::Explanations::new(labels.clone()),
             intent_basis_order: VecDeque::new(),
             intent_steps: Subjects::new(labels.clone()),
             failure_cooldowns: crate::journal::Retries::new(labels.clone()),
@@ -2775,7 +2775,7 @@ impl AnimusKernel {
                     agent_id: cid.clone(),
                     tick: now,
                     budget: plan_budget,
-                    agent: synth.clone(),
+                    agent: synth.clone().into(),
                     beliefs: bs.clone(),
                     goal: goal.clone(),
                     actions: actions.clone().into(),
@@ -3096,9 +3096,8 @@ impl AnimusKernel {
                 out.push(id);
             }
         };
-        if let Some(basis) = self.intent_basis.get(intent_id) {
-            let agent = basis.get("agent").and_then(Value::as_str).unwrap_or_default();
-            let goal = basis.get("goal").and_then(Value::as_str).unwrap_or_default();
+        if let Some(basis) = self.intent_basis.basis(intent_id) {
+            let (agent, goal) = basis.agent_and_goal();
             if !agent.is_empty() && !goal.is_empty() {
                 if let Some(ev) = self.last_decision_event_id(agent, event::PLAN_GENERATED, goal) {
                     push(&mut out, ev);
@@ -3107,11 +3106,7 @@ impl AnimusKernel {
                     push(&mut out, ev);
                 }
             }
-            for key in ["goal_beliefs", "action_beliefs"] {
-                if let Some(list) = basis.get(key).and_then(Value::as_list) {
-                    collect_cited_belief_events(list, &mut out);
-                }
-            }
+            basis.cited_events(&mut out);
         }
         out
     }
@@ -5891,7 +5886,7 @@ impl AnimusKernel {
                         None => GoalResult::None,
                     }
                 });
-                let choices = crate::choice::GoalChoices::Scored(scored);
+                let choices = crate::choice::GoalChoices::Scored(Shared::new(scored));
                 let asked = own_result.is_none() || self.decision_point.is_some();
                 let breakdowns: Vec<UtilityBreakdown> = if asked { choices.breakdowns() } else { Vec::new() };
                 self.goal_choices.insert(aid.clone(), choices);
@@ -6048,7 +6043,7 @@ impl AnimusKernel {
                     agent_id: aid.clone(),
                     tick: now,
                     budget: plan_budget,
-                    agent: self.agents[&aid].clone(),
+                    agent: self.agents.hold(&aid).expect("the actor deciding has a record"),
                     beliefs: self.beliefs[&aid].clone(),
                     goal: goal.clone(),
                     actions: actions.clone(),
@@ -6356,7 +6351,7 @@ impl AnimusKernel {
         }
         let mut dispatched = intent;
         dispatched.status = IntentStatus::Dispatched;
-        let basis = self.basis_of(aid, step, &fact_keys);
+        let basis = self.basis_of(aid, step, fact_keys);
         self.intent_basis.insert(dispatched.intent_id.clone(), basis);
         self.intent_steps.insert(dispatched.intent_id.clone(), step.to_string());
         self.intent_basis_order.push_back(dispatched.intent_id.clone());
@@ -6504,23 +6499,13 @@ impl AnimusKernel {
         Ok(expected)
     }
 
-    fn basis_of(&self, agent_id: &str, step: &str, keys: &[String]) -> Value {
+    /// Why the step is issued: what an explanation of its intent is made from (spec 19).
+    fn basis_of(&self, agent_id: &str, step: &str, keys: Vec<String>) -> crate::choice::Basis {
         let empty = &self.no_beliefs;
         let bs = self.beliefs.get(agent_id).unwrap_or(empty);
-        let (action_id, params) = crate::motivation::split_grounded(step);
         let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
-        let choice = self.goal_choices.get(agent_id).and_then(|c| c.of(&goal_id));
-        let choice = choice.as_ref();
-        Value::map([
-            ("agent", agent_id.into()),
-            ("action", action_id.as_str().into()),
-            ("parameters", params.clone()),
-            ("goal", goal_id.as_str().into()),
-            ("utility", choice.map_or(Value::Null, |c| c.utility.into())),
-            ("terms", choice.map_or(Value::List(vec![]), |c| Value::List(c.terms.iter().map(|(n, v)| Value::map([("term", n.as_str().into()), ("value", v.map_or(Value::Unknown, Value::Int))])).collect()))),
-            ("goal_beliefs", choice.map_or(Value::List(vec![]), |c| Value::List(c.beliefs.clone()))),
-            ("action_beliefs", Value::List(keys.iter().map(|k| bs.cite(k)).collect())),
-        ])
+        let cited = keys.iter().map(|key| bs.cite_parts_named(key)).collect();
+        crate::choice::Basis::of(agent_id, step, goal_id, self.goal_choices.get(agent_id), keys, cited, self.labels.clone())
     }
 
     /// The decision profile a subject resolves to (addendum A6.1): the most specific whose binding matches it,
@@ -7685,7 +7670,7 @@ struct Restored {
     action_retry_counts: crate::journal::Retries<u32>,
     goal_retry_state: crate::journal::Retries<(u32, Tick)>,
     intent_steps: Subjects<String>,
-    intent_basis: Subjects<Value>,
+    intent_basis: crate::choice::Explanations,
     intent_basis_order: VecDeque<String>,
     next_intent_seq: u64,
     scheduled_events: BTreeMap<(Tick, i64, u64), ScheduledEvent>,
@@ -7764,11 +7749,11 @@ impl Restored {
             .filter_map(|c| Some(((c.get("agent")?.as_str()?.to_string(), c.get("step")?.as_str()?.to_string()), c.get("until")?.as_int()?)))
         { failure_cooldowns.insert(key, until); }
         let intent_steps = Subjects::from_pairs(labels.clone(), body.get("intent_steps").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.into(), s.to_string()))).collect::<Vec<_>>()).unwrap_or_default());
-        let mut intent_basis = Subjects::new(labels.clone());
+        let mut intent_basis = crate::choice::Explanations::new(labels.clone());
         let mut intent_basis_order = VecDeque::new();
         for b in list_of(body, "intent_basis") {
             if let (Some(id), Some(basis)) = (b.get("intent").and_then(Value::as_str), b.get("basis")) {
-                intent_basis.insert(id.to_string(), basis.clone());
+                intent_basis.insert(id.to_string(), crate::choice::Basis::read(basis.clone()));
                 intent_basis_order.push_back(id.to_string());
             }
         }
@@ -8062,7 +8047,7 @@ impl Restored {
         let mut goal_choices = Subjects::new(labels.clone());
         for (agent, choices) in body.get("goal_choices").and_then(Value::as_map).into_iter().flatten() {
             let list = choices.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{agent}'s goal choices are a list")))?;
-            goal_choices.insert(agent.to_string(), crate::choice::GoalChoices::Read(list.iter().map(UtilityBreakdown::from_value).collect::<Result<Vec<_>>>()?));
+            goal_choices.insert(agent.to_string(), crate::choice::GoalChoices::Read(Shared::new(list.iter().map(UtilityBreakdown::from_value).collect::<Result<Vec<_>>>()?)));
         }
         Ok(Restored {
             decision_records,
