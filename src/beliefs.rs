@@ -605,6 +605,17 @@ impl BeliefStore {
         }
     }
 
+    /// Whether the actor believes `subject.predicate` is exactly `want`. An unknown belief satisfies nothing. Adds no
+    /// name: for a caller with a condition in text.
+    pub fn holds(&self, subject: &str, predicate: &str, want: &Value) -> bool {
+        let space = self.labels.read();
+        let (Some(subject), Some(predicate)) = (space.find(subject), space.find(predicate)) else { return false };
+        match self.row(FactKey::new(subject, predicate)) {
+            Some(row) if row.value != Cell::Unknown => self.types.find_cell(predicate, want, &space).as_ref() == Some(&row.value),
+            _ => false,
+        }
+    }
+
     /// The row at `i` as the text form of a belief.
     fn belief_at(&self, i: usize, space: &LabelSpace) -> Belief {
         let (row, side) = (&self.rows[i], &self.sides[i]);

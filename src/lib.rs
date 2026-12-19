@@ -14,6 +14,7 @@ pub mod fidelity;
 pub mod journal;
 pub mod kernel;
 pub mod calibration;
+pub mod compiled;
 pub mod life;
 pub mod modules;
 pub mod motivation;

@@ -3,7 +3,7 @@
 use crate::beliefs::BeliefStore;
 use crate::types::AgentRecord;
 use nexus::{Result, Tick, Value};
-use crate::reference::{GoapAction, GoapOutcome, GoapSearch, GoapState};
+use crate::reference::{GoapAction, GoapOutcome, GoapState};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Linear need update rule with threshold-crossing calculation (spec 9.1).
@@ -153,7 +153,7 @@ impl UtilityInput {
             UtilityInput::Preference(n) => Some(agent.preferences.get(n).copied().unwrap_or(0)),
             UtilityInput::Belief(k) => {
                 let (subject, predicate) = k.rsplit_once('.')?;
-                beliefs.belief(subject, predicate).and_then(|b| b.value.as_int())
+                beliefs.key_of(subject, predicate).and_then(|key| beliefs.row(key)).and_then(|row| row.value.as_int())
             }
         }
     }
@@ -224,12 +224,7 @@ impl GoalDef {
             None => true,
             Some((need, min_val)) => agent.needs.get(need).copied().unwrap_or(0) >= *min_val,
         };
-        need_ok
-            && self.eligibility.iter().all(|(k, want)| {
-                k.rsplit_once('.')
-                    .and_then(|(s, p)| beliefs.belief(s, p))
-                    .map_or(false, |b| b.value != Value::Unknown && &b.value == want)
-            })
+        need_ok && predicate_met(&self.eligibility, beliefs)
     }
 
     /// The utility and every term that produced it, using checked `i64` arithmetic and rejecting
@@ -307,9 +302,7 @@ impl GoalDef {
     /// The goal's completion predicate (spec 9.2): the subject believes every fact of its desired state, with the value
     /// it names. A goal with no desired state is met at once (the planner finds it already met).
     pub fn met(&self, beliefs: &BeliefStore) -> bool {
-        self.desired_state.iter().all(|(k, want)| {
-            k.rsplit_once('.').and_then(|(s, p)| beliefs.belief(s, p)).map_or(false, |b| b.value != Value::Unknown && &b.value == want)
-        })
+        predicate_met(&self.desired_state, beliefs)
     }
 }
 
@@ -322,11 +315,7 @@ impl GoalDef {
 /// holds nobody; a goal of a higher priority class or a higher utility does not replace a held one.
 /// Evaluates a predicate map against `beliefs`: every key must be believed with the exact value (spec §9.2).
 pub fn predicate_met(predicate: &GoapState, beliefs: &BeliefStore) -> bool {
-    predicate.iter().all(|(k, want)| {
-        k.rsplit_once('.')
-            .and_then(|(s, p)| beliefs.belief(s, p))
-            .map_or(false, |b| b.value != Value::Unknown && &b.value == want)
-    })
+    predicate.iter().all(|(k, want)| k.rsplit_once('.').map_or(false, |(s, p)| beliefs.holds(s, p, want)))
 }
 
 /// Variant of `held_goal` that checks an optional separate `completion_predicate` instead of `desired_state`
@@ -458,28 +447,7 @@ impl AgentActionDef {
         if self.parameters.is_empty() {
             return (vec![self.to_goap()], false);
         }
-        let (bindings, truncated) = self.bindings(beliefs, location);
-        (bindings.iter().map(|b| self.bound(&b)).collect(), truncated)
-    }
-
-    /// As [`ground_at`](Self::ground_at), each with its place in that order, without those that need what `facts` say
-    /// is not so and no action can make so: no search would ever take one.
-    fn ground_usable(&self, beliefs: &BeliefStore, location: Option<&str>, facts: &SettledFacts) -> (Vec<(usize, GoapAction)>, bool) {
-        let (bindings, truncated) = if self.parameters.is_empty() { (Bindings::none(), false) } else { self.bindings(beliefs, location) };
-        // An action of negative cost is left for the search to refuse.
-        let ruled_out = |fact: &str, wanted: &Value| self.cost >= 0 && facts.rule_out(fact, wanted);
-        let usable = |(i, targets): (usize, Vec<&str>)| {
-            let targets = &targets[..];
-            let preconditions = self.filled(&self.preconditions, targets);
-            (!preconditions.iter().any(|(fact, wanted)| ruled_out(fact, wanted)))
-                .then(|| (i, GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions, effects: self.filled(&self.predicted_effects, targets) }))
-        };
-        // What it needs whatever it is bound to comes first, and settles most actions before any is built.
-        let plain = |text: &str| !text.contains('{');
-        if self.preconditions.iter().any(|(fact, wanted)| plain(fact) && wanted.as_str().map_or(true, plain) && ruled_out(fact, wanted)) {
-            return (Vec::new(), truncated);
-        }
-        (bindings.iter().enumerate().filter_map(usable).collect(), truncated)
+        crate::compiled::ground_text(self, beliefs, location, None)
     }
 
     /// The one planning action of [`ground_at`](Self::ground_at) whose id is `step`, when it is among them.
@@ -487,124 +455,7 @@ impl AgentActionDef {
         if self.parameters.is_empty() {
             return (self.id == step).then(|| self.to_goap());
         }
-        self.bindings(beliefs, location).0.iter().find(|b| self.bound_id(b) == step).map(|b| self.bound(&b))
-    }
-
-    /// The bindings of the action's parameters that the beliefs hold, in the order `ground_at` gives them.
-    fn bindings(&self, beliefs: &BeliefStore, location: Option<&str>) -> (Bindings, bool) {
-        let mut truncated = false;
-        let mut bindings = Bindings::none();
-        for p in &self.parameters {
-            let mut candidates = beliefs.subjects_with(&p.believed, p.equals.as_ref());
-            candidates.retain(|c| {
-                p.also.iter().all(|(predicate, wanted)| {
-                    let held = beliefs.get(c, predicate);
-                    match wanted {
-                        Value::Str(w) if w == "$location" => location.map_or(false, |l| held.as_str() == Some(l)),
-                        w => held == *w,
-                    }
-                })
-            });
-            if let Some(r) = &p.rank_by {
-                let rank = |c: &str| format!("{c}.{r}").rsplit_once('.').and_then(|(s, p)| beliefs.belief(s, p)).and_then(|b| b.value.as_int());
-                // Stable: equal ranks keep canonical order.
-                candidates.sort_by_cached_key(|c| std::cmp::Reverse(rank(c)));
-            }
-            let width = bindings.width + 1;
-            let mut next = Bindings { targets: Vec::with_capacity(width * (bindings.count * candidates.len()).min(MAX_GROUNDINGS_PER_ACTION)), width, count: 0 };
-            'outer: for b in bindings.iter() {
-                for c in &candidates {
-                    if next.count >= MAX_GROUNDINGS_PER_ACTION {
-                        truncated = true;
-                        break 'outer;
-                    }
-                    next.targets.extend(b.iter().map(|t| t.to_string()));
-                    next.targets.push(c.clone());
-                    next.count += 1;
-                }
-            }
-            bindings = next;
-        }
-        (bindings, truncated)
-    }
-
-    /// The id of the grounding that binds the parameters, in order, to `targets`: `id?name=value&...`.
-    fn bound_id(&self, targets: &[&str]) -> String {
-        let mut id = self.id.clone();
-        for (i, (p, target)) in self.parameters.iter().zip(targets).enumerate() {
-            id.push(if i == 0 { '?' } else { '&' });
-            id.push_str(&p.name);
-            id.push('=');
-            id.push_str(target);
-        }
-        id
-    }
-
-    /// The planning action with the parameters bound, in order, to `targets`.
-    fn bound(&self, targets: &[&str]) -> GoapAction {
-        GoapAction { id: self.bound_id(targets), cost: self.cost, preconditions: self.filled(&self.preconditions, targets), effects: self.filled(&self.predicted_effects, targets) }
-    }
-
-    /// Facts with each `{parameter}` in them replaced by its target.
-    fn filled(&self, facts: &GoapState, targets: &[&str]) -> GoapState {
-        let mut out = String::new();
-        let mut fill = |text: &nexus::Text| -> nexus::Text {
-            if !text.contains('{') {
-                return text.clone();
-            }
-            out.clear();
-            out.push_str(text);
-            for (p, target) in self.parameters.iter().zip(targets) {
-                // Each `{name}` in turn, and nothing inside what took its place.
-                let mut from = 0;
-                while let Some(at) = out[from..].find('{').map(|i| from + i) {
-                    from = at + 1;
-                    if out[from..].strip_prefix(p.name.as_str()).map_or(false, |rest| rest.starts_with('}')) {
-                        out.replace_range(at..=from + p.name.len(), target);
-                        from = at + target.len();
-                    }
-                }
-            }
-            out.as_str().into()
-        };
-        facts.iter().map(|(k, v)| (fill(k), match v { Value::Str(x) => Value::Str(fill(x)), other => other.clone() })).collect()
-    }
-}
-
-/// What an action's first parameters may be bound to: `count` bindings side by side, of `width` targets each.
-struct Bindings {
-    targets: Vec<String>,
-    width: usize,
-    count: usize,
-}
-
-impl Bindings {
-    /// The one binding of no parameters.
-    fn none() -> Self {
-        Bindings { targets: Vec::new(), width: 0, count: 1 }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = Vec<&str>> {
-        (0..self.count).map(|i| self.targets[i * self.width..(i + 1) * self.width].iter().map(String::as_str).collect())
-    }
-}
-
-/// What a subject believes as it starts to plan, and which of those facts its actions could change.
-struct SettledFacts<'a> {
-    believed: &'a GoapState,
-    /// The facts the actions say they produce, as the definitions write them.
-    produced: Vec<&'a str>,
-}
-
-impl SettledFacts<'_> {
-    /// Whether `fact` is not `wanted` now and no action could make it so. A produced fact that names a parameter
-    /// counts for every fact that begins and ends as it does.
-    fn rule_out(&self, fact: &str, wanted: &Value) -> bool {
-        let could_produce = |made: &&str| match (made.find('{'), made.rfind('}')) {
-            (Some(from), Some(to)) if from < to => fact.starts_with(&made[..from]) && fact.ends_with(&made[to + 1..]),
-            _ => *made == fact,
-        };
-        self.believed.get(fact) != Some(wanted) && !self.produced.iter().any(could_produce)
+        crate::compiled::ground_text(self, beliefs, location, Some(step)).0.pop()
     }
 }
 
@@ -859,22 +710,12 @@ pub fn check_step(agent: &AgentRecord, beliefs: &BeliefStore, actions: &[AgentAc
     if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
         return Err("MISSING_CAPABILITY");
     }
-    for p in &def.parameters {
-        let Some(target) = params.get(&p.name).and_then(Value::as_str) else { return Err("UNBELIEVED_BINDING") };
-        let held = beliefs.get(target, &p.believed);
-        let believed = held != Value::Unknown && p.equals.as_ref().map_or(true, |e| held == *e);
-        let also = p.also.iter().all(|(predicate, wanted)| {
-            let held = beliefs.get(target, predicate);
-            match wanted {
-                Value::Str(w) if w == "$location" => agent.location.as_deref().map_or(false, |l| held.as_str() == Some(l)),
-                w => held == *w,
-            }
-        });
-        if !believed || !also {
-            return Err("UNBELIEVED_BINDING");
-        }
+    let targets: Vec<Option<&str>> = def.parameters.iter().map(|p| params.get(&p.name).and_then(Value::as_str)).collect();
+    if crate::compiled::binding_holds(def, beliefs, agent.location.as_deref(), &targets) {
+        Ok(())
+    } else {
+        Err("UNBELIEVED_BINDING")
     }
-    Ok(())
 }
 
 /// As [`plan_for_agent_excluding`], and the third value is the work the search spent: its node expansions, whether
@@ -888,38 +729,7 @@ pub fn plan_for_agent_counted(
     excluded: &BTreeSet<String>,
     max_expansions: u64,
 ) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>, u64)> {
-    // Ranked parameters break ties between equally good plans: costs are scaled by RANK_SCALE and a ranked
-    // grounding adds its position (below RANK_SCALE), so a base cost difference always outweighs rank.
-    let mut cut: Vec<String> = Vec::new();
-    let initial = believed_state(agent, beliefs);
-    let able: Vec<&AgentActionDef> = actions.iter().filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c))).collect();
-    let mut eligible_actions: Vec<GoapAction> = Vec::new();
-    let facts = SettledFacts { believed: &initial, produced: able.iter().flat_map(|a| a.predicted_effects.keys().map(|k| k.as_str())).collect() };
-    for a in able {
-        let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
-        let (grounded, truncated) = a.ground_usable(beliefs, agent.location.as_deref(), &facts);
-        if truncated {
-            cut.push(a.id.clone());
-        }
-        eligible_actions.extend(grounded.into_iter().filter(|(_, g)| !excluded.contains(&g.id)).map(|(i, mut g)| {
-            g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
-            g
-        }));
-    }
-    let mut search = GoapSearch::new(initial, goal.desired_state.clone(), eligible_actions)?;
-    let outcome = search.step(max_expansions);
-    let work = match &outcome {
-        GoapOutcome::Solved { expansions, .. } | GoapOutcome::ProvenInfeasible { expansions } | GoapOutcome::BudgetExhausted { expansions } => *expansions,
-    };
-    let result = match outcome {
-        GoapOutcome::Solved { plan, cost, .. } => {
-            let cost = cost / RANK_SCALE;
-            let deps = plan.iter().filter_map(|step| search.action(step)).flat_map(|g| g.preconditions.keys().map(|k| k.to_string())).collect();
-            Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true })
-        }
-        other => Err(other),
-    };
-    Ok((result, cut, work))
+    plan_for_agent_temporal(agent, beliefs, goal, actions, excluded, max_expansions, 0, None)
 }
 
 /// Optional execution window and deadline constraint on a goal or activity's action sequence (spec 10.1, 11.1; A4.1, A4.4; AN-06).
@@ -1042,106 +852,7 @@ pub fn plan_for_agent_temporal(
     start_tick: Tick,
     temporal: Option<TemporalConstraint>,
 ) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>, u64)> {
-    let Some(tc) = temporal else {
-        return plan_for_agent_counted(agent, beliefs, goal, actions, excluded, max_expansions);
-    };
-    let mut initial = beliefs.to_symbolic_state();
-    if let Some(loc) = &agent.location {
-        initial.insert(crate::vocabulary::LOCATION_FACT.into(), loc.as_str().into());
-    }
-    let mut cut: Vec<String> = Vec::new();
-    let mut durations: std::collections::BTreeMap<String, Tick> = std::collections::BTreeMap::new();
-    let eligible_actions: Vec<GoapAction> = actions
-        .iter()
-        .filter(|a| a.required_capabilities.iter().all(|c| agent.capabilities.contains(c)))
-        .flat_map(|a| {
-            let ranked = a.parameters.iter().any(|p| p.rank_by.is_some());
-            let dur = a.duration_ticks.max(0);
-            let (grounded, truncated) = a.ground_at(beliefs, agent.location.as_deref());
-            if truncated {
-                cut.push(a.id.clone());
-            }
-            grounded.into_iter().enumerate().map(move |(i, mut g)| {
-                g.cost = g.cost * RANK_SCALE + if ranked { i as i64 } else { 0 };
-                (g, dur)
-            })
-        })
-        .filter(|(g, _)| !excluded.contains(&g.id))
-        .map(|(g, dur)| {
-            durations.insert(g.id.clone(), dur);
-            g
-        })
-        .collect();
-
-    if !tc.feasible(start_tick, 0) {
-        return Ok((Err(GoapOutcome::ProvenInfeasible { expansions: 0 }), cut, 0));
-    }
-
-    // Uniform-cost search pruning any branch whose cumulative duration violates `tc`.
-    let mut sorted_actions = eligible_actions.clone();
-    sorted_actions.sort_by(|a, b| a.id.cmp(&b.id));
-    for a in &sorted_actions {
-        if a.cost < 0 {
-            return Err(nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("GOAP action {} has negative cost {}", a.id, a.cost)));
-        }
-    }
-
-    let mut open: BTreeSet<(i64, Tick, Vec<String>, crate::reference::GoapState)> = BTreeSet::new();
-    let mut best_g: std::collections::BTreeMap<(crate::reference::GoapState, Tick), i64> = std::collections::BTreeMap::new();
-    open.insert((0, 0, Vec::new(), initial.clone()));
-    best_g.insert((initial, 0), 0);
-
-    let mut expansions = 0u64;
-    let outcome = loop {
-        if expansions >= max_expansions {
-            break GoapOutcome::BudgetExhausted { expansions };
-        }
-        let Some((g, elapsed, path, state)) = open.pop_first() else {
-            break GoapOutcome::ProvenInfeasible { expansions };
-        };
-        if best_g.get(&(state.clone(), elapsed)).map_or(false, |&bg| g > bg) {
-            continue;
-        }
-        expansions += 1;
-        if goal.desired_state.iter().all(|(k, v)| state.get(k) == Some(v)) {
-            break GoapOutcome::Solved { plan: path, cost: g, expansions };
-        }
-        for act in &sorted_actions {
-            if !act.applicable(&state) {
-                continue;
-            }
-            let dur = durations.get(&act.id).copied().unwrap_or(0);
-            let next_elapsed = elapsed.saturating_add(dur);
-            if !tc.feasible(start_tick, next_elapsed) {
-                continue;
-            }
-            let next = act.apply(&state);
-            let ng = g + act.cost;
-            let key = (next.clone(), next_elapsed);
-            if best_g.get(&key).map_or(true, |&bg| ng < bg) {
-                best_g.insert(key, ng);
-                let mut np = path.clone();
-                np.push(act.id.clone());
-                open.insert((ng, next_elapsed, np, next));
-            }
-        }
-    };
-
-    let work = match &outcome {
-        GoapOutcome::Solved { expansions, .. } | GoapOutcome::ProvenInfeasible { expansions } | GoapOutcome::BudgetExhausted { expansions } => *expansions,
-    };
-    let result = match outcome {
-        GoapOutcome::Solved { plan, cost, .. } => {
-            let cost = cost / RANK_SCALE;
-            let mut deps = BTreeSet::new();
-            for step in &plan {
-                if let Some(g) = eligible_actions.iter().find(|a| &a.id == step) {
-                    deps.extend(g.preconditions.keys().map(|k| k.to_string()));
-                }
-            }
-            Ok(ActivePlan { goal_id: goal.id.clone(), steps: plan, next_step: 0, cost, dependencies: deps, valid: true })
-        }
-        other => Err(other),
-    };
-    Ok((result, cut, work))
+    let types = beliefs.types().clone();
+    let (desired, compiled) = beliefs.labels().write(|space| (crate::compiled::Facts::compile(&goal.desired_state, &types, space), crate::compiled::compile_actions(actions, &types, space)));
+    crate::compiled::plan(agent, beliefs, &goal.id, &desired.facts, actions, &compiled, excluded, max_expansions, temporal.map(|tc| (tc, start_tick)))
 }
