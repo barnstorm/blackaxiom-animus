@@ -418,7 +418,7 @@ fn fixture() -> AnimusKernel {
     k.goal_receipts.insert(goal_put.clone(), Receipt::new(&goal_put, Status::Accepted));
     k.goal_receipt_order.push_back(goal_put);
     assert!(!k.decision_records().is_empty(), "the host's provider answered agent:5's goal stage and the ledger holds it");
-    assert!(!k.goal_choices.is_empty(), "the actors' goal evaluations are kept");
+    assert!(!k.goal_choices("agent:1").is_empty(), "the actors' goal evaluations are kept");
     // A hand-over at a barrier moves agent:1's open intent to a new lease (NEXUS 13), whose outcome must then name
     // its reporter (AN-10.T3).
     let lease = k.fidelity.leases.current("agent:1").unwrap().clone();

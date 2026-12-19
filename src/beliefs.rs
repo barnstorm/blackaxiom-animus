@@ -53,12 +53,28 @@ pub struct FactRow {
     pub placed: bool,
 }
 
+/// A belief as an explanation cites it, under the key the explanation names it by: the value, how sure, when, from
+/// whom and on what evidence; a belief not held is cited as unknown.
+pub(crate) fn cited_value(key: &str, held: Option<(&FactRow, &Arc<Side>)>, space: &LabelSpace) -> Value {
+    let Some((row, side)) = held else { return Value::map([("belief", key.into()), ("value", Value::Unknown)]) };
+    // The sources in the order of their names, as a belief lists them.
+    let sources: BTreeSet<String> = side.sources.iter().map(|s| space.name(*s).to_string()).collect();
+    Value::map([
+        ("belief", key.into()),
+        ("value", row.value.value_or_unknown(space)),
+        ("confidence", row.confidence.into()),
+        ("updated_tick", row.updated_tick.into()),
+        ("sources", Value::List(sources.iter().map(|x| x.as_str().into()).collect())),
+        ("evidence", side.evidence.clone()),
+    ])
+}
+
 /// What a belief stands on: written when the belief is, read by an explanation, a snapshot and an inference that fires.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Side {
+pub(crate) struct Side {
     /// In the order of the labels' numbers: a source is looked for, never listed, where the actor does its work.
-    sources: Vec<Label>,
-    evidence: Value,
+    pub(crate) sources: Vec<Label>,
+    pub(crate) evidence: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -417,7 +433,8 @@ pub struct BeliefStore {
     /// write copies the rows and leaves what stands beside them.
     rows: Arc<Vec<FactRow>>,
     /// Beside the rows, one for each.
-    sides: Arc<Vec<Side>>,
+    /// One side for each row, each shared with whatever cites it: a copy of the store copies pointers.
+    sides: Arc<Vec<Arc<Side>>>,
     episodes: Arc<VecDeque<Shared<Obs>>>,
     pub max_episodes: usize,
     pub relationships: BTreeMap<String, i64>,
@@ -543,7 +560,7 @@ impl BeliefStore {
     pub fn set_evidence(&mut self, key: FactKey, evidence: Value) -> bool {
         match self.position(key) {
             Ok(i) => {
-                Arc::make_mut(&mut self.sides)[i].evidence = evidence;
+                Arc::make_mut(&mut Arc::make_mut(&mut self.sides)[i]).evidence = evidence;
                 true
             }
             Err(_) => false,
@@ -619,7 +636,7 @@ impl BeliefStore {
                     row.inferred = false;
                     row.placed = false;
                     if news || evidence {
-                        let side = &mut Arc::make_mut(&mut self.sides)[i];
+                        let side = Arc::make_mut(&mut Arc::make_mut(&mut self.sides)[i]);
                         if let Err(source_at) = source_at {
                             side.sources.insert(source_at, obs.source);
                         }
@@ -648,13 +665,13 @@ impl BeliefStore {
         match at {
             Ok(i) => {
                 rows[i] = row;
-                sides[i] = side;
+                sides[i] = Arc::new(side);
             }
             Err(i) => {
                 debug_assert_eq!(i, rows.len());
                 Arc::make_mut(&mut self.positions).put(row.key, i);
                 rows.push(row);
-                sides.push(side);
+                sides.push(Arc::new(side));
             }
         }
     }
@@ -673,7 +690,7 @@ impl BeliefStore {
             (value, sources)
         });
         if let Some(said) = sources.filter(|said| *said != self.sides[i].sources) {
-            Arc::make_mut(&mut self.sides)[i].sources = said;
+            Arc::make_mut(&mut Arc::make_mut(&mut self.sides)[i]).sources = said;
         }
         let row = &mut Arc::make_mut(&mut self.rows)[i];
         let changed = row.value != value;
@@ -876,7 +893,7 @@ impl BeliefStore {
                         // Already inferred from this rule: do not inflate confidence cyclically.
                         Ok(_) => {}
                         Err(at) if self.rows[i].value == r.output_value => {
-                            Arc::make_mut(&mut self.sides)[i].sources.insert(at, r.provenance);
+                            Arc::make_mut(&mut Arc::make_mut(&mut self.sides)[i]).sources.insert(at, r.provenance);
                             let row = &mut Arc::make_mut(&mut self.rows)[i];
                             row.confidence = row.confidence.max(derived_conf);
                             row.updated_tick = tick;
@@ -979,15 +996,14 @@ impl BeliefStore {
     }
 
     fn cite_at(&self, i: usize, space: &LabelSpace) -> Value {
-        let b = self.belief_at(i, space);
-        Value::map([
-            ("belief", format!("{}.{}", b.subject, b.predicate).into()),
-            ("value", b.value),
-            ("confidence", b.confidence.into()),
-            ("updated_tick", b.updated_tick.into()),
-            ("sources", Value::List(b.sources.iter().map(|x| x.as_str().into()).collect())),
-            ("evidence", b.evidence),
-        ])
+        let row = &self.rows[i];
+        cited_value(&format!("{}.{}", space.name(row.key.subject()), space.name(row.key.predicate())), Some((row, &self.sides[i])), space)
+    }
+
+    /// What a citation of the fact about `key` is made from, as the belief stands now: kept by what decides, and
+    /// turned into the citation ([`cited_value`]) only where an explanation is read.
+    pub(crate) fn cite_parts(&self, key: FactKey) -> Option<(FactRow, Arc<Side>)> {
+        self.position(key).ok().map(|i| (self.rows[i].clone(), self.sides[i].clone()))
     }
 
     /// A belief as an explanation cites it: `subject.predicate`, value, confidence, tick and evidence. An unheld

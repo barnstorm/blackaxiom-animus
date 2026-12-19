@@ -15,6 +15,7 @@ pub mod fidelity;
 pub mod journal;
 pub mod kernel;
 pub mod calibration;
+pub(crate) mod choice;
 pub mod compiled;
 pub mod life;
 pub mod modules;

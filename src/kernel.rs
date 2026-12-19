@@ -651,7 +651,7 @@ struct CycleState {
     beliefs: Subjects<BeliefStore>,
     plans: Subjects<ActivePlan>,
     plan_input_revisions: Subjects<InputRevision>,
-    goal_choices: Subjects<Vec<UtilityBreakdown>>,
+    goal_choices: Subjects<crate::choice::GoalChoices>,
     intent_basis: Subjects<Value>,
     intent_basis_order: VecDeque<String>,
     intent_steps: Subjects<String>,
@@ -973,7 +973,7 @@ pub struct AnimusKernel {
     decision_records: Vec<DecisionRecord>,
     /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Saved in the snapshot
     /// (`/goal_choices`) because a later intent's explanation cites it, and left out of the state hash ([`UNHASHED`]).
-    pub goal_choices: Subjects<Vec<UtilityBreakdown>>,
+    goal_choices: Subjects<crate::choice::GoalChoices>,
     /// Why each recent intent was issued: its goal with the utility terms, and every belief its target and
     /// preconditions rested on, cited with evidence (spec 19). Bounded by `MAX_INTENT_BASIS`; saved in the snapshot
     /// (`/intent_basis`) and left out of the state hash ([`UNHASHED`]).
@@ -1140,7 +1140,8 @@ impl AnimusKernel {
         self.agents = Subjects::from_pairs(labels.clone(), self.agents.iter().map(|(id, a)| (id.clone(), a.clone())));
         self.plans = Subjects::from_pairs(labels.clone(), self.plans.iter().map(|(id, p)| (id.clone(), p.clone())));
         self.plan_input_revisions = Subjects::from_pairs(labels.clone(), self.plan_input_revisions.iter().map(|(id, r)| (id.clone(), r.clone())));
-        self.goal_choices = Subjects::from_pairs(labels.clone(), self.goal_choices.iter().map(|(id, c)| (id.clone(), c.clone())));
+        // A scored evaluation names its beliefs in the old space: it is kept as what it says.
+        self.goal_choices = Subjects::from_pairs(labels.clone(), self.goal_choices.iter().map(|(id, c)| (id.clone(), crate::choice::GoalChoices::Read(c.breakdowns()))));
         let mut intents = IntentJournal::in_space(labels.clone());
         for (id, intent) in self.intents.iter() { intents.insert(id.clone(), intent.clone()); }
         self.intents = intents;
@@ -1176,6 +1177,13 @@ impl AnimusKernel {
         }
         self.wire = wire.clone();
         self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, wire);
+    }
+
+    /// What each goal the actor was offered scored at its last decision, in the order they were offered: each term
+    /// under its name and each belief the score rests on, cited with its evidence. Made here from the numbers the
+    /// decision kept.
+    pub fn goal_choices(&self, agent_id: &str) -> Vec<UtilityBreakdown> {
+        self.goal_choices.get(agent_id).map(|choices| choices.breakdowns()).unwrap_or_default()
     }
 
     /// A store with nothing in it, its names in this kernel's label space.
@@ -5855,20 +5863,55 @@ impl AnimusKernel {
             } else {
                 let a = &self.agents[&aid];
                 let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
-                let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(a, &bs)).collect();
-                let reference = crate::compiled::select_goal(a, &bs, &compiled, now, self.cfg.goal_hysteresis).map(|i| &goals[i]);
+                // Every goal is scored in numbers; what a breakdown says of it in text is made only where it is read.
+                let mut scored = crate::choice::Scored { goals: goals.clone(), items: Vec::with_capacity(compiled.len()), terms: Vec::new(), cited: Vec::new(), labels: self.labels.clone() };
+                for goal in compiled.iter() {
+                    let item = goal.score(a, &bs, &mut scored.terms, &mut scored.cited);
+                    scored.items.push(item);
+                }
+                let reference_at = crate::compiled::select_goal(a, &bs, &compiled, now, self.cfg.goal_hysteresis);
+                let reference = reference_at.map(|i| &goals[i]);
                 let current_goal = a.current_goal.clone();
-                self.goal_choices.insert(aid.clone(), breakdowns.clone());
-                let request = crate::decision::GoalRequest {
-                    agent_id: aid.clone(),
-                    tick: now,
-                    budget: goal_budget,
-                    current_goal: current_goal.clone(),
-                    candidates: goal_candidates(&goals, &breakdowns, reference, &bs),
-                    relationships: bs.relationships.clone(),
-                    beliefs: bs,
+                // The kernel's own stage takes the first eligible candidate within its budget, the candidates being
+                // the reference choice and then the other eligible goals by utility (`goal_candidates`): read from
+                // the scores, with no request made. Another provider, or a host that decides, is put the request.
+                let own = goal_provider == REFERENCE_PROVIDER;
+                let own_result = own.then(|| {
+                    let eligible = |i: &usize| scored.items[*i].eligible;
+                    let within = usize::try_from(goal_budget).unwrap_or(usize::MAX);
+                    let mut ranked: Vec<usize> = Vec::new();
+                    if !(within > 0 && reference_at.is_some_and(|i| eligible(&i))) {
+                        ranked = (0..scored.items.len()).filter(|i| eligible(i) && reference_at != Some(*i)).collect();
+                        ranked.sort_by(|x, y| scored.items[*y].utility.cmp(&scored.items[*x].utility));
+                    }
+                    let order = || reference_at.into_iter().chain(ranked.iter().copied());
+                    match order().take(within).find(eligible) {
+                        Some(i) => GoalResult::Selected(goals[i].id.clone()),
+                        None if order().any(|i| eligible(&i)) => GoalResult::BudgetExhausted,
+                        None => GoalResult::None,
+                    }
+                });
+                let choices = crate::choice::GoalChoices::Scored(scored);
+                let asked = own_result.is_none() || self.decision_point.is_some();
+                let breakdowns: Vec<UtilityBreakdown> = if asked { choices.breakdowns() } else { Vec::new() };
+                self.goal_choices.insert(aid.clone(), choices);
+                let relationships = if asked { bs.relationships.clone() } else { Default::default() };
+                let stage = match own_result {
+                    Some(result) => Ok(result),
+                    None => {
+                        let request = crate::decision::GoalRequest {
+                            agent_id: aid.clone(),
+                            tick: now,
+                            budget: goal_budget,
+                            current_goal: current_goal.clone(),
+                            candidates: goal_candidates(&goals, &breakdowns, reference, &bs),
+                            relationships: relationships.clone(),
+                            beliefs: bs.clone(),
+                        };
+                        self.goal_stage(profile.as_ref(), &request)
+                    }
                 };
-                let mut first: Option<&GoalDef> = match self.goal_stage(profile.as_ref(), &request) {
+                let mut first: Option<&GoalDef> = match stage {
                     Ok(GoalResult::Selected(id)) => match goals.iter().find(|g| g.id == id) {
                         Some(g) => Some(g),
                         // A result naming a goal the subject was not offered is refused, not taken (A6.3: "Reject incompatible or stale results").
@@ -5912,13 +5955,13 @@ impl AnimusKernel {
                         None => first,
                         Some(point) => {
                             goal_reason = "HOST";
-                            let candidates = goal_candidates(&goals, &breakdowns, first, &request.beliefs);
+                            let candidates = goal_candidates(&goals, &breakdowns, first, &bs);
                             let point_request = crate::decision::DecisionRequest::SelectGoal {
                                 agent_id: aid.clone(),
                                 tick: now,
                                 current_goal,
                                 candidates,
-                                relationships: request.relationships.clone(),
+                                relationships: relationships.clone(),
                             };
                             first = match point.decide(&point_request) {
                                 crate::decision::DecisionAnswer::Choose(i) => match &point_request {
@@ -5963,14 +6006,15 @@ impl AnimusKernel {
                     a.goal_since_tick = now;
                     self.record_stage_event(&aid, event::GOAL_SELECTED, &goal.id, goal_reason, profile.as_ref().map(|_| goal_provider), None);
                     let mut goal_causes = Vec::new();
-                    if let Some(b) = self.goal_choices.get(&aid).and_then(|all| all.iter().find(|b| b.goal_id == goal.id)) {
+                    let chosen = self.goal_choices.get(&aid).and_then(|all| all.of(&goal.id));
+                    if let Some(b) = &chosen {
                         collect_cited_belief_events(&b.beliefs, &mut goal_causes);
                     }
                     if let Some(bs) = self.beliefs.get(&aid) {
                         collect_belief_key_events(bs, goal.eligibility.keys().map(|k| k.as_str()), &mut goal_causes);
                     }
                     self.attach_causes_to_last_event(goal_causes);
-                    let detail = self.goal_choices.get(&aid).and_then(|all| all.iter().find(|b| b.goal_id == goal.id)).map(|b| {
+                    let detail = chosen.as_ref().map(|b| {
                         Value::map([
                             ("utility", b.utility.into()),
                             ("terms", Value::List(b.terms.iter().map(|(label, c)| Value::map([("term", label.as_str().into()), ("contribution", c.map_or(Value::Unknown, Value::from))])).collect())),
@@ -6465,7 +6509,8 @@ impl AnimusKernel {
         let bs = self.beliefs.get(agent_id).unwrap_or(empty);
         let (action_id, params) = crate::motivation::split_grounded(step);
         let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
-        let choice = self.goal_choices.get(agent_id).and_then(|c| c.iter().find(|b| b.goal_id == goal_id));
+        let choice = self.goal_choices.get(agent_id).and_then(|c| c.of(&goal_id));
+        let choice = choice.as_ref();
         Value::map([
             ("agent", agent_id.into()),
             ("action", action_id.as_str().into()),
@@ -7203,7 +7248,7 @@ impl AnimusKernel {
             ),
             // Schema 3: what each actor's last goal evaluation weighed, which the explanation of the intents it sends
             // later cites (spec 19; A12: "rejected alternatives"); kept out of the state hash with the explanations.
-            ("goal_choices", Value::Map(self.goal_choices.iter().map(|(a, c)| (a.into(), Value::List(c.iter().map(UtilityBreakdown::to_value).collect()))).collect())),
+            ("goal_choices", Value::Map(self.goal_choices.iter().map(|(a, c)| (a.into(), c.to_value())).collect())),
         ]);
         if !self.decision_profiles.is_empty() {
             if let Value::Map(m) = &mut body {
@@ -7666,7 +7711,7 @@ struct Restored {
     belief_receipts: (Subjects<nexus::Receipt>, VecDeque<String>),
     goal_receipts: (Subjects<nexus::Receipt>, VecDeque<String>),
     /// What each actor's last goal evaluation weighed.
-    goal_choices: Subjects<Vec<UtilityBreakdown>>,
+    goal_choices: Subjects<crate::choice::GoalChoices>,
 }
 
 impl Restored {
@@ -8017,7 +8062,7 @@ impl Restored {
         let mut goal_choices = Subjects::new(labels.clone());
         for (agent, choices) in body.get("goal_choices").and_then(Value::as_map).into_iter().flatten() {
             let list = choices.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{agent}'s goal choices are a list")))?;
-            goal_choices.insert(agent.to_string(), list.iter().map(UtilityBreakdown::from_value).collect::<Result<Vec<_>>>()?);
+            goal_choices.insert(agent.to_string(), crate::choice::GoalChoices::Read(list.iter().map(UtilityBreakdown::from_value).collect::<Result<Vec<_>>>()?));
         }
         Ok(Restored {
             decision_records,

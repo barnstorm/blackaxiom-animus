@@ -73,7 +73,7 @@ fn tell(k: &mut AnimusKernel, who: &str, key: &str, value: i64, tick: i64) {
 }
 
 fn utility_of(k: &AnimusKernel, who: &str, goal: &str) -> i64 {
-    k.goal_choices[who].iter().find(|b| b.goal_id == goal).unwrap().utility
+    k.goal_choices(who).iter().find(|b| b.goal_id == goal).unwrap().utility
 }
 
 /// AN-03.T1: "A change to a permitted fact changes the utility of a goal without a change to its definition." The

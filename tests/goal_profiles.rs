@@ -83,12 +83,12 @@ fn preferences_and_beliefs_drive_different_choices_and_the_trace_says_why() {
     k.step(1, 10).unwrap();
     assert_eq!(k.agents["agent:a"].current_goal.as_deref(), Some("goal:hunt"));
     assert_eq!(k.agents["agent:b"].current_goal.as_deref(), Some("goal:guard"));
-    let a_hunt = k.goal_choices["agent:a"].iter().find(|c| c.goal_id == "goal:hunt").unwrap();
+    let a_hunt = k.goal_choices("agent:a").into_iter().find(|c| c.goal_id == "goal:hunt").unwrap();
     assert_eq!(a_hunt.utility, 100 + 800 + 200);
     assert!(a_hunt.terms.contains(&("belief:quarry.worth".to_string(), Some(200))));
-    let b_hunt = k.goal_choices["agent:b"].iter().find(|c| c.goal_id == "goal:hunt").unwrap();
+    let b_hunt = k.goal_choices("agent:b").into_iter().find(|c| c.goal_id == "goal:hunt").unwrap();
     assert!(b_hunt.terms.contains(&("belief:quarry.worth".to_string(), None)), "an unknown belief is reported as unknown");
-    assert!(!k.goal_choices["agent:b"].iter().find(|c| c.goal_id == "goal:avenge").unwrap().eligible);
+    assert!(!k.goal_choices("agent:b").iter().find(|c| c.goal_id == "goal:avenge").unwrap().eligible);
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn an_eligibility_belief_opens_a_goal_and_profiles_limit_goals() {
     k.step(1, 10).unwrap();
     assert_eq!(k.agents["agent:b"].current_goal.as_deref(), Some("goal:avenge"));
     assert_eq!(k.agents["agent:c"].current_goal.as_deref(), Some("goal:guard"));
-    assert_eq!(k.goal_choices["agent:c"].len(), 1, "a keeper considers only its profile's goals");
+    assert_eq!(k.goal_choices("agent:c").len(), 1, "a keeper considers only its profile's goals");
     k.profile_overrides.insert("agent:c".into(), "archetype:soldier".into());
     assert_eq!(k.profile_for("agent:c").0.len(), 3, "a per-agent override replaces the archetype's profile");
 }
@@ -157,7 +157,7 @@ fn an_excluded_goal_is_not_selected_even_with_its_need_over_the_threshold() {
     k.step(1, 10).unwrap();
     assert_eq!(k.agents["agent:eating"].current_goal.as_deref(), Some("goal:eat"), "the need is over the threshold and the goal wins on utility");
     assert_eq!(k.agents["agent:fasting"].current_goal.as_deref(), Some("goal:idle"), "the profile excludes it");
-    assert!(k.goal_choices["agent:fasting"].iter().all(|c| c.goal_id != "goal:eat"), "it is not even a candidate");
+    assert!(k.goal_choices("agent:fasting").iter().all(|c| c.goal_id != "goal:eat"), "it is not even a candidate");
     assert!(k.filter_events(Some("agent:fasting"), None).iter().all(|e| e.correlation_id != "goal:eat"));
 }
 

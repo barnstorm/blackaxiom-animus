@@ -111,6 +111,9 @@ pub struct CompiledGoal {
     /// The fixed terms, in the order the reference formula adds them.
     fixed: [i64; 6],
     terms: Vec<(TermInput, i64)>,
+    /// The beliefs the evaluation rests on, in the order a breakdown cites them ([`crate::choice::cite_keys`]);
+    /// None for a key no actor can hold a belief under.
+    cites: Vec<Option<FactKey>>,
 }
 
 impl CompiledGoal {
@@ -137,7 +140,35 @@ impl CompiledGoal {
                     (input, t.weight)
                 })
                 .collect(),
+            cites: crate::choice::cite_keys(def).into_iter().map(|k| k.contains('.').then(|| fact_key(k, space))).collect(),
         }
+    }
+
+    /// The goal's score as [`GoalDef::breakdown`] comes to it, in numbers: whether it is eligible, its utility and
+    /// the level of its triggering need. The contribution of each of its own terms is added to `terms`, and what a
+    /// citation of each belief it rests on is made from to `cited`.
+    pub(crate) fn score(&self, agent: &AgentRecord, beliefs: &BeliefStore, terms: &mut Vec<Option<i64>>, cited: &mut Vec<crate::choice::CitedParts>) -> crate::choice::Item {
+        let (terms_at, cited_at) = (terms.len() as u32, cited.len() as u32);
+        let mut raw = self.fixed.iter().fold(0i64, |a, c| a.saturating_add(*c));
+        let mut need = 0;
+        if let Some((name, _)) = &self.need_trigger {
+            need = agent.needs.get(name).copied().unwrap_or(0);
+            raw = raw.saturating_add(need);
+        }
+        for (input, weight) in &self.terms {
+            let read = match input {
+                TermInput::Need(n) => Some(agent.needs.get(n).copied().unwrap_or(0)),
+                TermInput::Preference(n) => Some(agent.preferences.get(n).copied().unwrap_or(0)),
+                TermInput::Belief(key) => key.and_then(|key| beliefs.row(key)).and_then(|row| row.value.as_int()),
+            };
+            let contribution = read.map(|v| weight.saturating_mul(v) / 1000);
+            if let Some(c) = contribution {
+                raw = raw.saturating_add(c);
+            }
+            terms.push(contribution);
+        }
+        cited.extend(self.cites.iter().map(|key| key.and_then(|key| beliefs.cite_parts(key))));
+        crate::choice::Item { eligible: self.eligible(agent, beliefs), utility: raw.clamp(-10_000, 10_000), need, terms: terms_at, cited: cited_at }
     }
 
     /// Spec 9.2: the need trigger is reached and every eligibility fact is believed.
