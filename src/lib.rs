@@ -12,6 +12,7 @@ pub mod reference;
 pub mod rest;
 pub mod subjects;
 pub mod rows;
+pub mod plan;
 pub mod fidelity;
 pub mod journal;
 pub mod kernel;

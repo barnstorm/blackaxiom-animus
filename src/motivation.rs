@@ -697,27 +697,6 @@ pub(crate) fn check_steps(
     }
 }
 
-/// Whether a step an actor planned may still go out now (spec 3: "Re-read the necessary facts. Revalidate the
-/// action"; spec 10.2: grounding draws only on what the actor believes; BA-CAR-001 AN-02.T3, AN-09.T2): the action is
-/// one the actor is offered, it holds the capabilities the action requires, and each target the step is bound to is
-/// still believed to be what the parameter asks for, with its `also` conditions, at the actor's present location. The
-/// binding is checked directly, not by grounding again, so a candidate limit reached since cannot reject a binding
-/// that holds. Preconditions are not checked here: a later step's may rest on an earlier step's effects, which the
-/// world reports and the planner predicted.
-pub fn check_step(agent: &AgentRecord, beliefs: &BeliefStore, actions: &[AgentActionDef], step: &str) -> std::result::Result<(), &'static str> {
-    let (action_id, params) = split_grounded(step);
-    let Some(def) = actions.iter().find(|a| a.id == action_id) else { return Err("UNKNOWN_ACTION") };
-    if !def.required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
-        return Err("MISSING_CAPABILITY");
-    }
-    let targets: Vec<Option<&str>> = def.parameters.iter().map(|p| params.get(&p.name).and_then(Value::as_str)).collect();
-    if crate::compiled::binding_holds(def, beliefs, agent.location.as_deref(), &targets) {
-        Ok(())
-    } else {
-        Err("UNBELIEVED_BINDING")
-    }
-}
-
 /// As [`plan_for_agent_excluding`], and the third value is the work the search spent: its node expansions, whether
 /// it found a plan, ran out or proved there is none (addendum A12: "budget use"; A6.3: "A decision result must
 /// identify ... work used").

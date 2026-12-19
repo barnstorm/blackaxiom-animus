@@ -752,6 +752,12 @@ impl BeliefStore {
         Some(self.belief_at(i, &self.labels.read()))
     }
 
+    /// Who the belief about `key` was learned from, when one is held.
+    pub(crate) fn sources_of(&self, key: FactKey) -> Option<&[Label]> {
+        let i = self.position(key).ok()?;
+        Some(&self.sides[i].sources)
+    }
+
     pub fn contains(&self, subject: &str, predicate: &str) -> bool {
         self.key_of(subject, predicate).is_some_and(|key| self.position(key).is_ok())
     }
@@ -1020,11 +1026,6 @@ impl BeliefStore {
             }
             None => Value::map([("belief", key.into()), ("value", Value::Unknown)]),
         }
-    }
-
-    /// As [`cite_parts`](Self::cite_parts), of a belief named in text as [`cite`](Self::cite) takes it.
-    pub(crate) fn cite_parts_named(&self, key: &str) -> Option<(FactRow, Arc<Side>)> {
-        key.rsplit_once('.').and_then(|(s, p)| self.key_of(s, p)).and_then(|k| self.cite_parts(k))
     }
 
     /// As [`cite`](Self::cite), of a fact by its key.

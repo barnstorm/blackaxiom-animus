@@ -149,14 +149,14 @@ struct Parts {
     goal: String,
     /// The actor's goal evaluation at the dispatch, and the goal's place in it.
     choice: Option<(GoalChoices, usize)>,
-    /// The step's fact keys, and each as the actor believed it.
-    keys: Vec<String>,
+    /// The facts the step rests on, in the order an explanation cites them, and each as the actor believed it.
+    keys: Vec<crate::beliefs::FactKey>,
     cited: Vec<CitedParts>,
     labels: Labels,
 }
 
 impl Basis {
-    pub(crate) fn of(agent: &str, step: &str, goal: String, choices: Option<&GoalChoices>, keys: Vec<String>, cited: Vec<CitedParts>, labels: Labels) -> Basis {
+    pub(crate) fn of(agent: &str, step: &str, goal: String, choices: Option<&GoalChoices>, keys: Vec<crate::beliefs::FactKey>, cited: Vec<CitedParts>, labels: Labels) -> Basis {
         let choice = choices.and_then(|c| c.place(&goal).map(|at| (c.clone(), at)));
         Basis { parts: Some(Parts { agent: agent.to_string(), step: step.to_string(), goal, choice, keys, cited, labels }), made: OnceLock::new() }
     }
@@ -181,7 +181,7 @@ impl Basis {
                 ("utility", choice.as_ref().map_or(Value::Null, |c| c.utility.into())),
                 ("terms", choice.as_ref().map_or(Value::List(vec![]), |c| Value::List(c.terms.iter().map(|(n, v)| Value::map([("term", n.as_str().into()), ("value", v.map_or(Value::Unknown, Value::Int))])).collect()))),
                 ("goal_beliefs", choice.map_or(Value::List(vec![]), |c| Value::List(c.beliefs))),
-                ("action_beliefs", Value::List(parts.keys.iter().zip(&parts.cited).map(|(key, held)| cited_value(key, held.as_ref().map(|(row, side)| (row, side)), &space)).collect())),
+                ("action_beliefs", Value::List(parts.keys.iter().zip(&parts.cited).map(|(key, held)| cited_value(&crate::compiled::fact_text(*key, &space), held.as_ref().map(|(row, side)| (row, side)), &space)).collect())),
             ])
         })
     }

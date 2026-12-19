@@ -382,6 +382,49 @@ impl CompiledAction {
     }
 }
 
+impl CompiledAction {
+    /// Whether each target a step is bound to is still believed to be what its parameter asks for, where the actor
+    /// is now (spec 3: "Re-read the necessary facts. Revalidate the action"; spec 10.2). The binding is checked
+    /// directly, not by grounding again, so a candidate limit reached since cannot reject one that holds. `targets` are the step's, one for each parameter in order; a
+    /// parameter the step names nothing for, or names something nothing has named for, does not hold.
+    pub(crate) fn binding_holds(&self, beliefs: &BeliefStore, location: Option<&str>, targets: &[Label], space: &LabelSpace) -> bool {
+        let at = Whereabouts::of(location, space);
+        self.params.len() == targets.len() && self.params.iter().zip(targets).all(|(p, target)| !target.is_none() && p.admits(beliefs, *target, at))
+    }
+
+    /// The facts a step bound to `targets` rests on (spec 10.2, 10.3), each once: for each parameter what the actor
+    /// believes of its target, the parameter's own predicate and its other conditions, and the action's
+    /// preconditions with the targets put in. `def` is the definition this was compiled from.
+    pub(crate) fn step_facts(&self, def: &AgentActionDef, targets: &[Label], labels: &nexus::Labels) -> Vec<FactKey> {
+        let mut facts = Vec::new();
+        for (p, target) in self.params.iter().zip(targets) {
+            facts.push(FactKey::new(*target, p.believed));
+            facts.extend(p.also.iter().map(|(predicate, _)| FactKey::new(*target, *predicate)));
+        }
+        for need in &self.needs {
+            match &need.key {
+                KeyRef::Fixed(key) => facts.push(*key),
+                KeyRef::Param { param, predicate } => facts.push(FactKey::new(targets[*param], *predicate)),
+                KeyRef::Text(_) => {}
+            }
+        }
+        // A key that is text until the action is bound names its fact only now.
+        if self.needs.iter().any(|need| matches!(need.key, KeyRef::Text(_))) {
+            labels.write(|space| {
+                for need in &self.needs {
+                    if let KeyRef::Text(text) = &need.key {
+                        let filled = fill(text, def, targets, space);
+                        facts.push(fact_key(&filled, space));
+                    }
+                }
+            });
+        }
+        facts.sort_unstable();
+        facts.dedup();
+        facts
+    }
+}
+
 pub fn compile_actions(defs: &[AgentActionDef], types: &FactTypes, space: &mut LabelSpace) -> Vec<CompiledAction> {
     defs.iter().map(|d| CompiledAction::compile(d, types, space)).collect()
 }
@@ -642,6 +685,30 @@ pub fn plan(
     max_expansions: u64,
     window: Option<(TemporalConstraint, Tick)>,
 ) -> Result<(std::result::Result<ActivePlan, GoapOutcome>, Vec<String>, u64)> {
+    let (result, cut, work) = plan_made(agent, beliefs, goal_id, desired, defs, actions, excluded, max_expansions, window)?;
+    let result = result.map(|(mut plan, made)| {
+        let space = beliefs.labels().read();
+        plan.dependencies = made.rests.iter().map(|key| fact_text(*key, &space)).collect();
+        plan
+    });
+    Ok((result, cut, work))
+}
+
+/// As [`plan`], for the kernel: the plan's steps in text, since a step's text is its name, and beside them what the
+/// search already knows of each step (its action and targets) and the facts the plan rests on, as keys. The plan's
+/// `dependencies` are left empty: whoever wants them in text has the keys.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_made(
+    agent: &AgentRecord,
+    beliefs: &BeliefStore,
+    goal_id: &str,
+    desired: &[(FactKey, Cell)],
+    defs: &[AgentActionDef],
+    actions: &[CompiledAction],
+    excluded: &BTreeSet<String>,
+    max_expansions: u64,
+    window: Option<(TemporalConstraint, Tick)>,
+) -> Result<(std::result::Result<(ActivePlan, crate::plan::Made), GoapOutcome>, Vec<String>, u64)> {
     let types = beliefs.types().clone();
     beliefs.labels().write(|space| {
         let at = Whereabouts::of(agent.location.as_deref(), space);
@@ -732,8 +799,11 @@ pub fn plan(
             Found::Solved { path, cost, .. } => {
                 let taken: Vec<&Grounded> = path.iter().map(|i| &grounded[order[*i as usize]]).collect();
                 let steps = taken.iter().map(|g| id_text(&defs[g.def], bound_of(g), space)).collect();
-                let dependencies = taken.iter().flat_map(|g| g.needs.iter().map(|(key, _)| fact_text(*key, space))).collect();
-                Ok(ActivePlan { goal_id: goal_id.to_string(), steps, next_step: 0, cost: cost / RANK_SCALE, dependencies, valid: true })
+                let bounds = taken.iter().map(|g| crate::plan::Bound { def: g.def, targets: bound_of(g).to_vec() }).collect();
+                let mut rests: Vec<FactKey> = taken.iter().flat_map(|g| g.needs.iter().map(|(key, _)| *key)).collect();
+                rests.sort_unstable();
+                rests.dedup();
+                Ok((ActivePlan { goal_id: goal_id.to_string(), steps, next_step: 0, cost: cost / RANK_SCALE, dependencies: BTreeSet::new(), valid: true }, crate::plan::Made { bounds, rests }))
             }
             Found::ProvenInfeasible { expansions } => Err(GoapOutcome::ProvenInfeasible { expansions }),
             Found::BudgetExhausted { expansions } => Err(GoapOutcome::BudgetExhausted { expansions }),
@@ -767,18 +837,6 @@ pub fn ground_text(def: &AgentActionDef, beliefs: &BeliefStore, location: Option
             }
         }
         (out, found.truncated)
-    })
-}
-
-/// Whether each target a step is bound to is still believed to be what its parameter asks for, at the actor's
-/// present location (see `motivation::check_step`). `targets` are the step's, in parameter order; none for a target
-/// the step does not name or that is a name nobody has used.
-pub fn binding_holds(def: &AgentActionDef, beliefs: &BeliefStore, location: Option<&str>, targets: &[Option<&str>]) -> bool {
-    let types = beliefs.types().clone();
-    beliefs.labels().write(|space| {
-        let action = CompiledAction::compile(def, &types, space);
-        let at = Whereabouts::of(location, space);
-        action.params.iter().zip(targets).all(|(p, target)| target.and_then(|t| space.find(t)).is_some_and(|t| p.admits(beliefs, t, at)))
     })
 }
 

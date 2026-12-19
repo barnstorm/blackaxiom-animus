@@ -6,7 +6,7 @@ use crate::agency::{
     ActivityInstance, ActivityStatus, AdaptationEngine, AssignmentRecord, AssignmentStatus,
     CollectiveAgent, RoutineDef,
 };
-use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, InferenceRule, Observation, PerceptionRule};
+use crate::beliefs::{Belief, BeliefDecayRule, BeliefStore, FactKey, InferenceRule, Observation, PerceptionRule};
 use crate::content::{AmbiguousProfile, DecisionProfile};
 use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResult, ReferenceProvider, REFERENCE_PROVIDER};
 use crate::journal::{EventLog, IntentJournal};
@@ -650,7 +650,7 @@ struct CycleState {
     failed_providers: BTreeSet<String>,
     agents: Subjects<AgentRecord>,
     beliefs: Subjects<BeliefStore>,
-    plans: Subjects<ActivePlan>,
+    plans: crate::plan::Plans,
     plan_input_revisions: Subjects<InputRevision>,
     goal_choices: Subjects<crate::choice::GoalChoices>,
     intent_basis: crate::choice::Explanations,
@@ -935,7 +935,7 @@ pub struct AnimusKernel {
     /// Who is due to decide, by tick, and who the actors are in their worlds' words: kept in step with `agents` from
     /// the log of the rows written, never saved.
     pub(crate) index: crate::rest::ActorIndex,
-    pub plans: Subjects<ActivePlan>,
+    pub plans: crate::plan::Plans,
     /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
     plan_input_revisions: Subjects<InputRevision>,
     pub need_rules: Vec<NeedRule>,
@@ -1136,7 +1136,7 @@ impl AnimusKernel {
         let types = std::sync::Arc::new(crate::beliefs::FactTypes { text: labels.write(|space| text.iter().map(|p| space.intern(p)).collect()) });
         self.beliefs = Subjects::from_pairs(labels.clone(), self.beliefs.iter().map(|(id, bs)| (id.clone(), BeliefStore::from_value_in(&bs.to_value(), labels.clone(), types.clone()))));
         self.agents = Subjects::from_pairs(labels.clone(), self.agents.iter().map(|(id, a)| (id.clone(), a.clone())));
-        self.plans = Subjects::from_pairs(labels.clone(), self.plans.iter().map(|(id, p)| (id.clone(), p.clone())));
+        self.plans = self.plans.under(labels.clone());
         self.plan_input_revisions = Subjects::from_pairs(labels.clone(), self.plan_input_revisions.iter().map(|(id, r)| (id.clone(), r.clone())));
         // A scored evaluation names its beliefs in the old space: it is kept as what it says.
         self.goal_choices = Subjects::from_pairs(labels.clone(), self.goal_choices.iter().map(|(id, c)| (id.clone(), crate::choice::GoalChoices::Read(Shared::new(c.breakdowns())))));
@@ -1212,7 +1212,7 @@ impl AnimusKernel {
             no_beliefs: BeliefStore::in_space(labels.clone(), fact_types, 1),
             rest: crate::rest::Rest::new(labels.clone()),
             index: Default::default(),
-            plans: Subjects::new(labels.clone()),
+            plans: crate::plan::Plans::new(labels.clone()),
             plan_input_revisions: Subjects::new(labels.clone()),
             need_rules: Vec::new(),
             goals: Vec::new(),
@@ -1791,14 +1791,14 @@ impl AnimusKernel {
         }
         let affected: Vec<String> = self
             .plans
-            .iter()
-            .filter(|(aid, p)| aid.as_str() == goal_or_agent || p.goal_id == goal_or_agent)
+            .rows()
+            .filter(|(aid, p)| aid.as_str() == goal_or_agent || p.goal_id() == goal_or_agent)
             .map(|(aid, _)| aid.clone())
             .collect();
         for aid in affected {
-            let goal = self.plans.get(&aid).map(|p| p.goal_id.clone()).unwrap_or_default();
-            if let Some(p) = self.plans.get_mut(&aid) {
-                p.valid = false;
+            let goal = self.plans.row(&aid).map(|p| p.goal_id().to_string()).unwrap_or_default();
+            if let Some(p) = self.plans.row_mut(&aid) {
+                p.invalidate();
             }
             self.wake(&aid);
             if let Some(a) = self.agents.get_mut(&aid) {
@@ -1828,8 +1828,8 @@ impl AnimusKernel {
     /// Reports an execution delay for an agent, invalidating its active plan and waking it for reevaluation (AN-06.T3).
     pub fn report_action_delay(&mut self, agent_id: &str, _extra_ticks: Tick) {
         let now = self.tick;
-        if let Some(p) = self.plans.get_mut(agent_id) {
-            p.valid = false;
+        if let Some(p) = self.plans.row_mut(agent_id) {
+            p.invalidate();
         }
         self.wake(&agent_id);
         if let Some(a) = self.agents.get_mut(agent_id) {
@@ -2004,8 +2004,8 @@ impl AnimusKernel {
             for intent_id in conflicting {
                 self.withdraw_intent(&intent_id, "RESERVATION_EXPIRED");
             }
-            if let Some(plan) = self.plans.get_mut(&owner) {
-                plan.valid = false;
+            if let Some(plan) = self.plans.row_mut(&owner) {
+                plan.invalidate();
             }
             self.wake(&owner);
             if let Some(agent) = self.agents.get_mut(&owner) {
@@ -2486,7 +2486,7 @@ impl AnimusKernel {
                 }
             }
             if done {
-                if let Some(plan) = self.plans.get_mut(&issuer_id) {
+                if let Some(plan) = self.plans.row_mut(&issuer_id) {
                     plan.advance();
                 }
             }
@@ -2537,8 +2537,8 @@ impl AnimusKernel {
             CollectiveFailurePolicy::Replan => {
                 self.failure_cooldowns.insert((issuer_id.to_string(), action_step.clone()), now + lease_ticks);
                 self.record_event(issuer_id, event::ACTION_COOLDOWN, &action_step, reason);
-                if let Some(plan) = self.plans.get_mut(issuer_id) {
-                    plan.valid = false;
+                if let Some(plan) = self.plans.row_mut(issuer_id) {
+                    plan.invalidate();
                 }
                 if let Some(col) = self.collectives.get_mut(issuer_id) {
                     col.shared_plan.clear();
@@ -2750,7 +2750,7 @@ impl AnimusKernel {
                 self.attach_causes_to_last_event(causes);
             }
 
-            let needs_plan = self.plans.get(&cid).map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete())
+            let needs_plan = self.plans.row(&cid).map_or(true, |p| !p.valid() || p.goal_id() != goal.id || p.is_complete())
                 || self.collectives[&cid].shared_plan.is_empty();
             if needs_plan && !actions.is_empty() {
                 let cooling: BTreeSet<String> = self
@@ -3260,6 +3260,18 @@ impl AnimusKernel {
     /// computed from (spec §10.2, tw 406; [`PlanInput`]). The kernel's own search answers from the request itself, so
     /// nothing is hashed for it here: the revision is made where a plan is kept.
     fn plan_stage(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::PlanRequest) -> Result<(crate::decision::PlanOutcome, PlanInput)> {
+        let (mut outcome, input, made) = self.plan_stage_made(profile, request)?;
+        if let (Ok(plan), Some(made)) = (&mut outcome.result, made) {
+            let space = self.labels.read();
+            plan.dependencies = made.rests.iter().map(|key| crate::compiled::fact_text(*key, &space)).collect();
+        }
+        Ok((outcome, input))
+    }
+
+    /// As [`plan_stage`](Self::plan_stage). When the kernel's own search made the plan from the subject's pinned
+    /// program, the third value is what the search knows of it, and the plan's `dependencies` are left for the
+    /// taker to read from there.
+    fn plan_stage_made(&mut self, profile: Option<&DecisionProfile>, request: &crate::decision::PlanRequest) -> Result<(crate::decision::PlanOutcome, PlanInput, Option<crate::plan::Made>)> {
         let name = profile.and_then(|p| p.plan.as_ref()).map_or(REFERENCE_PROVIDER, |s| s.provider.as_str());
         if name == REFERENCE_PROVIDER {
             // A suffix repair can ask for a synthetic goal. Only use the
@@ -3267,14 +3279,18 @@ impl AnimusKernel {
             let p = self.program_of(&request.agent_id);
             if std::ptr::eq(&*request.actions, &*p.defs) {
                 if let Some(index) = p.goals.iter().position(|g| g == &request.goal) {
-                    let (result, cut, work) = crate::compiled::plan(
+                    let (result, cut, work) = crate::compiled::plan_made(
                         &request.agent, &request.beliefs, &request.goal.id, &p.conditions[index].desired.facts,
                         &p.defs, &p.actions, &request.excluded, request.budget, request.temporal.map(|tc| (tc, request.tick)),
                     )?;
-                    return Ok((crate::decision::PlanOutcome { result, cut, work: Some(work) }, PlanInput::Request));
+                    let (result, made) = match result {
+                        Ok((plan, made)) => (Ok(plan), Some(made)),
+                        Err(outcome) => (Err(outcome), None),
+                    };
+                    return Ok((crate::decision::PlanOutcome { result, cut, work: Some(work) }, PlanInput::Request, made));
                 }
             }
-            return Ok((self.reference.plan(request)?, PlanInput::Request));
+            return Ok((self.reference.plan(request)?, PlanInput::Request, None));
         }
         let request_hash = request.revision();
         let Some(provider) = self.decision_providers.get_mut(name) else {
@@ -3290,7 +3306,7 @@ impl AnimusKernel {
             };
             self.record_decision(DecisionRecord::new(request.tick, request.agent_id.clone(), name.to_string(), version, DecisionStage::Plan, request_hash.clone(), value));
         }
-        res.map(|(outcome, returned)| (outcome, if returned == request_hash { PlanInput::Revision(returned) } else { PlanInput::Stale }))
+        res.map(|(outcome, returned)| (outcome, if returned == request_hash { PlanInput::Revision(returned) } else { PlanInput::Stale }, None))
     }
 
     /// Attempts to reuse a valid suffix of `old_plan` on partial invalidation (spec §10.3: "Reuse the valid suffix
@@ -3574,9 +3590,7 @@ impl AnimusKernel {
                     bs.set_evidence(fact, evidence);
                 }
                 self.record_event(&aid, event::OBSERVATION_STALE, &key, "STALE_BELIEF");
-                if let Some(plan) = self.plans.at_mut(who) {
-                    plan.notify_fact_changed(&key);
-                }
+                self.plans.fact_changed(who, fact);
             }
         }
     }
@@ -4501,8 +4515,8 @@ impl AnimusKernel {
         }
         // Marked for validation (spec 10.3): replanned at the next decision. A word from the world about the goal
         // is a decision event (spec 13): an agent that decides only now and then is woken.
-        if let Some(plan) = self.plans.get_mut(&id) {
-            plan.valid = false;
+        if let Some(plan) = self.plans.row_mut(&id) {
+            plan.invalidate();
         }
         self.wake(&id);
         if let Some(a) = self.agents.get_mut(&id) {
@@ -5118,8 +5132,8 @@ impl AnimusKernel {
                 in_beliefs || in_pending
             });
             if rests_on_provider {
-                if let Some(plan) = self.plans.get_mut(agent_id) {
-                    plan.valid = false;
+                if let Some(plan) = self.plans.row_mut(agent_id) {
+                    plan.invalidate();
                 }
                 woken.push(agent_id.clone());
             }
@@ -5394,10 +5408,20 @@ impl AnimusKernel {
     /// Marks the actor's plan for validation when it rests on `subject.predicate` (spec 10.3). A plan that does not is
     /// not written, nor copied for it.
     fn fact_changed(&mut self, agent_id: &str, subject: &str, predicate: &str) {
-        let Some(plan) = self.plans.get(agent_id) else { return };
-        let fact_key = format!("{subject}.{predicate}");
-        if plan.valid && plan.dependencies.contains(&fact_key) {
-            self.plans.get_mut(agent_id).expect("held").notify_fact_changed(&fact_key);
+        let Some(plan) = self.plans.row(agent_id) else { return };
+        if !plan.valid() || plan.rests().is_empty() {
+            return;
+        }
+        // A fact nothing has named is one no plan rests on.
+        let fact = {
+            let space = self.labels.read();
+            match (space.find(subject), space.find(predicate)) {
+                (Some(subject), Some(predicate)) => FactKey::new(subject, predicate),
+                _ => return,
+            }
+        };
+        if plan.rests_on(fact) {
+            self.plans.row_mut(agent_id).expect("held").invalidate();
         }
     }
 
@@ -5567,9 +5591,7 @@ impl AnimusKernel {
                                 });
                                 if stale {
                                     self.record_event(aid, event::OBSERVATION_STALE, &fact_key, "STALE_FACT");
-                                    if let Some(plan) = self.plans.get_mut(aid) {
-                                        plan.notify_fact_changed(&fact_key);
-                                    }
+                                    self.fact_changed(aid, &fact.subject, &fact.predicate);
                                 }
                             }
                         }
@@ -6051,8 +6073,8 @@ impl AnimusKernel {
             }
             let needs_plan = self
                 .plans
-                .get(&aid)
-                .map_or(true, |p| !p.valid || p.goal_id != goal.id || p.is_complete());
+                .row(&aid)
+                .map_or(true, |p| !p.valid() || p.goal_id() != goal.id || p.is_complete());
             if needs_plan && !actions.is_empty() {
                 let mut cooling: BTreeSet<String> = self.failure_cooldowns.of(&aid).filter(|(_, until)| **until > now).map(|(s, _)| s.clone()).collect();
                 // Steps whose action retry_policy max_retries is exhausted stay excluded (spec §10.1, tw 407).
@@ -6083,9 +6105,9 @@ impl AnimusKernel {
                 // invalidated by a fact change, try reusing its valid suffix before full scratch replanning.
                 let reused_suffix = self
                     .plans
-                    .get(&aid)
-                    .filter(|p| !p.valid && p.goal_id == goal.id && !p.is_complete())
-                    .cloned()
+                    .row(&aid)
+                    .filter(|p| !p.valid() && p.goal_id() == goal.id && !p.is_complete())
+                    .map(|p| p.read(&self.labels).clone())
                     .and_then(|old| self.try_reuse_valid_suffix(profile.as_ref(), &request, &old));
                 if let Some(plan) = reused_suffix {
                     let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
@@ -6096,14 +6118,14 @@ impl AnimusKernel {
                     if let Some(bs) = self.beliefs.get(&aid) {
                         collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
                     }
-                    self.plans.insert(aid.clone(), plan);
+                    self.plans.take(aid.clone(), plan, &actions);
                     self.plan_input_revisions.insert(aid.clone(), InputRevision::from(request));
                     self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, "SUFFIX_REUSED", named, None);
                     self.attach_causes_to_last_event(causes);
                     self.note_goal_failure(&aid, &goal, Some("PLANNED"));
                 } else {
-                match self.plan_stage(profile.as_ref(), &request) {
-                    Ok((outcome, input)) => {
+                match self.plan_stage_made(profile.as_ref(), &request) {
+                    Ok((outcome, input, made)) => {
                         let work = profile.as_ref().map(|_| outcome.work).flatten();
                         if input == PlanInput::Stale {
                             let causes: Vec<String> = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id).into_iter().collect();
@@ -6132,15 +6154,32 @@ impl AnimusKernel {
                                 let temporally_feasible = temporal.map_or(true, |tc| tc.feasible(now, crate::motivation::plan_duration(&plan.steps, &actions)));
                                 match invalid {
                                     None if temporally_feasible => {
-                                        let deps: Vec<String> = plan.dependencies.iter().cloned().collect();
                                         let mut causes = Vec::new();
                                         if let Some(goal_ev) = self.last_decision_event_id(&aid, event::GOAL_SELECTED, &goal.id) {
                                             causes.push(goal_ev);
                                         }
+                                        // What the plan rests on is behind it: the beliefs, by subject and then
+                                        // predicate in the order of their names.
                                         if let Some(bs) = self.beliefs.get(&aid) {
-                                            collect_belief_key_events(bs, deps.iter().map(String::as_str), &mut causes);
+                                            match &made {
+                                                Some(made) => {
+                                                    let mut rests = made.rests.clone();
+                                                    let space = self.labels.read();
+                                                    rests.sort_by_cached_key(|fact| (space.rank(fact.subject()), space.rank(fact.predicate())));
+                                                    drop(space);
+                                                    for fact in rests {
+                                                        if let Some((_, side)) = bs.cite_parts(fact) {
+                                                            collect_evidence_events(&side.evidence, &mut causes);
+                                                        }
+                                                    }
+                                                }
+                                                None => collect_belief_key_events(bs, plan.dependencies.iter().map(String::as_str), &mut causes),
+                                            }
                                         }
-                                        self.plans.insert(aid.clone(), plan);
+                                        match made {
+                                            Some(made) => self.plans.take_made(aid.clone(), plan, made),
+                                            None => self.plans.take(aid.clone(), plan, &actions),
+                                        }
                                         self.plan_input_revisions.insert(aid.clone(), input.revision_of(request));
                                         let reason = if plan_provider == REFERENCE_PROVIDER { "GOAP" } else { "PROVIDER" };
                                         self.record_stage_event(&aid, event::PLAN_GENERATED, &goal.id, reason, named, work);
@@ -6185,28 +6224,28 @@ impl AnimusKernel {
                 continue;
             }
             // The action choice: the plan's remaining steps in order, put to the decision point when one holds it.
-            let offered: Option<String> = match self.decision_point.as_mut() {
-                None => self.plans.get(&aid).and_then(|p| if p.valid && p.goal_id == goal.id { p.current_action().map(str::to_string) } else { None }),
+            let offered: Option<(String, usize)> = match self.decision_point.as_mut() {
+                None => self.plans.row(&aid).filter(|p| p.valid() && p.goal_id() == goal.id).and_then(|p| p.current().map(|step| (step.text.clone(), p.next_step()))),
                 Some(point) => {
                     // Each step goes with what the actor believes and remembers of the entities it names (spec 8,
                     // 14.3: a hazard, an access rule or a route it has learned is among them).
                     let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
                     let candidates: Vec<crate::decision::ActionCandidate> = self
                         .plans
-                        .get(&aid)
-                        .filter(|p| p.valid && p.goal_id == goal.id)
-                        .map(|p| p.steps[p.next_step.min(p.steps.len())..].iter().map(|step| candidate_for(&bs, step)).collect())
+                        .row(&aid)
+                        .filter(|p| p.valid() && p.goal_id() == goal.id)
+                        .map(|p| p.steps()[p.next_step().min(p.steps().len())..].iter().map(|step| candidate_for(&bs, &step.text)).collect())
                         .unwrap_or_default();
                     let request = crate::decision::DecisionRequest::NextAction { agent_id: aid.clone(), tick: now, goal_id: goal.id.clone(), candidates, relationships: bs.relationships.clone() };
                     match point.decide(&request) {
                         crate::decision::DecisionAnswer::Choose(i) => {
-                            match self.plans.get_mut(&aid).filter(|p| p.valid && p.goal_id == goal.id) {
+                            match self.plans.row_mut(&aid).filter(|p| p.valid() && p.goal_id() == goal.id) {
                                 None => None,
                                 Some(plan) => {
-                                    let at = plan.next_step + i;
-                                    if at < plan.steps.len() {
-                                        plan.next_step = at;
-                                        Some(plan.steps[at].clone())
+                                    let at = plan.next_step() + i;
+                                    if at < plan.steps().len() {
+                                        plan.choose(at);
+                                        Some((plan.steps()[at].text.clone(), at))
                                     } else {
                                         None
                                     }
@@ -6217,8 +6256,8 @@ impl AnimusKernel {
                     }
                 }
             };
-            if let Some(step) = offered {
-                self.dispatch_step(&aid, &step, &actions, &goal.id);
+            if let Some((step, at)) = offered {
+                self.dispatch_step(&aid, &step, Some(at), &actions, &program.actions, &goal.id);
             }
         }
         Ok(())
@@ -6267,25 +6306,44 @@ impl AnimusKernel {
     /// bypass a recipient's execution constraints"): the reservations the action requires are acquired first, the
     /// intent goes out under the actor's lease, an Observation deployment proposes and does not dispatch, and the
     /// limit on outstanding requests applies. Returns the id of the intent it dispatched.
-    fn dispatch_step(&mut self, aid: &str, step: &str, actions: &[AgentActionDef], goal_id: &str) -> Option<String> {
+    ///
+    /// `own` is the step's place in the actor's own plan, when it is one of that plan's: the plan bound it when it
+    /// was taken. `compiled` are the compiled forms of `actions`, place for place.
+    fn dispatch_step(&mut self, aid: &str, step: &str, own: Option<usize>, actions: &[AgentActionDef], compiled: &[crate::compiled::CompiledAction], goal_id: &str) -> Option<String> {
         let now = self.tick;
         // A grounded step carries its parameter binding (spec 10.2); the intent names the action and its targets.
         let (action_id, parameters) = crate::motivation::split_grounded(step);
+        // Which action it is and what its parameters are bound to: as the plan bound it, or read from the step now
+        // (an assigned step, or a plan put in with no actions to read it against).
+        let kept = own
+            .and_then(|at| self.plans.row(aid).and_then(|p| p.steps().get(at)))
+            .filter(|s| s.text == step)
+            .and_then(|s| s.bound.clone())
+            .filter(|b| actions.get(b.def).is_some_and(|def| def.id == action_id) && compiled.len() == actions.len());
+        let bound = kept.or_else(|| if compiled.len() == actions.len() { crate::plan::Bound::of(step, actions, &self.labels.read()) } else { None });
         // The binding is checked again before anything is reserved or sent (spec 3: "Re-read the necessary facts.
         // Revalidate the action"; BA-CAR-001 AN-02.T3, AN-09.T2): a step whose target the actor no longer believes is
         // what it was bound for, or whose capability the actor no longer holds, goes nowhere. The actor's plan is
         // marked for replanning and the actor decides again now.
         self.wake(aid);
-        let checked = match (self.agents.get(aid), self.beliefs.get(aid)) {
-            (Some(agent), Some(bs)) => crate::motivation::check_step(agent, bs, actions, step),
-            (Some(agent), None) => crate::motivation::check_step(agent, &self.no_beliefs, actions, step),
-            (None, _) => Err("UNKNOWN_ACTION"),
+        let checked = match (self.agents.get(aid), &bound) {
+            (None, _) | (_, None) => Err("UNKNOWN_ACTION"),
+            (Some(agent), Some(bound)) => {
+                let bs = self.beliefs.get(aid).unwrap_or(&self.no_beliefs);
+                if !actions[bound.def].required_capabilities.iter().all(|c| agent.capabilities.contains(c)) {
+                    Err("MISSING_CAPABILITY")
+                } else if compiled[bound.def].binding_holds(bs, agent.location.as_deref(), &bound.targets, &self.labels.read()) {
+                    Ok(())
+                } else {
+                    Err("UNBELIEVED_BINDING")
+                }
+            }
         };
         if let Err(reason) = checked {
             self.record_event(aid, event::PLAN_REJECTED, goal_id, reason);
             self.detail_last_event(Value::map([("step", step.into())]));
-            if let Some(plan) = self.plans.get_mut(aid).filter(|p| p.goal_id == goal_id) {
-                plan.valid = false;
+            if let Some(plan) = self.plans.row_mut(aid).filter(|p| p.goal_id() == goal_id) {
+                plan.invalidate();
             }
             self.wake(&aid);
             if let Some(a) = self.agents.get_mut(aid) {
@@ -6300,7 +6358,8 @@ impl AnimusKernel {
             return None;
         }
         // The definition is only read here; borrowing it spares a deep copy per dispatched step.
-        let action_def = actions.iter().find(|a| a.id == action_id);
+        let bound = bound.expect("checked above");
+        let action_def = actions.get(bound.def);
         let temporal = self.temporal_constraint_for(aid, goal_id);
         // Nothing goes out before the window opens (AN-06.T1: "an execution window"): the step waits, and the actor
         // decides again when the window opens.
@@ -6322,8 +6381,8 @@ impl AnimusKernel {
         // step waits for them, as it waits for its window, and the actor decides again at the next tick.
         // One pass builds the step's fact keys; the revisions and the basis read the same list (both would
         // otherwise derive it again, with a substitution and a sort per dispatched step).
-        let fact_keys = Self::step_fact_keys(actions, step);
-        let expected_revisions = match self.expected_revisions_for(aid, &fact_keys) {
+        let facts = compiled[bound.def].step_facts(&actions[bound.def], &bound.targets, &self.labels);
+        let expected_revisions = match self.expected_revisions_for(aid, &facts) {
             Ok(expected) => expected,
             Err(_) => {
                 self.wake(&aid);
@@ -6379,7 +6438,7 @@ impl AnimusKernel {
         }
         let mut dispatched = intent;
         dispatched.status = IntentStatus::Dispatched;
-        let basis = self.basis_of(aid, step, fact_keys);
+        let basis = self.basis_of(aid, step, facts);
         self.intent_basis.insert(dispatched.intent_id.clone(), basis);
         self.intent_steps.insert(dispatched.intent_id.clone(), step.to_string());
         self.intent_basis_order.push_back(dispatched.intent_id.clone());
@@ -6445,8 +6504,8 @@ impl AnimusKernel {
             }
         }
         // The recipient does the step as one of its own actions: its profile's, not every action loaded (A5.2).
-        let actions = self.profile_for(aid).1;
-        let Some(intent_id) = self.dispatch_step(aid, &step, &actions, &goal_id) else { return false };
+        let program = if self.profile_is_missing(aid) { crate::compiled::Program::default() } else { self.program_of(aid).clone() };
+        let Some(intent_id) = self.dispatch_step(aid, &step, None, &program.defs, &program.actions, &goal_id) else { return false };
         if let Some(task) = self.collectives.get_mut(&collective_id).and_then(|c| c.shared_plan.iter_mut().find(|t| t.assignment_id.as_deref() == Some(assignment_id.as_str()))) {
             task.intent_id = Some(intent_id);
         }
@@ -6461,30 +6520,6 @@ impl AnimusKernel {
             .find(|t| t.intent_id.as_deref() == Some(intent_id))
             .and_then(|t| t.assignment_id.clone())
             .filter(|id| self.assignments.get(id).map_or(false, |a| a.status == AssignmentStatus::Active))
-    }
-
-    /// The basis of a grounded plan step for an agent: the goal, its terms, and the cited beliefs that the
-    /// step's target and preconditions rest on.
-    /// The facts a grounded step rests on (spec 10.2, 10.3): for each bound parameter its target's believed fact and
-    /// the binding's other conditions, and the action's preconditions with the binding put in.
-    fn step_fact_keys(actions: &[AgentActionDef], step: &str) -> Vec<String> {
-        let (action_id, params) = crate::motivation::split_grounded(step);
-        let mut keys: Vec<String> = Vec::new();
-        if let Some(def) = actions.iter().find(|a| a.id == action_id) {
-            let subst = |text: &str| {
-                params.as_map().map_or(text.to_string(), |m| m.iter().fold(text.to_string(), |acc, (n, v)| acc.replace(&format!("{{{n}}}"), v.as_str().unwrap_or(""))))
-            };
-            for p in &def.parameters {
-                if let Some(target) = params.get(&p.name).and_then(Value::as_str) {
-                    keys.push(format!("{target}.{}", p.believed));
-                    keys.extend(p.also.iter().map(|(predicate, _)| format!("{target}.{predicate}")));
-                }
-            }
-            keys.extend(def.preconditions.keys().map(|k| subst(k)));
-        }
-        keys.sort();
-        keys.dedup();
-        keys
     }
 
     /// Records, for this step, the revision `head` names for `world` when the read reached that head (`read_to`) and
@@ -6508,14 +6543,17 @@ impl AnimusKernel {
     /// as `nexus::Intent` keys it. A step that rests on nothing a world said expects nothing. `Err` names a world the
     /// step rests on whose read events are still carried (`pending_revisions`): the actor's beliefs are behind what
     /// the kernel read, and no revision it could name is the one they hold.
-    fn expected_revisions_for(&self, agent_id: &str, keys: &[String]) -> std::result::Result<BTreeMap<String, String>, String> {
+    fn expected_revisions_for(&self, agent_id: &str, facts: &[FactKey]) -> std::result::Result<BTreeMap<String, String>, String> {
         let mut expected = BTreeMap::new();
         let Some(bs) = self.beliefs.get(agent_id) else { return Ok(expected) };
-        for key in keys {
-            let Some((subject, predicate)) = crate::content::split_fact(&key) else { continue };
-            let Some(belief) = bs.belief(subject, predicate) else { continue };
-            for source in &belief.sources {
-                let world = source_provider(source);
+        if self.pending_revisions.is_empty() && self.provider_revisions.is_empty() {
+            return Ok(expected);
+        }
+        let space = self.labels.read();
+        for fact in facts {
+            let Some(sources) = bs.sources_of(*fact) else { continue };
+            for source in sources {
+                let world = source_provider(space.name(*source));
                 if self.pending_revisions.contains_key(world) {
                     return Err(world.to_string());
                 }
@@ -6528,12 +6566,17 @@ impl AnimusKernel {
     }
 
     /// Why the step is issued: what an explanation of its intent is made from (spec 19).
-    fn basis_of(&self, agent_id: &str, step: &str, keys: Vec<String>) -> crate::choice::Basis {
+    fn basis_of(&self, agent_id: &str, step: &str, mut facts: Vec<FactKey>) -> crate::choice::Basis {
         let empty = &self.no_beliefs;
         let bs = self.beliefs.get(agent_id).unwrap_or(empty);
-        let goal_id = self.plans.get(agent_id).map(|p| p.goal_id.clone()).unwrap_or_default();
-        let cited = keys.iter().map(|key| bs.cite_parts_named(key)).collect();
-        crate::choice::Basis::of(agent_id, step, goal_id, self.goal_choices.get(agent_id), keys, cited, self.labels.clone())
+        let goal_id = self.plans.row(agent_id).map(|p| p.goal_id().to_string()).unwrap_or_default();
+        // An explanation cites them by subject and then by predicate, in the order of their names.
+        {
+            let space = self.labels.read();
+            facts.sort_by_cached_key(|fact| (space.rank(fact.subject()), space.rank(fact.predicate())));
+        }
+        let cited = facts.iter().map(|fact| bs.cite_parts(*fact)).collect();
+        crate::choice::Basis::of(agent_id, step, goal_id, self.goal_choices.get(agent_id), facts, cited, self.labels.clone())
     }
 
     /// The decision profile a subject resolves to (addendum A6.1): the most specific whose binding matches it,
@@ -6974,7 +7017,7 @@ impl AnimusKernel {
             if let Some(step_key) = step.as_deref() {
                 self.action_retry_counts.remove(&(agent_id.clone(), step_key.to_string()));
             }
-            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
+            if let Some(plan) = self.plans.row_mut(&agent_id).filter(|_| own_step) {
                 plan.advance();
             }
             // A committed outcome of an intent an activity holds (A4.2: `active_intent_ids`) is a committed effect of
@@ -7004,8 +7047,8 @@ impl AnimusKernel {
                 }
             }
         } else if matches!(outcome.status, IntentStatus::Failed | IntentStatus::Rejected) && !revision_conflict {
-            if let Some(plan) = self.plans.get_mut(&agent_id).filter(|_| own_step) {
-                plan.valid = false;
+            if let Some(plan) = self.plans.row_mut(&agent_id).filter(|_| own_step) {
+                plan.invalidate();
             }
         }
         // An activity's intent that has an outcome is no longer outstanding, nor are its reservations; a suspension
@@ -7664,7 +7707,7 @@ struct Restored {
     /// The retired agents of the snapshot, and only they: the tombstones of the state being replaced go with it.
     retired_ids: BTreeSet<String>,
     beliefs: Subjects<BeliefStore>,
-    plans: Subjects<ActivePlan>,
+    plans: crate::plan::Plans,
     activities: BTreeMap<String, ActivityInstance>,
     routines: BTreeMap<String, RoutineDef>,
     /// The leases as the snapshot writes them; `None` when it writes none (a snapshot from before they were saved).
@@ -7907,11 +7950,12 @@ impl Restored {
             .and_then(Value::as_map)
             .map(|m| Subjects::from_pairs(labels.clone(), m.iter().map(|(id, bv)| (id.to_string(), BeliefStore::from_value_in(bv, labels.clone(), types.clone())))))
             .unwrap_or_else(|| Subjects::new(labels.clone()));
-        let plans: Subjects<ActivePlan> = st
-            .get("plans")
-            .and_then(Value::as_map)
-            .map(|m| Subjects::from_pairs(labels.clone(), m.iter().filter_map(|(id, pv)| Some((id.to_string(), ActivePlan::from_value(pv)?)))))
-            .unwrap_or_else(|| Subjects::new(labels.clone()));
+        let mut plans = crate::plan::Plans::new(labels.clone());
+        for (id, pv) in st.get("plans").and_then(Value::as_map).into_iter().flat_map(|m| m.iter()) {
+            if let Some(plan) = ActivePlan::from_value(pv) {
+                plans.insert(id.to_string(), plan);
+            }
+        }
         let activities: BTreeMap<String, ActivityInstance> = st
             .get("activities")
             .and_then(Value::as_map)

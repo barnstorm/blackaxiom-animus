@@ -244,10 +244,9 @@ impl AnimusKernel {
                     .map(|r| (r.id.clone(), r.output_subject.clone(), r.output_predicate.clone()))
                     .collect();
                 if !gone.is_empty() {
-                    if let Some(plan) = self.plans.get_mut(&id) {
-                        let space = self.labels.read();
+                    if let Some(holder) = self.labels.find(&id) {
                         for key in &gone {
-                            plan.notify_fact_changed(&format!("{}.{}", space.name(key.subject()), space.name(key.predicate())));
+                            self.plans.fact_changed(holder, *key);
                         }
                     }
                 }
