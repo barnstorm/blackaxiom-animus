@@ -374,7 +374,9 @@ pub fn builtin_vocabulary() -> Vocabulary {
     );
 
     let (_, location) = split_fact(LOCATION_FACT).expect("subject.predicate");
-    define(SymbolKind::Predicate, location, Value::map([("fact", LOCATION_FACT.into()), ("type", "string".into())]));
+    // Where an actor is is a place: a name, held as its label. Text it is not, and typed as text it was filled into
+    // every action bound to a place and compared letter by letter.
+    define(SymbolKind::Predicate, location, Value::map([("fact", LOCATION_FACT.into()), ("type", "entity".into())]));
     // A sensor the kernel supplies teaches a fixed predicate: the reference `open` sensor, the three an
     // opportunity is described by, and the five a place is described by. The rule is the definition. Where the
     // kernel also asks the world for the same thing on an actor's behalf (`AnimusKernel::ask_location`), the
