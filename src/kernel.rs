@@ -12,7 +12,7 @@ use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResul
 use crate::journal::{EventLog, IntentJournal};
 use crate::fidelity::{AggregateCohort, AggregationPolicy, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
-use crate::motivation::{held_goal, held_goal_with_completion, predicate_met, select_goal, select_goal_by_score, suffix_entry_preconditions, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityBreakdown};
+use crate::motivation::{held_goal, predicate_met, select_goal, select_goal_by_score, suffix_entry_preconditions, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityBreakdown};
 use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
     FidelityProfile, InstanceState, IntentStatus, SyncMode,
@@ -4352,7 +4352,7 @@ impl AnimusKernel {
     /// Returns whether the value changed.
     fn write_belief(&mut self, agent_id: &str, subject: &str, predicate: &str, value: &Value, confidence: i64, sources: Option<&[&str]>, tick: Tick, evidence: impl FnOnce() -> Value) -> bool {
         self.wake(&agent_id);
-        let before = self.held_as_decided(agent_id, subject, predicate, value);
+        let before = self.held_in_text(agent_id, subject, predicate, value);
         let changed = match self.beliefs.get_mut(agent_id) {
             None => false,
             Some(bs) => bs.confirm(subject, predicate, value, confidence, sources, tick).unwrap_or_else(|| {
@@ -4368,7 +4368,7 @@ impl AnimusKernel {
         }
         // The world's word is a decision event when it says something the actor did not hold (see `deliver_queued`):
         // the echo of the actor's own belief, committed as it was offered, is not.
-        if before != self.held_as_decided(agent_id, subject, predicate, value) {
+        if before != self.held_in_text(agent_id, subject, predicate, value) {
             self.decide_by(agent_id, self.tick);
         }
         changed
@@ -5315,8 +5315,16 @@ impl AnimusKernel {
     /// after the store is told `value`, the two differ exactly when the actor learned something: a belief formed,
     /// a value replaced, a confidence moved, an inference borne out. The tick, the sources and the evidence of a
     /// belief are memory, and a decision reads none of them.
-    fn held_as_decided(&self, agent_id: &str, subject: &str, predicate: &str, value: &Value) -> Option<(bool, i64, bool)> {
-        self.beliefs.get(agent_id).and_then(|bs| bs.belief(subject, predicate)).map(|b| (b.value == *value, b.confidence, b.inferred))
+    fn held_in_text(&self, agent_id: &str, subject: &str, predicate: &str, value: &Value) -> Option<(bool, i64, bool)> {
+        let bs = self.beliefs.get(agent_id)?;
+        let row = bs.row(bs.key_of(subject, predicate)?)?;
+        let same = bs.types().find_cell(row.key.predicate(), value, &bs.labels().read()).as_ref() == Some(&row.value);
+        Some((same, row.confidence, row.inferred))
+    }
+
+    /// As [`held_in_text`](Self::held_in_text), of a fact by its key and a value as a cell.
+    fn held_as_decided(bs: &BeliefStore, key: crate::beliefs::FactKey, value: &nexus::Cell) -> Option<(bool, i64, bool)> {
+        bs.row(key).map(|row| (row.value == *value, row.confidence, row.inferred))
     }
 
     /// Wakes the actor: it decides at `tick` at the latest.
@@ -5336,17 +5344,23 @@ impl AnimusKernel {
         if !self.perception_rules.iter().any(|r| r.repeat == Repeat::Ignore && r.id == rule) {
             return false;
         }
-        let Some(b) = self.beliefs.get(&obs.recipient).and_then(|bs| bs.belief(&obs.subject, &obs.predicate)) else { return false };
+        let Some(bs) = self.beliefs.get(&obs.recipient) else { return false };
+        // A name nobody has used is in no belief.
+        let space = bs.labels().read();
+        let (Some(subject), Some(predicate), Some(source)) = (space.find(&obs.subject), space.find(&obs.predicate), space.find(&obs.source)) else { return false };
+        let key = crate::beliefs::FactKey::new(subject, predicate);
+        let Some(row) = bs.row(key) else { return false };
+        let Some(value) = bs.types().find_cell(predicate, &obs.value, &space) else { return false };
         // Where the actor's beliefs are put to a world, the world must hold this one: a belief it refused, or was
         // never asked for, is put again by the next observation as it always was.
         let put = beliefs_world && self.cfg.deployment_mode != DeploymentMode::Observation && self.agents.get(&obs.recipient).is_some_and(|a| a.world_entity.is_some());
-        b.value == obs.value
-            && b.confidence >= obs.confidence.clamp(0, 1000)
-            && !b.inferred
-            && b.sources.contains(&obs.source)
-            && b.expiry_tick == obs.expiry_tick
-            && b.evidence.get("stale").and_then(Value::as_bool) != Some(true)
-            && (b.placed || !put)
+        row.value == value
+            && row.confidence >= obs.confidence.clamp(0, 1000)
+            && !row.inferred
+            && bs.has_source(key, source)
+            && row.expiry_tick == obs.expiry_tick
+            && bs.evidence(key).get("stale").and_then(Value::as_bool) != Some(true)
+            && (row.placed || !put)
     }
 
     fn deliver_queued(&mut self, now: Tick) {
@@ -5378,15 +5392,19 @@ impl AnimusKernel {
             // (3.5 point 1). The wake above serves the collective's fresh store only, which this branch does
             // not reach for an actor that already holds one.
             self.wake(&obs.recipient);
-            let before = self.held_as_decided(&obs.recipient, &obs.subject, &obs.predicate, &obs.value);
+            let mut learned = false;
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
-                formed_or_confirmed = bs.observe(obs.clone());
+                let told = bs.obs_of(&obs);
+                let (key, value) = (told.key(), told.value.clone());
+                let before = Self::held_as_decided(bs, key, &value);
+                formed_or_confirmed = bs.observe_obs(told.into());
+                learned = before != Self::held_as_decided(bs, key, &value);
             }
             // What the actor is told again teaches it nothing: the observation is remembered and the belief's tick,
             // sources and evidence follow it, but the plan is marked only "on a relevant fact change" (spec 10.3),
             // and the decision is brought forward only by news (spec 13: observation delivery is a decision event;
             // addendum A9: "Coalesce equivalent wake-up requests while preserving required observations").
-            if before != self.held_as_decided(&obs.recipient, &obs.subject, &obs.predicate, &obs.value) {
+            if learned {
                 self.fact_changed(&obs.recipient, &obs.subject, &obs.predicate);
                 self.decide_by(&obs.recipient, now);
             }
@@ -5687,7 +5705,7 @@ impl AnimusKernel {
         *decision_budget -= due.len();
         self.decision_work_spent += due.len();
         // The goals and actions each profile offers, made once for the tick however many actors share it.
-        let mut offered: BTreeMap<Option<String>, (Shared<Vec<GoalDef>>, Shared<Vec<AgentActionDef>>)> = BTreeMap::new();
+        let mut offered: BTreeMap<Option<String>, (Shared<Vec<GoalDef>>, Shared<Vec<AgentActionDef>>, Shared<Vec<crate::compiled::CompiledGoal>>)> = BTreeMap::new();
         for aid in due {
             // The actor's stored needs are settled before anything of its decision reads them (3.5 point 2).
             self.wake(&aid);
@@ -5701,13 +5719,15 @@ impl AnimusKernel {
             // Spec 11 and 10.3: the agent keeps choosing goals and revising its plan, but while one of its intents has
             // an unknown outcome it issues no other; it never sends the same plan step twice.
             let mut awaiting_outcome = !self.intents.open_of(&aid).is_empty();
-            let (mut goals, actions) = if self.profile_is_missing(&aid) {
+            let (mut goals, actions, mut compiled) = if self.profile_is_missing(&aid) {
                 Default::default()
             } else {
                 let profile = self.profile_id_of(&aid).map(str::to_string);
                 if !offered.contains_key(&profile) {
                     let (goals, actions) = self.offered_by(profile.as_deref());
-                    offered.insert(profile.clone(), (Shared::new(goals), Shared::new(actions)));
+                    // The goals as they are evaluated: compiled once for everyone of the profile.
+                    let compiled = self.labels.write(|space| goals.iter().map(|g| crate::compiled::CompiledGoal::compile(g, self.goal_completion_predicates.get(&g.id), &self.fact_types, space)).collect::<Vec<_>>());
+                    offered.insert(profile.clone(), (Shared::new(goals), Shared::new(actions), Shared::new(compiled)));
                 }
                 offered[&profile].clone()
             };
@@ -5715,13 +5735,14 @@ impl AnimusKernel {
             // is not its candidate again until permitted.
             let open = |g: &GoalDef| !self.agents[&aid].ended_goals.contains(&g.id) && !self.goal_retry_blocked(&aid, &g.id, now);
             if !goals.iter().all(open) {
+                compiled = goals.iter().zip(compiled.iter()).filter(|(g, _)| open(g)).map(|(_, c)| c.clone()).collect::<Vec<_>>().into();
                 goals = goals.iter().filter(|g| open(g)).cloned().collect::<Vec<_>>().into();
             }
             // Clear retry state on any goal that has already met its completion predicate.
             {
                 let empty = &self.no_beliefs;
                 let bs = self.beliefs.get(&aid).unwrap_or(empty);
-                let done_ids: Vec<String> = goals.iter().filter(|g| self.goal_is_complete(g, bs)).map(|g| g.id.clone()).collect();
+                let done_ids: Vec<String> = if self.goal_retry_state.is_empty() { Vec::new() } else { compiled.iter().filter(|g| g.complete(bs)).map(|g| g.id.clone()).collect() };
                 for gid in done_ids {
                     self.goal_retry_state.remove(&(aid.clone(), gid));
                 }
@@ -5730,7 +5751,7 @@ impl AnimusKernel {
             // evaluates separate `completion_predicate` when configured, tw 408).
             let held: Option<&GoalDef> = {
                 let empty = &self.no_beliefs;
-                held_goal_with_completion(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(empty), &goals, &self.goal_completion_predicates)
+                crate::compiled::held_goal(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(empty), &compiled, true).map(|i| &goals[i])
             };
             // Work the actor accepted (A5.2) comes before its own plan's next step: the step of the shared plan it
             // took is its intent this turn. It goes on choosing its own goal and revising its own plan below. While a
@@ -5769,7 +5790,7 @@ impl AnimusKernel {
                 // hard constraints and interruption rules precedence over scores"): `goal.held` names the goal that the
                 // scores would have taken instead, when there is one.
                 let empty = &self.no_beliefs;
-                let instead = select_goal_by_score(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(empty), &goals, now, self.cfg.goal_hysteresis).filter(|g| g.id != goal.id).map(|g| g.id.clone());
+                let instead = crate::compiled::select_goal_by_score(&self.agents[&aid], self.beliefs.get(&aid).unwrap_or(empty), &compiled, now, self.cfg.goal_hysteresis).map(|i| &goals[i]).filter(|g| g.id != goal.id).map(|g| g.id.clone());
                 if let Some(instead) = instead {
                     self.record_event(&aid, event::GOAL_HELD, &goal.id, "UNINTERRUPTIBLE");
                     self.detail_last_event(Value::map([("instead_of", instead.as_str().into())]));
@@ -5779,7 +5800,7 @@ impl AnimusKernel {
                 let a = &self.agents[&aid];
                 let bs = self.beliefs.get(&aid).cloned().unwrap_or_default();
                 let breakdowns: Vec<UtilityBreakdown> = goals.iter().map(|g| g.breakdown(a, &bs)).collect();
-                let reference = select_goal(a, &bs, &goals, now, self.cfg.goal_hysteresis);
+                let reference = crate::compiled::select_goal(a, &bs, &compiled, now, self.cfg.goal_hysteresis).map(|i| &goals[i]);
                 let current_goal = a.current_goal.clone();
                 self.goal_choices.insert(aid.clone(), breakdowns.clone());
                 let request = crate::decision::GoalRequest {
