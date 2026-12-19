@@ -5356,15 +5356,15 @@ impl AnimusKernel {
             return false;
         }
         let Some(bs) = self.beliefs.get(&obs.recipient) else { return false };
+        // Where the actor's beliefs are put to a world, the world must hold this one: a belief it refused, or was
+        // never asked for, is put again by the next observation as it always was.
+        let put = beliefs_world && self.cfg.deployment_mode != DeploymentMode::Observation && self.agents.get(&obs.recipient).is_some_and(|a| a.world_entity.is_some());
         // A name nobody has used is in no belief.
         let space = bs.labels().read();
         let (Some(subject), Some(predicate), Some(source)) = (space.find(&obs.subject), space.find(&obs.predicate), space.find(&obs.source)) else { return false };
         let key = crate::beliefs::FactKey::new(subject, predicate);
         let Some(row) = bs.row(key) else { return false };
         let Some(value) = bs.types().find_cell(predicate, &obs.value, &space) else { return false };
-        // Where the actor's beliefs are put to a world, the world must hold this one: a belief it refused, or was
-        // never asked for, is put again by the next observation as it always was.
-        let put = beliefs_world && self.cfg.deployment_mode != DeploymentMode::Observation && self.agents.get(&obs.recipient).is_some_and(|a| a.world_entity.is_some());
         row.value == value
             && row.confidence >= obs.confidence.clamp(0, 1000)
             && !row.inferred
