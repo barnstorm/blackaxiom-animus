@@ -469,6 +469,22 @@ impl BeliefStore {
         self.position(key).map_or(&NULL, |i| &self.sides[i].evidence)
     }
 
+    /// Each row with its evidence, in key order.
+    pub fn facts(&self) -> impl Iterator<Item = (&FactRow, &Value)> {
+        self.rows.iter().zip(self.sides.iter().map(|side| &side.evidence))
+    }
+
+    /// Sets the evidence of the belief about `key`; whether there was one.
+    pub fn set_evidence(&mut self, key: FactKey, evidence: Value) -> bool {
+        match self.position(key) {
+            Ok(i) => {
+                Arc::make_mut(&mut self.sides)[i].evidence = evidence;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// The row about `key`, to write. The caller keeps what the row says consistent.
     pub fn row_mut(&mut self, key: FactKey) -> Option<&mut FactRow> {
         self.position(key).ok().map(|i| &mut Arc::make_mut(&mut self.rows)[i])

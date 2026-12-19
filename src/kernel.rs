@@ -3475,43 +3475,48 @@ impl AnimusKernel {
     /// Marks beliefs whose age exceeds their configured fact-class staleness bound and invalidates dependent plans
     /// (spec §6.3, §18; tw 412).
     fn enforce_bounded_staleness(&mut self, now: Tick) {
-        let active: Vec<String> = self
-            .agents
-            .iter()
-            .filter(|(_, a)| a.lifecycle == AgentLifecycle::Active)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for aid in active {
-            let mut stale_keys = Vec::new();
-            let default_max = match self.cfg.sync_mode {
-                SyncMode::Strict => continue,
-                SyncMode::BoundedStaleness(m) => m.max(0),
-            };
-            if let Some(bs) = self.beliefs.get(&aid) {
-                for belief in &bs.beliefs() {
-                    let (subj, pred) = (&belief.subject, &belief.predicate);
-                    let bound = self.cfg.fact_staleness_bounds.get(pred).copied().unwrap_or(default_max).max(0);
-                    let effective = belief.evidence.get("effective_tick").and_then(Value::as_int).unwrap_or(belief.updated_tick);
+        let default_max = match self.cfg.sync_mode {
+            SyncMode::Strict => return,
+            SyncMode::BoundedStaleness(m) => m.max(0),
+        };
+        // The bound of each fact class, by the predicate's label.
+        let bounds: nexus::KeyMap<nexus::Label, Tick> = {
+            let space = self.labels.read();
+            self.cfg.fact_staleness_bounds.iter().filter_map(|(predicate, bound)| Some((space.find(predicate)?, *bound))).collect()
+        };
+        let active: Vec<nexus::Label> = self.agents.present().iter().copied().filter(|who| self.agents.at(*who).is_some_and(|a| a.lifecycle == AgentLifecycle::Active)).collect();
+        for who in active {
+            let mut stale: Vec<(crate::beliefs::FactKey, Value)> = Vec::new();
+            if let Some(bs) = self.beliefs.at(who) {
+                for (row, evidence) in bs.facts() {
+                    let bound = bounds.get(&row.key.predicate()).copied().unwrap_or(default_max).max(0);
+                    let effective = evidence.get("effective_tick").and_then(Value::as_int).unwrap_or(row.updated_tick);
                     let age = now.saturating_sub(effective).max(0);
-                    if age > bound {
-                        let already_marked = belief.evidence.get("stale").and_then(Value::as_bool) == Some(true);
-                        if !already_marked {
-                            let mut map = belief.evidence.as_map().cloned().unwrap_or_default();
-                            map.insert("stale".into(), true.into());
-                            map.insert("age_ticks".into(), age.into());
-                            stale_keys.push(((subj.clone(), pred.clone()), Value::Map(map.into())));
-                        }
+                    if age > bound && evidence.get("stale").and_then(Value::as_bool) != Some(true) {
+                        let mut map = evidence.as_map().cloned().unwrap_or_default();
+                        map.insert("stale".into(), true.into());
+                        map.insert("age_ticks".into(), age.into());
+                        stale.push((row.key, Value::Map(map.into())));
                     }
                 }
             }
-            for (fact, evidence) in stale_keys {
-                let key = format!("{}.{}", fact.0, fact.1);
+            if stale.is_empty() {
+                continue;
+            }
+            // In the order of the facts' text, as every listing of beliefs is.
+            let facts: Vec<String> = {
+                let space = self.labels.read();
+                stale.sort_by_key(|(key, _)| (space.rank(key.subject()), space.rank(key.predicate())));
+                stale.iter().map(|(key, _)| format!("{}.{}", space.name(key.subject()), space.name(key.predicate()))).collect()
+            };
+            let aid = self.agents.id_at(who).cloned().expect("present");
+            for ((fact, evidence), key) in stale.into_iter().zip(facts) {
                 self.wake(&aid);
-                if let Some(bs) = self.beliefs.get_mut(&aid) {
-                    bs.update(&fact.0, &fact.1, |belief| belief.evidence = evidence);
+                if let Some(bs) = self.beliefs.at_mut(who) {
+                    bs.set_evidence(fact, evidence);
                 }
                 self.record_event(&aid, event::OBSERVATION_STALE, &key, "STALE_BELIEF");
-                if let Some(plan) = self.plans.get_mut(&aid) {
+                if let Some(plan) = self.plans.at_mut(who) {
                     plan.notify_fact_changed(&key);
                 }
             }
