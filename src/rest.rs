@@ -252,13 +252,24 @@ impl AnimusKernel {
                     }
                 }
             }
-            if let Some(pid) = beliefs_world {
+            if beliefs_world.is_some() {
                 // What a rule formed or changed goes to the world as the actor's belief, with the rule as its
                 // source (addendum A6.2: inference proposes belief updates with provenance).
                 for (rule, subject, predicate) in &inferred {
                     let formed = self.beliefs.get(&id).and_then(|bs| bs.belief(subject, predicate)).map(|b| (b.value.clone(), b.confidence));
-                    if let Some((value, confidence)) = formed {
-                        self.offer_belief(pid, &id, subject, predicate, value, confidence, rule, "inference", now);
+                    if let (Some((value, confidence)), Some(actor)) = (formed, self.agents.label_of(&id)) {
+                        let told = crate::beliefs::Observation {
+                            recipient: id.clone(),
+                            subject: subject.clone(),
+                            predicate: predicate.clone(),
+                            value,
+                            tick: now,
+                            source: rule.clone(),
+                            confidence,
+                            expiry_tick: None,
+                            evidence: nexus::Value::map([("channel", "inference".into())]),
+                        };
+                        self.offer_belief(actor, &nexus::Shared::new(told));
                     }
                 }
             }

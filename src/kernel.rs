@@ -688,8 +688,7 @@ struct CycleState {
     contract_families: BTreeSet<String>,
     offered: Vec<nexus::Intent>,
     offered_ids: Subjects<(String, Option<String>)>,
-    belief_offers: BTreeMap<String, Vec<(String, Value)>>,
-    belief_offer_ids: BTreeSet<String>,
+    belief_offers: Vec<(nexus::Label, Shared<Observation>)>,
     belief_receipts: Subjects<nexus::Receipt>,
     belief_receipt_order: VecDeque<String>,
     goal_receipts: Subjects<nexus::Receipt>,
@@ -717,7 +716,7 @@ macro_rules! cycle_fields {
             observation_proposals, cancel_requests, applied_outcomes, outcome_consumed_resources, handed_over, journal_closed, observation_queue, deferred_events, deferred_observations, host_inbox,
             scheduled_events, cancelled_tokens, executed_scheduled, event_log, decision_records, journal_seq, activities, routines,
             collectives, assignments, assignment_targets, next_assignment_seq, collective_cooldowns, adaptation,
-            contract_families, offered, offered_ids, belief_offers, belief_offer_ids, belief_receipts,
+            contract_families, offered, offered_ids, belief_offers, belief_receipts,
             belief_receipt_order, goal_receipts, goal_receipt_order, resync_count, backpressure_rejections,
             next_intent_seq, next_sched_token, next_activity_seq,
             goal_temporal_constraints, agent_goal_temporal_constraints, resource_capacities,
@@ -865,7 +864,6 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("offered", "transient"),
     ("offered_ids", "transient"),
     ("belief_offers", "transient"),
-    ("belief_offer_ids", "transient"),
     ("decision_work_spent", "diagnostic"),
     ("resync_count", "diagnostic"),
     ("backpressure_rejections", "diagnostic"),
@@ -1100,8 +1098,7 @@ pub struct AnimusKernel {
     offered_ids: Subjects<(String, Option<String>)>,
     /// The beliefs each actor has put so far in this step (NEXUS 16: several of one holder go as one command at
     /// the end of the step), with each one's id: agent -> [(id, parameters)]. Cleared when flushed.
-    belief_offers: BTreeMap<String, Vec<(String, Value)>>,
-    belief_offer_ids: BTreeSet<String>,
+    belief_offers: Vec<(nexus::Label, Shared<Observation>)>,
     decision_work_spent: usize,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
@@ -1209,8 +1206,7 @@ impl AnimusKernel {
             contract_families: BTreeSet::new(),
             offered: Vec::new(),
             offered_ids: Subjects::new(labels.clone()),
-            belief_offers: BTreeMap::new(),
-            belief_offer_ids: BTreeSet::new(),
+            belief_offers: Vec::new(),
             decision_point: None,
             failed_providers: BTreeSet::new(),
             executors: BTreeSet::new(),
@@ -4867,32 +4863,19 @@ impl AnimusKernel {
         self.goal_receipts.insert(command_id, receipt);
     }
 
-    /// Puts a belief the actor has just formed or confirmed to the world that owns beliefs, as the actor's own
-    /// `core:set_belief` under the id a replay would resubmit (NEXUS §9), and records the world's answer. An
-    /// actor with no world entity has no beliefs in the world; a belief already put this tick is not put again;
-    /// in observation mode nothing is issued (V-003). A refused or failed request leaves the local belief as it is.
-    pub(crate) fn offer_belief(&mut self, _provider_id: &str, agent_id: &str, subject: &str, predicate: &str, value: Value, confidence: i64, source: &str, channel: &str, tick: Tick) {
-        if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.get(agent_id).map_or(true, |a| a.world_entity.is_none()) {
+    /// Holds a belief the actor has just formed or confirmed, to be put to the world that owns beliefs at the end
+    /// of the step (`flush_belief_offers`), as the observation that formed it. An actor with no world entity has no
+    /// beliefs in the world; in observation mode nothing is issued (V-003).
+    pub(crate) fn offer_belief(&mut self, recipient: nexus::Label, obs: &Shared<Observation>) {
+        if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.at(recipient).map_or(true, |a| a.world_entity.is_none()) {
             return;
         }
-        let command_id = format!("{}:belief:{}:{}:{}:{}", self.cfg.instance_id, agent_id, subject, predicate, tick);
-        if self.belief_receipts.contains_key(&command_id) || self.belief_offer_ids.contains(&command_id) {
-            return;
-        }
-        // Held until the end of the step, then put with the actor's other beliefs of this step: one as
-        // `core:set_belief`, several as one `core:set_beliefs` (NEXUS 16). In the composition profile the put is
-        // an intent the composition submits at B3; the world's answer comes back through `apply_outcome`.
-        self.belief_offer_ids.insert(command_id.clone());
-        let offers = match self.belief_offers.get_mut(agent_id) {
-            Some(offers) => offers,
-            None => self.belief_offers.entry(agent_id.to_string()).or_default(),
-        };
-        offers.push((command_id, Self::belief_entry(subject, predicate, value, confidence, source, channel)));
+        self.belief_offers.push((recipient, obs.clone()));
     }
 
     /// The world that owns beliefs took these of the actor's: each that still says what was put is the world's too
     /// (`Belief::placed`).
-    fn place(&mut self, agent_id: &str, put: &[(String, String, Value)]) {
+    fn place(&mut self, agent_id: &str, put: &[(&str, &str, &Value)]) {
         let Some(bs) = self.beliefs.get(agent_id) else { return };
         // The rows that still say what was put, and are not yet the world's.
         let held: Vec<crate::beliefs::FactKey> = {
@@ -4928,30 +4911,69 @@ impl AnimusKernel {
         }
     }
 
-    /// Puts the beliefs each actor offered during this step: one belief goes as `core:set_belief` under its own
-    /// id; several go as one `core:set_beliefs` for the holder under `<instance>:beliefs:<agent>:<tick>`. The
-    /// world's receipt is recorded under the id it answers (NEXUS §9).
+    /// Puts the beliefs each actor offered during this step, the actors in the order of their ids: one belief goes
+    /// as the actor's own `core:set_belief` under `<instance>:belief:<agent>:<subject>:<predicate>:<tick>`, the id
+    /// a replay would resubmit (NEXUS §9); several go as one `core:set_beliefs` for the holder under
+    /// `<instance>:beliefs:<agent>:<tick>` (NEXUS 16). A belief already put under its own id, in this step or
+    /// before, is not put again. The world's receipt is recorded under the id it answers; in the composition
+    /// profile the put is an intent the composition submits at B3, and the world's answer comes back through
+    /// `apply_outcome`. A refused or failed request leaves the local belief as it is.
     fn flush_belief_offers(&mut self, provider_id: &str, tick: Tick) {
-        let offers = std::mem::take(&mut self.belief_offers);
-        self.belief_offer_ids.clear();
-        for (agent_id, entries) in offers {
+        let mut offers = std::mem::take(&mut self.belief_offers);
+        if offers.is_empty() {
+            return;
+        }
+        {
+            let space = self.labels.read();
+            // Stable: an actor's offers stay in the order it formed them.
+            offers.sort_by_cached_key(|(actor, _)| space.rank(*actor));
+        }
+        // A receipt can answer a belief's own id only if it names the belief's tick: the ticks the kept receipts
+        // name, read once, spare every other offer the making of its id.
+        let mut answered: Vec<Tick> = self.belief_receipts.keys().filter_map(|id| id.rsplit_once(':')?.1.parse().ok()).collect();
+        answered.sort_unstable();
+        answered.dedup();
+        let instance = self.cfg.instance_id.clone();
+        let own_id = |o: &Observation| format!("{}:belief:{}:{}:{}:{}", instance, o.recipient, o.subject, o.predicate, o.tick);
+        let entry = |o: &Observation, holder: Option<&str>| {
+            let mut entry = BTreeMap::from([
+                ("proposition".into(), Value::map([("subject", o.subject.as_str().into()), ("predicate", o.predicate.as_str().into()), ("value", o.value.clone())])),
+                ("confidence".into(), o.confidence.clamp(0, 1000).into()),
+                ("source".into(), o.source.as_str().into()),
+                ("channel".into(), channel_of(o).into()),
+            ]);
+            if let Some(holder) = holder {
+                entry.insert("holder".into(), holder.into());
+            }
+            Value::Map(entry.into())
+        };
+        let mut rest = offers.as_slice();
+        while let Some((actor, _)) = rest.first() {
+            let run = rest.iter().take_while(|(a, _)| a == actor).count();
+            let (group, after) = rest.split_at(run);
+            rest = after;
+            // Each belief once, the first telling of it: by the id it would be put under alone.
+            let mut entries: Vec<&Observation> = Vec::with_capacity(group.len());
+            for (_, o) in group {
+                if entries.iter().any(|e| e.tick == o.tick && e.subject == o.subject && e.predicate == o.predicate) {
+                    continue;
+                }
+                if answered.binary_search(&o.tick).is_ok() && self.belief_receipts.contains_key(&own_id(o)) {
+                    continue;
+                }
+                entries.push(o);
+            }
+            let Some(first) = entries.first() else { continue };
+            let agent_id = first.recipient.clone();
             let holder = self.agent(&agent_id).map(|a| a.entity_id()).unwrap_or_default();
-            let put: Vec<(String, String, Value)> = entries
-                .iter()
-                .filter_map(|(_, entry)| {
-                    let said = entry.get("proposition")?;
-                    Some((said.get("subject")?.as_str()?.to_string(), said.get("predicate")?.as_str()?.to_string(), said.get("value")?.clone()))
-                })
-                .collect();
+            let put: Vec<(&str, &str, &Value)> = entries.iter().map(|o| (o.subject.as_str(), o.predicate.as_str(), &o.value)).collect();
             let (command_id, action, params) = match entries.len() {
-                1 => {
-                    let (id, entry) = entries.into_iter().next().expect("one entry");
-                    (id, world::SET_BELIEF, Self::held_by(&holder, entry))
-                }
-                _ => {
-                    let beliefs = entries.into_iter().map(|(_, entry)| entry).collect();
-                    (format!("{}:beliefs:{}:{}", self.cfg.instance_id, agent_id, tick), world::SET_BELIEFS, Value::map([("holder", holder.into()), ("beliefs", Value::List(beliefs))]))
-                }
+                1 => (own_id(first), world::SET_BELIEF, entry(first, Some(&holder))),
+                _ => (
+                    format!("{}:beliefs:{}:{}", instance, agent_id, tick),
+                    world::SET_BELIEFS,
+                    Value::map([("holder", holder.as_str().into()), ("beliefs", Value::List(entries.iter().map(|o| entry(o, None)).collect()))]),
+                ),
             };
             if provider_id == CONTRACT_WORLD {
                 self.offered.push(self.offered_intent(&agent_id, action, params, &command_id));
@@ -5457,8 +5479,10 @@ impl AnimusKernel {
             // not reach for an actor that already holds one.
             self.wake(&obs.recipient);
             let mut learned = false;
+            let mut recipient = nexus::Label::NONE;
             if let Some(bs) = self.beliefs.get_mut(&obs.recipient) {
                 let told = bs.obs_of(&obs);
+                recipient = told.recipient;
                 let (key, value) = (told.key(), told.value.clone());
                 let before = Self::held_as_decided(bs, key, &value);
                 formed_or_confirmed = bs.observe_obs(told.into());
@@ -5472,10 +5496,8 @@ impl AnimusKernel {
                 self.fact_changed(&obs.recipient, &obs.subject, &obs.predicate);
                 self.decide_by(&obs.recipient, now);
             }
-            if formed_or_confirmed {
-                if let Some(pid) = &beliefs_world {
-                    self.offer_belief(pid, &obs.recipient, &obs.subject, &obs.predicate, obs.value.clone(), obs.confidence, &obs.source, channel_of(&obs), obs.tick);
-                }
+            if formed_or_confirmed && beliefs_world.is_some() {
+                self.offer_belief(recipient, &obs);
             }
         }
     }
