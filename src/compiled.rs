@@ -660,6 +660,25 @@ impl Produced {
 }
 
 /// What the actor takes to be so of `key` before it acts: where it is, or what it believes.
+/// Whether every fact of `desired` is so in what the actor believes, as the search reads its start: the goal is
+/// met, and the search would answer with a plan of no steps. Nothing is named: where the actor is, if that is a
+/// name the label space does not hold, is not known here and the answer is no.
+pub(crate) fn holds(agent: &AgentRecord, beliefs: &BeliefStore, desired: &[(FactKey, Cell)]) -> bool {
+    let space = beliefs.labels().read();
+    let location = match agent.location.as_ref() {
+        None => None,
+        Some(place) => {
+            let Some(key) = find_fact_key(crate::vocabulary::LOCATION_FACT, &space) else { return false };
+            let Some(cell) = beliefs.types().find_cell(key.predicate(), &Value::Str(place.as_str().into()), &space) else { return false };
+            Some((key, cell))
+        }
+    };
+    desired.iter().all(|(key, want)| {
+        let held = believed_cell(*key, beliefs, &location);
+        !held.is_absent() && held == want
+    })
+}
+
 fn believed_cell<'a>(key: FactKey, beliefs: &'a BeliefStore, location: &'a Option<(FactKey, Cell)>) -> &'a Cell {
     match location {
         Some((at, cell)) if *at == key => cell,

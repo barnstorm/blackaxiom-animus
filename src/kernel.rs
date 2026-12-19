@@ -6200,6 +6200,11 @@ impl AnimusKernel {
                 .plans
                 .row(&aid)
                 .map_or(true, |p| !p.valid() || p.goal_id() != goal.id || p.is_complete());
+            // A goal that is met has a plan of no steps, and that plan stands for as long as the goal is met: the
+            // search is not run again each time the actor decides to be told the same (spec 10.3: "Replan after an
+            // invalid action, a changed goal, or a failed outcome").
+            let own_search = profile.as_ref().and_then(|p| p.plan.as_ref()).map_or(true, |s| s.provider == REFERENCE_PROVIDER);
+            let needs_plan = needs_plan && !(own_search && self.met_plan_stands(&aid, &goal, &actions));
             if needs_plan && !actions.is_empty() {
                 let mut cooling: BTreeSet<String> = self.failure_cooldowns.of(&aid).filter(|(_, until)| **until > now).map(|(s, _)| s.clone()).collect();
                 // Steps whose action retry_policy max_retries is exhausted stay excluded (spec §10.1, tw 407).
@@ -6388,6 +6393,29 @@ impl AnimusKernel {
     /// within its window `INFEASIBLE_TEMPORAL` or `DEADLINE_EXCEEDED`) has failed, and holds the subject no longer; a
     /// plan made for it (`PLANNED`) clears that. A search that ran out of budget proves nothing (spec 10.2: "Do not
     /// report that a goal is impossible unless the search proves that result"), nor does a provider's rejected result.
+    /// Whether the actor's plan for `goal` is the one of no steps that the kernel's own search made when the goal
+    /// was met, and the goal is met still. Read from the goal's compiled facts and what the actor believes now, so
+    /// it holds however the beliefs were written. A goal with a window is left to the search, which judges the
+    /// window each time.
+    fn met_plan_stands(&self, aid: &str, goal: &GoalDef, actions: &Shared<Vec<AgentActionDef>>) -> bool {
+        let Some(plan) = self.plans.row(aid) else { return false };
+        if !plan.valid() || plan.goal_id() != goal.id || !plan.steps().is_empty() {
+            return false;
+        }
+        if self.temporal_constraint_for(aid, &goal.id).is_some() {
+            return false;
+        }
+        let program = self.program_of(aid);
+        if !std::ptr::eq(&**actions, &*program.defs) {
+            return false;
+        }
+        let Some(index) = program.goals.iter().position(|g| g == goal) else { return false };
+        match (self.agents.get(aid), self.beliefs.get(aid)) {
+            (Some(agent), Some(beliefs)) => crate::compiled::holds(agent, beliefs, &program.conditions[index].desired.facts),
+            _ => false,
+        }
+    }
+
     fn note_goal_failure(&mut self, subject: &str, goal: &GoalDef, verdict: Option<&str>) {
         if matches!(verdict, Some("PROVEN_INFEASIBLE" | "INFEASIBLE_TEMPORAL" | "DEADLINE_EXCEEDED")) {
             if let Some(rp) = self.goal_retry_policies.get(&goal.id).cloned() {

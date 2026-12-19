@@ -482,3 +482,90 @@ fn plan_reuses_valid_suffix_on_partial_invalidation_and_carries_input_revision()
         "stale input_revision refusal must record STALE_REVISION"
     );
 }
+
+/// Spec 10.3: "Replan after an invalid action, a changed goal, or a failed outcome that invalidates remaining
+/// actions." An actor whose goal is met has a plan of no steps, and nothing of those three happens while the goal
+/// stays met: the search is run once, not each time the actor decides. When the goal stops being met the actor
+/// plans again, however the belief was written.
+#[test]
+fn a_met_goal_is_planned_once_and_again_when_it_stops_being_met() {
+    use animus::kernel::{AnimusKernel, KernelConfig};
+    use animus::vocabulary::event;
+
+    let mut k = AnimusKernel::new(KernelConfig::new("met-goal", 1));
+    k.goals.push(GoalDef {
+        id: "g:rested".into(),
+        priority_class: 1,
+        urgency: 500,
+        preference: 0,
+        obligation: 0,
+        expected_benefit: 100,
+        estimated_cost: 0,
+        risk: 0,
+        desired_state: GoapState::from([("agent.rested".into(), true.into())]),
+        min_commitment_ticks: 0,
+        interruptible: true,
+        need_trigger: None,
+        eligibility: GoapState::new(),
+        terms: vec![],
+    });
+    k.actions = vec![AgentActionDef {
+        id: "sleep".into(),
+        preconditions: GoapState::new(),
+        predicted_effects: GoapState::from([("agent.rested".into(), true.into())]),
+        cost: 1,
+        duration_ticks: 1,
+        required_capabilities: BTreeSet::new(),
+        required_reservations: vec![],
+        interruptible: true,
+        parameters: vec![],
+    }];
+    k.create_agent(AgentRecord::new("agent:1", "villager")).unwrap();
+    let told = |k: &mut AnimusKernel, rested: bool, tick: i64| {
+        k.push_observation(Observation {
+            recipient: "agent:1".into(),
+            subject: "agent".into(),
+            predicate: "rested".into(),
+            value: rested.into(),
+            tick,
+            source: "w".into(),
+            confidence: 1000,
+            expiry_tick: None,
+            evidence: Value::Null,
+        })
+        .unwrap();
+    };
+    let planned = |k: &AnimusKernel| k.filter_events(Some("agent:1"), Some(event::PLAN_GENERATED)).len();
+    told(&mut k, true, 0);
+    k.start().unwrap();
+    k.step(1, 10).unwrap();
+    assert!(k.plans["agent:1"].steps.is_empty(), "a goal that is met needs no step");
+    assert_eq!(planned(&k), 1);
+    k.step(6, 10).unwrap();
+    assert_eq!(planned(&k), 1, "the goal stayed met for five more ticks: the plan stood and the search was not run again");
+    assert!(k.intents.is_empty(), "and nothing was dispatched");
+
+    // The goal stops being met: the actor plans again, and this plan has the step.
+    told(&mut k, false, 6);
+    k.step(7, 10).unwrap();
+    assert_eq!(planned(&k), 2);
+    assert_eq!(k.plans["agent:1"].steps, vec!["sleep"]);
+
+    // Written straight into the beliefs, with no observation to mark the plan: the goal is read from what the actor
+    // believes when it decides, so the plan of no steps does not stand on a belief that has gone.
+    let mut direct = AnimusKernel::new(KernelConfig::new("met-goal-direct", 1));
+    direct.goals = k.goals.clone();
+    direct.actions = k.actions.clone();
+    direct.create_agent(AgentRecord::new("agent:1", "villager")).unwrap();
+    told(&mut direct, true, 0);
+    direct.start().unwrap();
+    direct.step(2, 10).unwrap();
+    assert!(direct.plans["agent:1"].steps.is_empty());
+    let before = planned(&direct);
+    let mut belief = direct.beliefs["agent:1"].belief("agent", "rested").expect("held");
+    belief.value = false.into();
+    direct.beliefs.get_mut("agent:1").unwrap().put(belief);
+    direct.step(3, 10).unwrap();
+    assert_eq!(planned(&direct), before + 1);
+    assert_eq!(direct.plans["agent:1"].steps, vec!["sleep"]);
+}
