@@ -53,6 +53,9 @@ pub(crate) enum Projection {
 pub(crate) struct Sensors {
     /// Whether this was compiled for a wire: one made empty reads nothing, and is compiled before it is asked.
     pub ready: bool,
+    // Event type, parent holder and repeated records. None if a custom
+    // provider uses another schema, in which case projection uses its edge form.
+    pub belief_batch: Option<(Label, Label, Label)>,
     /// The projection each event type is read by, for those that have one.
     projected: KeyMap<Label, Projection>,
     pub rules: Vec<PerceptionRule>,
@@ -72,6 +75,17 @@ impl Sensors {
             ..Self::default()
         };
         use crate::vocabulary::world;
+        use nexus::FieldType::{Any, Entity, Int, List, String as FreeText, Symbol};
+        if wire.declare_rows(nexus::MessageKind::Event, world::BELIEFS_UPDATED, "beliefs", &[
+            ("id", FreeText), ("holder", Entity), ("subject", Entity), ("predicate", Symbol),
+            ("value", Any), ("confidence", Int), ("sources", List), ("fact", FreeText),
+        ]).is_ok() {
+            sensors.belief_batch = Some((
+                wire.labels().intern(world::BELIEFS_UPDATED),
+                wire.labels().intern("holder"),
+                wire.labels().intern("beliefs"),
+            ));
+        }
         for (event_type, projection) in [
             (world::INDIVIDUAL_ARRIVED, Projection::Location),
             (world::RELATIONSHIP_DIMENSION_CHANGED, Projection::Relationship),

@@ -863,3 +863,41 @@ fn through_the_composition_two_beliefs_of_one_actor_are_one_intent() {
 fn s(x: &str) -> Value {
     x.into()
 }
+
+#[test]
+fn typed_batch_obeys_holder_visibility_and_preserves_unknown_and_confidence() {
+    let mut k = AnimusKernel::new(KernelConfig::new("typed", 1));
+    k.create_agent(actor("agent:a", "a")).unwrap();
+    k.create_agent(actor("agent:b", "b")).unwrap();
+    k.start().unwrap();
+    let wire = nexus::Wire::open(nexus::Labels::default());
+    k.join(&wire);
+    let mut event = Event {
+        event_id: "commit:1".into(), event_type: world::BELIEFS_UPDATED.into(),
+        sequence: 1, tick: 1, actor_id: None, subject_ids: vec!["person:a".into()],
+        source: "tiny:world".into(), cause_event_ids: vec![], correlation_id: None,
+        schema_version: 1, visibility: "belief:person:b".into(),
+        payload: Value::map([
+            ("holder", "person:a".into()),
+            ("beliefs", Value::List(vec![Value::map([
+                ("subject", "market:1".into()), ("predicate", "stock".into()),
+                ("value", Value::Unknown), ("confidence", 1200.into()),
+                ("sources", Value::List(vec!["eye".into()])),
+            ])])),
+        ]),
+    };
+    let msg = wire.event(&event);
+    let field = wire.labels().find("beliefs").unwrap();
+    assert!(wire.schemas(|s| msg.field(field, s).rows().is_some()));
+    k.observe_typed(&[nexus::Shared::new(msg)], &wire).unwrap();
+    assert!(k.beliefs["agent:a"].belief("market:1", "stock").is_none());
+    event.sequence += 1;
+    event.event_id = "commit:2".into();
+    event.visibility = "belief:person:a".into();
+    k.observe_typed(&[nexus::Shared::new(wire.event(&event))], &wire).unwrap();
+    let belief = held(&k, "market:1", "stock");
+    assert_eq!(belief.value, Value::Unknown);
+    assert_eq!(belief.confidence, 1000);
+    assert_eq!(belief.sources, BTreeSet::from(["eye".to_owned()]));
+    assert!(k.beliefs["agent:b"].belief("market:1", "stock").is_none());
+}

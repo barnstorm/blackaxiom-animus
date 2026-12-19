@@ -4515,12 +4515,66 @@ impl AnimusKernel {
         let Some(value) = said.get("value").filter(|v| **v != Value::Null) else { return };
         let Some(confidence) = said.get("confidence").and_then(Value::as_int) else { return };
         let sources: Option<Vec<&str>> = said.get("sources").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).collect());
-        let fact_key = format!("{subject}.{predicate}");
         for id in self.concerned(ev, who, holder) {
-            let evidence = || Value::map([("event", ev.event_id.as_str().into())]);
-            let changed = self.write_belief(&id, subject, predicate, value, confidence.clamp(0, 1000), sources.as_deref(), ev.tick, evidence);
-            self.record_caused_event(&id, event::BELIEF_PROJECTED, &fact_key, if changed { "CHANGED" } else { "CONFIRMED" }, vec![ev.event_id.clone()]);
+            self.confirm_projected(&id, subject, predicate, value, confidence, sources.as_deref(), ev.tick, &ev.event_id);
         }
+    }
+
+    fn confirm_projected(&mut self, id: &str, subject: &str, predicate: &str, value: &Value,
+        confidence: i64, sources: Option<&[&str]>, tick: Tick, event_id: &str) {
+        let evidence = || Value::map([("event", event_id.into())]);
+        let changed = self.write_belief(id, subject, predicate, value, confidence.clamp(0, 1000), sources, tick, evidence);
+        self.record_caused_event(id, event::BELIEF_PROJECTED, &format!("{subject}.{predicate}"),
+            if changed { "CHANGED" } else { "CONFIRMED" }, vec![event_id.to_owned()]);
+    }
+
+    // The common echo from the world carries one holder and many changes.
+    // Only the actor ids that own the named entity are candidates. Witness
+    // lists, scripted sensors and custom visibility policies keep the full
+    // event path, which can also defer the page for queue pressure.
+    fn project_batch(&mut self, ev: &nexus::TypedEvent, who: &Embodied) -> bool {
+        let Some((kind, holder, entries)) = self.sensors.belief_batch else { return false };
+        if ev.event_type != kind || self.sensors.for_event(kind).next().is_some() { return false; }
+        let visibility = self.labels.name(ev.visibility);
+        let policy_holder = visibility.strip_prefix(world::BELIEF_POLICY_PREFIX);
+        if visibility.as_ref() != PUBLIC_POLICY && policy_holder.is_none() { return false; }
+        let (header, batch) = self.wire.schemas(|s| (ev.field(holder, s), ev.field(entries, s).rows()));
+        let Some(batch) = batch else { return false };
+        if batch.fields().len() != 8 { return false; }
+        let owner = match header {
+            nexus::Cell::Label(id) => self.labels.name(*id),
+            nexus::Cell::Data(value) if value.as_str().is_some() => std::sync::Arc::from(value.as_str().unwrap()),
+            _ => return false,
+        };
+        if owner.is_empty() { return false; }
+        let actors = who.as_entity(&owner);
+        if actors.is_empty() { return true; }
+        for row in batch.iter() {
+            let (Some(subject), Some(predicate), Some(confidence)) =
+                (row[2].as_label(), row[3].as_label(), row[5].as_int()) else { continue };
+            let subject = self.labels.name(subject);
+            let predicate = self.labels.name(predicate);
+            if subject.is_empty() || predicate.is_empty() { continue; }
+            let value;
+            let content = match &row[4] {
+                nexus::Cell::Absent | nexus::Cell::Null => continue,
+                nexus::Cell::Data(data) => data.as_ref(),
+                cell => {
+                    value = cell.value_or_unknown(&self.labels.read());
+                    &value
+                }
+            };
+            let sources: Option<Vec<&str>> = row[6].as_data().and_then(Value::as_list)
+                .map(|items| items.iter().filter_map(Value::as_str).collect());
+            for id in actors {
+                if policy_holder.is_some_and(|allowed| allowed != owner.as_ref())
+                    && !self.agents[id].observer_policies.iter().any(|p| p == visibility.as_ref()) {
+                    continue;
+                }
+                self.confirm_projected(id, &subject, &predicate, content, confidence, sources.as_deref(), ev.tick, ev.event_id.as_str());
+            }
+        }
+        true
     }
 
     /// Writes one belief of `agent_id` as the world has it, and marks what rests on it: a changed value marks
@@ -9403,6 +9457,9 @@ impl AnimusKernel {
                     self.carry_page(&page[at..]);
                     return;
                 }
+                continue;
+            }
+            if self.deferred_observations.is_empty() && self.observation_queue.len() <= depth && self.project_batch(message, &who) {
                 continue;
             }
             let d = DeferredEvent { source: None, event: Shared::new(self.wire.text_event(message)) };
