@@ -4187,19 +4187,26 @@ impl AnimusKernel {
         self.sync_sensors();
         let typed = self.wire.event(ev);
         let observed = self.observations_of(pid, ev, &typed, who, now);
-        self.perceive_with(ev, who, observed);
+        self.perceive_with(ev, who, self.sensors.projection(typed.event_type), observed);
     }
 
     /// Applies an event whose observations are computed: the projections from the event (spec 5.3 step 2), then
     /// each observation carried to the queue (step 3). Neither depends on the other: the projections write where
     /// an actor is and what it holds, and visibility reads what an actor is.
-    fn perceive_with(&mut self, ev: &nexus::Event, who: &Embodied, observed: Vec<Observation>) {
-        self.project_location(ev, who);
-        self.project_relationship(ev, who);
-        self.project_membership(ev, who);
-        self.project_capability(ev, who);
-        self.project_belief(ev, who);
-        self.project_goal(ev, who);
+    ///
+    /// `projection` is the one that reads events of this type, looked up by the type's label: an event is not put
+    /// to each projection in turn to be told it is not theirs.
+    fn perceive_with(&mut self, ev: &nexus::Event, who: &Embodied, projection: Option<crate::sensors::Projection>, observed: Vec<Observation>) {
+        use crate::sensors::Projection;
+        match projection {
+            Some(Projection::Location) => self.project_location(ev, who),
+            Some(Projection::Relationship) => self.project_relationship(ev, who),
+            Some(Projection::Membership) => self.project_membership(ev, who),
+            Some(Projection::Capability) => self.project_capability(ev, who),
+            Some(Projection::Belief) => self.project_belief(ev, who),
+            Some(Projection::Goal) => self.project_goal(ev, who),
+            None => {}
+        }
         for obs in observed {
             self.carry_observation(obs);
         }
@@ -6622,7 +6629,7 @@ impl AnimusKernel {
     }
 
     fn sync_sensors(&mut self) {
-        if self.sensors.rules != self.perception_rules {
+        if !self.sensors.ready || self.sensors.rules != self.perception_rules {
             self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.wire);
         }
     }
@@ -9217,20 +9224,7 @@ impl AnimusKernel {
 
     /// Perceives carried events in order by the rule of `perceive_bounded`; what still has no room is carried
     /// again. Nothing newer is perceived ahead of carried observations (`admit_deferred` fills the queue first).
-    fn perceive_deferred(&mut self, events: VecDeque<DeferredEvent>, now: Tick) {
-        self.consume_events(events, now, &[]);
-    }
-
-    fn perceive_page(&mut self, page: &[Shared<nexus::TypedEvent>], now: Tick) {
-        // The world-owned projection handlers and deferred checkpoint format
-        // still take the complete event. Sensors read the original slots.
-        let events = page.iter().map(|e| DeferredEvent {
-            source: None, event: Shared::new(self.wire.text_event(e))
-        }).collect();
-        self.consume_events(events, now, page);
-    }
-
-    fn consume_events(&mut self, mut events: VecDeque<DeferredEvent>, now: Tick, page: &[Shared<nexus::TypedEvent>]) {
+    fn perceive_deferred(&mut self, mut events: VecDeque<DeferredEvent>, now: Tick) {
         self.admit_deferred();
         if events.is_empty() {
             return;
@@ -9238,27 +9232,60 @@ impl AnimusKernel {
         let who = self.embodied();
         let depth = self.cfg.max_queue_depth.max(1);
         self.sync_sensors();
-        let mut typed = page.iter();
         while let Some(d) = events.pop_front() {
-            let converted;
-            let message = match typed.next() {
-                Some(message) => &**message,
-                None => {
-                    converted = self.wire.event(&d.event);
-                    &converted
-                }
-            };
+            let message = self.wire.event(&d.event);
             let view = d.source.is_none().then(|| self.nexus_view(&d.event, &who));
             let ev = view.as_deref().unwrap_or(&d.event);
             let pid = d.source.as_deref().unwrap_or(&d.event.source);
-            let observed = self.observations_of(pid, ev, message, &who, now);
+            let observed = self.observations_of(pid, ev, &message, &who, now);
             if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() + observed.len() > depth) {
                 self.deferred_events.push_back(d);
                 self.deferred_events.extend(events);
                 return;
             }
-            self.perceive_with(ev, &who, observed);
+            self.perceive_with(ev, &who, self.sensors.projection(message.event_type), observed);
         }
+    }
+
+    /// Perceives a page of the world's events as the composition hands them over, in order, by the same rule as
+    /// carried events. Which rules and which projection read an event is looked up by its type's label. An event
+    /// that nothing reads is perceived by doing nothing: it is not spelt out in text. An event something reads is,
+    /// for the projections and the checkpoint of carried events, which take the whole event; the sensors read the
+    /// slots it came in.
+    fn perceive_page(&mut self, page: &[Shared<nexus::TypedEvent>], now: Tick) {
+        self.admit_deferred();
+        if page.is_empty() {
+            return;
+        }
+        let who = self.embodied();
+        let depth = self.cfg.max_queue_depth.max(1);
+        self.sync_sensors();
+        for (at, message) in page.iter().enumerate() {
+            if !self.sensors.reads(message.event_type) {
+                // It keeps its place behind work that waits: it is carried with what follows it.
+                if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() > depth) {
+                    self.carry_page(&page[at..]);
+                    return;
+                }
+                continue;
+            }
+            let d = DeferredEvent { source: None, event: Shared::new(self.wire.text_event(message)) };
+            let view = self.nexus_view(&d.event, &who);
+            let observed = self.observations_of(&d.event.source, &view, message, &who, now);
+            if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() + observed.len() > depth) {
+                drop(view);
+                self.deferred_events.push_back(d);
+                self.carry_page(&page[at + 1..]);
+                return;
+            }
+            self.perceive_with(&view, &who, self.sensors.projection(message.event_type), observed);
+        }
+    }
+
+    /// Carries the events of a page that were not perceived, each as the checkpoint keeps it.
+    fn carry_page(&mut self, rest: &[Shared<nexus::TypedEvent>]) {
+        let carried: Vec<DeferredEvent> = rest.iter().map(|e| DeferredEvent { source: None, event: Shared::new(self.wire.text_event(e)) }).collect();
+        self.deferred_events.extend(carried);
     }
 
     /// How many committed world events wait for the next collection, not yet perceived (spec 13).

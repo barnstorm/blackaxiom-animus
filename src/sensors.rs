@@ -38,8 +38,23 @@ impl Sensor {
     }
 }
 
+/// Which of an actor's own records a world event writes when the world commits it (addendum A3, A5.1, A8, A11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Projection {
+    Location,
+    Relationship,
+    Membership,
+    Capability,
+    Belief,
+    Goal,
+}
+
 #[derive(Default)]
 pub(crate) struct Sensors {
+    /// Whether this was compiled for a wire: one made empty reads nothing, and is compiled before it is asked.
+    pub ready: bool,
+    /// The projection each event type is read by, for those that have one.
+    projected: KeyMap<Label, Projection>,
     pub rules: Vec<PerceptionRule>,
     code: Vec<Sensor>,
     by_type: KeyMap<HookKey, Vec<usize>>,
@@ -53,8 +68,26 @@ impl Sensors {
     pub fn compile(rules: &[PerceptionRule], wire: &Wire) -> Self {
         let mut sensors = Self {
             rules: rules.to_vec(),
+            ready: true,
             ..Self::default()
         };
+        use crate::vocabulary::world;
+        for (event_type, projection) in [
+            (world::INDIVIDUAL_ARRIVED, Projection::Location),
+            (world::RELATIONSHIP_DIMENSION_CHANGED, Projection::Relationship),
+            (world::MEMBERSHIP_STARTED, Projection::Membership),
+            (world::MEMBERSHIP_ENDED, Projection::Membership),
+            (world::AUTHORITY_GRANTED, Projection::Capability),
+            (world::AUTHORITY_REVOKED, Projection::Capability),
+            (world::BELIEF_UPDATED, Projection::Belief),
+            (world::BELIEFS_UPDATED, Projection::Belief),
+            (world::GOAL_SET, Projection::Goal),
+            (world::GOAL_CANCELLED, Projection::Goal),
+            (world::GOAL_COMPLETED, Projection::Goal),
+            (world::GOAL_EXPIRED, Projection::Goal),
+        ] {
+            sensors.projected.insert(wire.labels().intern(event_type), projection);
+        }
         let payload = |s: &PerceptionSource| match s {
             PerceptionSource::Payload(p) => Some(p.clone()),
             _ => None,
@@ -107,6 +140,17 @@ impl Sensors {
             bucket.sort_unstable();
         }
         sensors
+    }
+
+    /// The projection that reads events of this type, if one does.
+    pub fn projection(&self, ty: Label) -> Option<Projection> {
+        self.projected.get(&ty).copied()
+    }
+
+    /// Whether anything reads events of this type: a perception rule, or a projection. An event nothing reads is
+    /// perceived by doing nothing, and is never spelt out.
+    pub fn reads(&self, ty: Label) -> bool {
+        !self.any.is_empty() || self.projected.contains_key(&ty) || self.by_type.contains_key(&HookKey::event(ty))
     }
 
     pub fn needs_aliases(&self, ty: Label) -> bool {
