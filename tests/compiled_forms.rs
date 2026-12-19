@@ -154,3 +154,24 @@ fn a_table_lists_its_subjects_by_the_text_of_their_ids_and_a_copy_shares_rows_un
     assert_eq!(table.label_of("agent:2"), labels.find("agent:2"));
     assert!(table.at(labels.find("agent:9").unwrap()).is_none());
 }
+
+#[test]
+fn a_kernel_that_joins_a_wire_numbers_names_as_every_other_part_on_it_does() {
+    use nexus::vocabulary::{Symbol, SymbolKind, Vocabulary};
+    let mut vocabulary = Vocabulary::new();
+    for (id, ty) in [("open", "bool"), ("note", "string"), ("at", "entity")] {
+        vocabulary.define(Symbol::new(SymbolKind::Predicate, id, "test:pack", "1", Value::map([("type", ty.into())])).unwrap()).unwrap();
+    }
+    let wire = nexus::Wire::from_vocabulary(&vocabulary);
+    let mut k = AnimusKernel::new(KernelConfig::new("joined", 1));
+    k.create_agent(AgentRecord::new("agent:1", "reader")).unwrap();
+    told(k.beliefs_mut("agent:1").unwrap(), "bridge", "open", true.into());
+    nexus::DecisionCollector::join_wire(&mut k, &wire);
+    assert!(k.labels().same_space(wire.labels()));
+    assert_eq!(k.beliefs["agent:1"].get("bridge", "open"), Value::Bool(true), "what it held before it joined is read into the shared space");
+    let open = wire.labels().find("open").expect("declared");
+    assert!(wire.labels().read().is_declared(open));
+    assert_eq!(k.beliefs["agent:1"].rows()[0].key.predicate(), open, "the kernel's row names the predicate by the wire's number");
+    told(k.beliefs_mut("agent:1").unwrap(), "bridge", "note", "mind the third plank".into());
+    assert_eq!(wire.labels().find("mind the third plank"), None, "a predicate the vocabulary declares `string` keeps its text as text");
+}

@@ -1131,6 +1131,17 @@ impl AnimusKernel {
         self.rest.rules_seen = Default::default();
     }
 
+    /// Joins a composition's wire: the kernel names things in its label space, and the predicates the vocabulary
+    /// declares to hold free text keep their text as text.
+    pub fn join(&mut self, wire: &nexus::Wire) {
+        if self.labels.same_space(wire.labels()) {
+            return;
+        }
+        let text: Vec<std::sync::Arc<str>> = wire.schemas(|schemas| schemas.text_valued()).into_iter().map(|label| wire.labels().name(label)).collect();
+        let text: Vec<&str> = text.iter().map(|name| &**name).collect();
+        self.share_labels(wire.labels().clone(), &text);
+    }
+
     /// A store with nothing in it, its names in this kernel's label space.
     pub(crate) fn new_store(&self) -> BeliefStore {
         BeliefStore::in_space(self.labels.clone(), self.fact_types.clone(), 64)
@@ -8230,6 +8241,10 @@ impl AnimusKernel {
 }
 
 impl nexus::Provider for AnimusKernel {
+    fn join_wire(&mut self, wire: &nexus::Wire) {
+        self.join(wire);
+    }
+
     fn describe(&self) -> nexus::ServiceDescriptor {
         let id = format!("animus:{}", self.cfg.instance_id);
         let mut d = nexus::ServiceDescriptor::new(&id, "animus", env!("CARGO_PKG_VERSION"));
@@ -8597,6 +8612,10 @@ impl nexus::Checkpoint for AnimusKernel {
 }
 
 impl nexus::DecisionCollector for AnimusKernel {
+    fn join_wire(&mut self, wire: &nexus::Wire) {
+        self.join(wire);
+    }
+
     /// Runs the kernel's decision cycle for `tick` against a read-only view of the world (NEXUS §11, B2).
     ///
     /// With a world of its own (registered through `NexusWorld`), the kernel dispatches its intents through
