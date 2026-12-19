@@ -1,0 +1,90 @@
+//! Event hooks and compiled sensor operands (spec 8, A9).
+use crate::beliefs::{PerceptionRecipients, PerceptionRule, PerceptionSource};
+use nexus::{Cell, HookKey, KeyMap, Label, TypedEvent, Value, Wire};
+
+struct Path {
+    first: Label,
+    slot: Option<usize>,
+    parts: Vec<String>,
+}
+
+pub(crate) struct Sensor {
+    pub rule: usize,
+    operands: Vec<Option<Path>>,
+}
+
+impl Sensor {
+    pub fn read(&self, i: usize, event: &TypedEvent, wire: &Wire, projection: &Value) -> Option<Value> {
+        let path = self.operands[i].as_ref()?;
+        let first = &path.parts[0];
+        // Actor aliases are a local projection. Changes are carried outside
+        // the row. Neither is a payload slot.
+        let value = if first == "agents" || first == nexus::CHANGES_KEY {
+            projection.get(first)?.clone()
+        } else {
+            let cell = match path.slot {
+                Some(slot) => event.row.slot(slot),
+                None => wire.schemas(|schemas| event.field(path.first, schemas)),
+            };
+            match cell {
+                Cell::Absent => event.row.rest_field(first)?.clone(),
+                _ => cell.to_value(&wire.labels().read())?,
+            }
+        };
+        if path.parts.len() == 1 { return Some(value); }
+        path.parts[1..].iter().try_fold(&value, |v, part| v.get(part)).cloned()
+    }
+
+    pub fn matches(&self, event: &TypedEvent, wire: &Wire, payload: &Value) -> bool {
+        [0,1,2,4].into_iter().all(|i| self.operands[i].is_none() || self.read(i,event,wire,payload).is_some())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Sensors {
+    pub rules: Vec<PerceptionRule>,
+    code: Vec<Sensor>,
+    by_type: KeyMap<HookKey, Vec<usize>>,
+    any: Vec<usize>,
+}
+
+impl Sensors {
+    pub fn compile(rules: &[PerceptionRule], wire: &Wire) -> Self {
+        let mut sensors = Self { rules: rules.to_vec(), ..Self::default() };
+        let payload = |s: &PerceptionSource| match s {
+            PerceptionSource::Payload(p) => Some(p.clone()),
+            _ => None,
+        };
+        for (i,r) in rules.iter().enumerate() {
+            let kind = (r.event_type != "*").then(|| wire.labels().intern(&r.event_type));
+            let recipients = match &r.recipients {
+                PerceptionRecipients::Payload(p) => Some(p.clone()),
+                _ => None,
+            };
+            let paths = [payload(&r.subject), payload(&r.predicate), payload(&r.value), r.confidence_from.clone(), recipients];
+            let operands = paths.into_iter().chain(r.evidence_fields.iter().cloned().map(Some)).map(|path| {
+                let parts: Vec<_> = path?.split('.').map(str::to_owned).collect();
+                let first = wire.labels().intern(&parts[0]);
+                let slot = kind.and_then(|ty| wire.schemas(|s| s.event(ty)?.slot_of(first)));
+                Some(Path { first, slot, parts })
+            }).collect();
+            sensors.code.push(Sensor { rule: i, operands });
+            if let Some(ty) = kind {
+                sensors.by_type.entry(HookKey::event(ty)).or_default().push(i);
+            } else {
+                sensors.any.push(i);
+            }
+        }
+        // Merge broadcasts once in declaration order, including interleaved
+        // wildcards. An unknown event uses just the wildcard list.
+        for bucket in sensors.by_type.values_mut() {
+            bucket.extend(&sensors.any);
+            bucket.sort_unstable();
+        }
+        sensors
+    }
+
+    pub fn for_event(&self, ty: Label) -> impl Iterator<Item=&Sensor> {
+        self.by_type.get(&HookKey::event(ty)).unwrap_or(&self.any).iter().map(|i| &self.code[*i])
+    }
+}

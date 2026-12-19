@@ -3,11 +3,11 @@
 //!
 //! # Layout
 //!
-//! An actor's beliefs are a table ([`BeliefStore`]): one fixed-width row per fact ([`FactRow`]), kept in the order
-//! of its key ([`FactKey`]: the subject's label and the predicate's label, one number). A value is a cell
+//! An actor's beliefs are a table ([`BeliefStore`]): one fixed-width row per fact ([`FactRow`]), indexed by
+//! its key ([`FactKey`]: the subject's label and the predicate's label, one number). A value is a cell
 //! (`nexus::Cell`): a number, a truth value or a label, compared as numbers. What a belief stands on (its sources,
 //! its evidence) and what the actor remembers (its episodes) are beside the rows and are touched when a belief is
-//! written, not when it is read. A lookup is a search of a few dozen numbers.
+//! written, not when it is read. Compiled conditions follow a column offset. Dynamic keys use a numeric index.
 //!
 //! The text forms here ([`Observation`], [`Belief`]) are the edge: what a host hands in, what a snapshot and the state
 //! hash write, what an explanation cites. They are made from the rows, and the rows from them, through the label
@@ -1155,27 +1155,6 @@ impl PerceptionRule {
         }
     }
 
-    fn read(src: &PerceptionSource, subject: &str, payload: &Value) -> Option<Value> {
-        match src {
-            PerceptionSource::EventSubject => Some(subject.into()),
-            PerceptionSource::Literal(v) => Some(v.clone()),
-            PerceptionSource::Payload(path) => path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).cloned(),
-        }
-    }
-
-    /// Whether the rule could make something of an event that says `payload`: it is of the rule's type and holds every
-    /// field the rule reads. A composition adds the actors' own names under `agents` only for a rule that could, so a
-    /// field there counts as held. Asked before who may see the event, which is the dearer question.
-    pub(crate) fn applies(&self, event_type: &str, payload: &Value) -> bool {
-        let held = |path: &str| path.split('.').next() == Some("agents") || path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).is_some();
-        let read = |src: &PerceptionSource| if let PerceptionSource::Payload(path) = src { held(path) } else { true };
-        (self.event_type == "*" || self.event_type == event_type)
-            && read(&self.subject)
-            && read(&self.predicate)
-            && read(&self.value)
-            && if let PerceptionRecipients::Payload(path) = &self.recipients { held(path) } else { true }
-    }
-
     /// The observations this rule produces for one event. `visible` is the set of agents the event may reach.
     pub fn observe(&self, event_type: &str, subject: &str, payload: &Value, visible: &[String], tick: Tick, source: &str) -> Vec<Observation> {
         self.observe_event("", event_type, subject, payload, visible, tick, source)
@@ -1186,23 +1165,34 @@ impl PerceptionRule {
         if self.event_type != "*" && self.event_type != event_type {
             return Vec::new();
         }
-        let (Some(subj), Some(value)) = (Self::read(&self.subject, subject, payload), Self::read(&self.value, subject, payload)) else {
+        self.observe_fields(event_id, event_type, subject, visible, tick, source,
+            |_,path| path.split('.').try_fold(payload, |cur, seg| cur.get(seg)).cloned())
+    }
+
+    pub(crate) fn observe_fields(&self, event_id: &str, event_type: &str, subject: &str,
+        visible: &[String], tick: Tick, source: &str, field: impl Fn(usize,&str)->Option<Value>) -> Vec<Observation> {
+        let read = |n, src: &PerceptionSource| match src {
+            PerceptionSource::EventSubject => Some(subject.into()),
+            PerceptionSource::Literal(v) => Some(v.clone()),
+            PerceptionSource::Payload(path) => field(n,path),
+        };
+        let (Some(subj), Some(value)) = (read(0, &self.subject), read(2, &self.value)) else {
             return Vec::new();
         };
         let Some(subj) = subj.as_str().map(str::to_string) else { return Vec::new() };
-        let Some(predicate) = Self::read(&self.predicate, subject, payload).and_then(|p| p.as_str().map(str::to_string)) else {
+        let Some(predicate) = read(1, &self.predicate).and_then(|p| p.as_str().map(str::to_string)) else {
             return Vec::new();
         };
         let confidence = self
             .confidence_from
             .as_ref()
-            .and_then(|path| path.split('.').try_fold(payload, |cur, seg| cur.get(seg)))
-            .and_then(Value::as_int)
+            .and_then(|path| field(3,path))
+            .and_then(|v| v.as_int())
             .unwrap_or(self.confidence);
         let recipients: Vec<String> = match &self.recipients {
             PerceptionRecipients::Visible => visible.to_vec(),
             PerceptionRecipients::Payload(path) => {
-                let named: Vec<String> = match path.split('.').try_fold(payload, |cur, seg| cur.get(seg)) {
+                let named: Vec<String> = match field(4,path) {
                     Some(Value::Str(s)) => vec![s.to_string()],
                     Some(Value::List(l)) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
                     _ => Vec::new(),
@@ -1211,9 +1201,9 @@ impl PerceptionRule {
             }
         };
         let mut evidence = BTreeMap::from([("event_type".into(), Value::from(event_type)), ("rule".into(), Value::from(self.id.as_str()))]);
-        for path in &self.evidence_fields {
-            if let Some(v) = path.split('.').try_fold(payload, |cur, seg| cur.get(seg)) {
-                evidence.insert(path.into(), v.clone());
+        for (i,path) in self.evidence_fields.iter().enumerate() {
+            if let Some(v) = field(5+i,path) {
+                evidence.insert(path.into(), v);
             }
         }
         if !event_id.is_empty() {

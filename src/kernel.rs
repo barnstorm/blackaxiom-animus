@@ -806,6 +806,8 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("decision_providers", "host"),
     ("reference", "host"),
     ("programs", "rebuilt"),
+    ("sensors", "rebuilt"),
+    ("wire", "host"),
     ("decision_records", "snapshot:/decision_records"),
     ("goal_choices", "snapshot:/goal_choices"),
     ("intent_basis", "snapshot:/intent_basis"),
@@ -961,6 +963,8 @@ pub struct AnimusKernel {
     /// The kernel's own provider, under [`REFERENCE_PROVIDER`]: always there.
     reference: ReferenceProvider,
     programs: Programs,
+    sensors: crate::sensors::Sensors,
+    wire: nexus::Wire,
     /// Recorded calls to non-reference decision providers (addendum A12, AN-V043): tick, subject, provider, stage,
     /// request hash, result hash, and result. It is the accepted result ledger of A12: saved in the snapshot
     /// (`/decision_records`, in the state hash) and given back by a restore, bounded by `MAX_DECISION_RECORDS` (the
@@ -1155,6 +1159,7 @@ impl AnimusKernel {
         self.no_beliefs = BeliefStore::in_space(labels.clone(), types.clone(), 1);
         self.labels = labels;
         self.fact_types = types;
+        self.wire = nexus::Wire::open(self.labels.clone());
         self.compile_profiles();
         // What was compiled names the old space, and so does who is awake.
         self.rebuild_rest();
@@ -1164,12 +1169,13 @@ impl AnimusKernel {
     /// Joins a composition's wire: the kernel names things in its label space, and the predicates the vocabulary
     /// declares to hold free text keep their text as text.
     pub fn join(&mut self, wire: &nexus::Wire) {
-        if self.labels.same_space(wire.labels()) {
-            return;
-        }
         let text: Vec<std::sync::Arc<str>> = wire.schemas(|schemas| schemas.text_valued()).into_iter().map(|label| wire.labels().name(label)).collect();
         let text: Vec<&str> = text.iter().map(|name| &**name).collect();
-        self.share_labels(wire.labels().clone(), &text);
+        if !self.labels.same_space(wire.labels()) || self.fact_types.text != wire.schemas(|s| s.text_valued().into_iter().collect()) {
+            self.share_labels(wire.labels().clone(), &text);
+        }
+        self.wire = wire.clone();
+        self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, wire);
     }
 
     /// A store with nothing in it, its names in this kernel's label space.
@@ -1223,6 +1229,8 @@ impl AnimusKernel {
             decision_providers: BTreeMap::new(),
             reference: ReferenceProvider,
             programs: Programs::default(),
+            sensors: Default::default(),
+            wire: nexus::Wire::open(labels.clone()),
             decision_records: Vec::new(),
             goal_choices: Subjects::new(labels.clone()),
             intent_basis: Subjects::new(labels.clone()),
@@ -4115,12 +4123,13 @@ impl AnimusKernel {
     /// The observations the perception rules yield for one event, to the agents it may reach. Visibility bounds
     /// every sensor (V-005): only existing agents the event may reach. A public event reaches every agent that
     /// hears broadcasts, and no observer is built for it. `pid` is the source each observation is named under.
-    fn observations_of(&self, pid: &str, ev: &nexus::Event, who: &Embodied, now: Tick) -> Vec<Observation> {
+    fn observations_of(&self, pid: &str, ev: &nexus::Event, typed: &nexus::TypedEvent, who: &Embodied, now: Tick) -> Vec<Observation> {
         // Who may see it is asked only of an event some rule makes something of: most of what a world commits back are
         // the echoes of the actors' own beliefs, one for each belief put, and asking every actor about each of them
         // costs the square of how many there are.
-        let rules: Vec<&PerceptionRule> = self.rules_of(ev).collect();
-        if rules.is_empty() {
+        let mut rules = self.sensors.for_event(typed.event_type)
+            .filter(|sensor| sensor.matches(typed, &self.wire, &ev.payload)).peekable();
+        if rules.peek().is_none() {
             return Vec::new();
         }
         let public = ev.visibility == PUBLIC_POLICY;
@@ -4143,15 +4152,11 @@ impl AnimusKernel {
             // policy (`policies_of`), which is the case above.
             who.granted.iter().filter(|id| may_see(ev, id, &self.agents[*id])).cloned().collect()
         };
-        rules
-            .into_iter()
-            .flat_map(|rule| rule.observe_event(&ev.event_id, &ev.event_type, &subject_of(ev), &ev.payload, &visible, now, pid))
-            .collect()
-    }
-
-    /// The perception rules that make something of `ev`.
-    fn rules_of<'a>(&'a self, ev: &'a nexus::Event) -> impl Iterator<Item = &'a PerceptionRule> {
-        self.perception_rules.iter().filter(|rule| rule.applies(&ev.event_type, &ev.payload))
+        let subject = subject_of(ev);
+        rules.flat_map(|sensor| {
+            self.perception_rules[sensor.rule].observe_fields(&ev.event_id, &ev.event_type, &subject, &visible, now, pid,
+                |i,_| sensor.read(i,typed,&self.wire,&ev.payload))
+        }).collect()
     }
 
     /// Delivers one world event to every agent it may reach, through the perception rules (V-005), and writes
@@ -4161,7 +4166,9 @@ impl AnimusKernel {
     /// Who it may reach is NEXUS's rule, asked of each agent by its id and by its world entity (`may_see`): a
     /// public event reaches every agent that hears broadcasts, and any other reaches the agents it names.
     fn perceive_event(&mut self, pid: &str, ev: &nexus::Event, who: &Embodied, now: Tick) {
-        let observed = self.observations_of(pid, ev, who, now);
+        self.sync_sensors();
+        let typed = self.wire.event(ev);
+        let observed = self.observations_of(pid, ev, &typed, who, now);
         self.perceive_with(ev, who, observed);
     }
 
@@ -4189,7 +4196,7 @@ impl AnimusKernel {
     /// added under `agents` for the perception rules. Its payload, its parties and its visibility are its own.
     /// Only the perception rules read them there, so an event no rule makes anything of is seen as it is.
     fn nexus_view<'a>(&self, event: &'a nexus::Event, who: &Embodied) -> Cow<'a, nexus::Event> {
-        if self.rules_of(event).next().is_none() {
+        if !self.labels.find(&event.event_type).is_some_and(|ty| self.sensors.for_event(ty).next().is_some()) {
             return Cow::Borrowed(event);
         }
         let fields = who.by_world.get(&event.source).map(|actors| event.actor_fields(|entity| actors.get(entity).cloned())).unwrap_or_default();
@@ -4991,6 +4998,7 @@ impl AnimusKernel {
         // perceive them now (applying `nexus_view` on composition events, matching `perceive_deferred`) so their
         // facts are reconciled with the snapshot and cannot replay stale pre-gap values on a later tick, leaving
         // other providers' carried events untouched (V-017).
+        self.sync_sensors();
         let who = self.embodied();
         if !self.deferred_events.is_empty() {
             let mut kept = VecDeque::with_capacity(self.deferred_events.len());
@@ -5732,8 +5740,9 @@ impl AnimusKernel {
         // goals, who is due is read from the queue of due decisions (`ActorIndex`): the tick lists the actors whose
         // tick has come, not every actor.
         let mut due: Vec<_> = if self.goals.is_empty() {
-            // The index follows the table every tick, so the log of written rows never grows past a tick's writes.
-            self.follow_actors();
+            // Nobody is due. The index is kept only while events read it; either way the log of written rows never
+            // grows past a tick's writes.
+            self.keep_or_drop_index();
             Vec::new()
         } else {
             self.due_actors(now)
@@ -6511,7 +6520,14 @@ impl AnimusKernel {
             .or_else(|| self.collectives.contains_key(agent_id).then_some("collective"))
     }
 
+    fn sync_sensors(&mut self) {
+        if self.sensors.rules != self.perception_rules {
+            self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.wire);
+        }
+    }
+
     fn compile_profiles(&mut self) {
+        self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.wire);
         self.programs = self.labels.write(|space| {
             let mut compile = |id| {
                 let (goals, defs) = self.offered_by(id);
@@ -8692,10 +8708,10 @@ impl nexus::DecisionCollector for AnimusKernel {
             let source = world.describe().instance_id;
             while let Some(room) = self.carry_room(&source) {
                 let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
-                match world.read_events(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, room.min(256)) {
+                match world.read_typed(nexus::journal::WORLD, cursor, None, &nexus::EventFilter::any(), observer, room.min(256), &self.wire) {
                     Ok(page) => {
                         let more = self.cfg.catch_up && page.next_cursor > cursor && page.next_cursor < page.frontier.cursor;
-                        self.perceive_bounded(page.events, tick, None);
+                        self.perceive_page(&page.events, tick);
                         self.provider_cursors.insert("nexus".into(), page.next_cursor);
                         self.note_revision(&source, page.next_cursor, Some((page.frontier.cursor, page.frontier.revision.0)));
                         if more {
@@ -8802,23 +8818,29 @@ impl nexus::DecisionCollector for AnimusKernel {
     /// cursor are new: the rest were perceived already, and perceiving them again would write every episode
     /// twice. The cursor moves to the greatest sequence applied.
     fn observe_events(&mut self, events: &[Shared<nexus::Event>]) -> Result<()> {
-        if !self.providers.is_empty() {
-            return Ok(());
+        let wire = self.wire.clone();
+        let page: Vec<_> = events.iter().map(|e| Shared::new(wire.event(e))).collect();
+        self.observe_typed(&page, &wire)
+    }
+
+    fn observe_typed(&mut self, events: &[Shared<nexus::TypedEvent>], wire: &nexus::Wire) -> Result<()> {
+        if !self.providers.is_empty() || events.is_empty() { return Ok(()); }
+        if !self.wire.same_wire(wire) {
+            // Standalone collector passed to a composition without registration.
+            let text: Vec<_> = events.iter().map(|e| Shared::new(wire.text_event(e))).collect();
+            return self.observe_events(&text);
         }
         let cursor = self.provider_cursors.get("nexus").copied().unwrap_or(0);
-        // At the limit on carried events nothing more is taken: the cursor stays and the next collection reads them
-        // from the world's journal.
-        let source = events.first().map(|e| e.source.clone()).unwrap_or_default();
-        let Some(room) = (if events.iter().any(|e| e.sequence > cursor) { self.carry_room(&source) } else { Some(0) }) else { return Ok(()) };
-        let fresh: Vec<Shared<nexus::Event>> = events.iter().filter(|e| e.sequence > cursor).take(room).cloned().collect();
+        if events.iter().all(|e| e.sequence <= cursor) { return Ok(()); }
+        let source = self.labels.name(events[0].source);
+        let Some(room) = self.carry_room(&source) else { return Ok(()) };
+        let fresh: Vec<_> = events.iter().filter(|e| e.sequence > cursor).take(room).cloned().collect();
         if let Some(last) = fresh.iter().map(|e| e.sequence).max() {
             self.provider_cursors.insert("nexus".into(), last);
         }
-        self.perceive_bounded(fresh, self.tick, None);
+        self.perceive_page(&fresh, self.tick);
         Ok(())
     }
-
-
 
     /// Applies a terminal receipt for an intent the kernel took (`Provider::submit`) to that intent.
     fn apply_outcome(&mut self, receipt: &nexus::Receipt) -> Result<()> {
@@ -9093,18 +9115,41 @@ impl AnimusKernel {
 
     /// Perceives carried events in order by the rule of `perceive_bounded`; what still has no room is carried
     /// again. Nothing newer is perceived ahead of carried observations (`admit_deferred` fills the queue first).
-    fn perceive_deferred(&mut self, mut events: VecDeque<DeferredEvent>, now: Tick) {
+    fn perceive_deferred(&mut self, events: VecDeque<DeferredEvent>, now: Tick) {
+        self.consume_events(events, now, &[]);
+    }
+
+    fn perceive_page(&mut self, page: &[Shared<nexus::TypedEvent>], now: Tick) {
+        // The world-owned projection handlers and deferred checkpoint format
+        // still take the complete event. Sensors read the original slots.
+        let events = page.iter().map(|e| DeferredEvent {
+            source: None, event: Shared::new(self.wire.text_event(e))
+        }).collect();
+        self.consume_events(events, now, page);
+    }
+
+    fn consume_events(&mut self, mut events: VecDeque<DeferredEvent>, now: Tick, page: &[Shared<nexus::TypedEvent>]) {
         self.admit_deferred();
         if events.is_empty() {
             return;
         }
         let who = self.embodied();
         let depth = self.cfg.max_queue_depth.max(1);
+        self.sync_sensors();
+        let mut typed = page.iter();
         while let Some(d) = events.pop_front() {
+            let converted;
+            let message = match typed.next() {
+                Some(message) => &**message,
+                None => {
+                    converted = self.wire.event(&d.event);
+                    &converted
+                }
+            };
             let view = d.source.is_none().then(|| self.nexus_view(&d.event, &who));
             let ev = view.as_deref().unwrap_or(&d.event);
             let pid = d.source.as_deref().unwrap_or(&d.event.source);
-            let observed = self.observations_of(pid, ev, &who, now);
+            let observed = self.observations_of(pid, ev, message, &who, now);
             if !self.deferred_observations.is_empty() || (!self.observation_queue.is_empty() && self.observation_queue.len() + observed.len() > depth) {
                 self.deferred_events.push_back(d);
                 self.deferred_events.extend(events);
