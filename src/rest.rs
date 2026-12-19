@@ -361,62 +361,66 @@ pub(crate) struct ActorIndex {
     serial: u64,
     /// (due tick, actor's label).
     by_tick: std::collections::BTreeSet<(Tick, u32)>,
-    /// The tick each actor is filed under.
-    filed: nexus::KeyMap<nexus::Label, Tick>,
     who: std::sync::Arc<Embodied>,
-    /// What each actor is filed as in `who`.
-    named: nexus::KeyMap<nexus::Label, Named>,
+    /// What each actor is filed as: one lookup says whether a written row changed anything kept here.
+    filed: nexus::KeyMap<nexus::Label, Filed>,
+    /// Whether anything read the index since the tick last looked: an index nobody reads is not kept.
+    asked: bool,
 }
 
-/// What `Embodied` holds of one actor.
-struct Named {
+/// What the index holds of one actor.
+struct Filed {
+    /// The tick it is filed under in the queue, when it is active.
+    due: Option<Tick>,
     /// The id the actor's row is kept under.
     key: String,
-    entity: String,
-    world: Option<String>,
+    agent_id: String,
+    world_entity: Option<nexus::RecordRef>,
     granted: bool,
 }
 
-impl ActorIndex {
-    fn file_due(&mut self, who: nexus::Label, due: Option<Tick>) {
-        let was = self.filed.get(&who).copied();
-        if was == due {
-            return;
-        }
-        if let Some(was) = was {
-            self.by_tick.remove(&(was, who.raw()));
-            self.filed.remove(&who);
-        }
-        if let Some(due) = due {
-            self.by_tick.insert((due, who.raw()));
-            self.filed.insert(who, due);
-        }
+impl Filed {
+    fn entity(&self) -> String {
+        self.world_entity.as_ref().map(|r| format!("{}:{}", r.namespace, r.local_id)).unwrap_or_else(|| self.agent_id.clone())
     }
+}
 
-    /// Files the actor as its row stands now, or takes it out when it has none.
+impl ActorIndex {
+    /// Files the actor as its row stands now, or takes it out when it has none. A row written with nothing of what
+    /// is kept here changed (the usual write: a need, a goal, a step) costs the one lookup.
     fn file(&mut self, agents: &Subjects<AgentRecord>, at: nexus::Label) {
-        let row = agents.id_at(at).zip(agents.at(at));
-        self.file_due(at, row.filter(|(_, a)| a.lifecycle == AgentLifecycle::Active).map(|(_, a)| a.next_decision_tick));
-        let now = row.map(|(key, a)| Named { key: key.clone(), entity: a.entity_id(), world: a.world_entity.as_ref().map(|e| e.instance_id.clone()), granted: !a.observer_policies.is_empty() });
-        let was = self.named.remove(&at);
-        let same = |a: &Named, b: &Named| a.key == b.key && a.entity == b.entity && a.world == b.world && a.granted == b.granted;
-        if let (Some(was), Some(now)) = (&was, &now) {
-            // The id an entity answers to in a world is the record's own; it is read again below whatever else stands.
-            if same(was, now) && now.world.is_none() {
-                self.named.insert(at, Named { key: now.key.clone(), entity: now.entity.clone(), world: None, granted: now.granted });
+        let row = agents.at(at);
+        let due = row.filter(|a| a.lifecycle == AgentLifecycle::Active).map(|a| a.next_decision_tick);
+        if let (Some(was), Some(a)) = (self.filed.get_mut(&at), row) {
+            if was.granted != a.observer_policies.is_empty() && was.world_entity == a.world_entity && was.agent_id == a.agent_id {
+                if was.due != due {
+                    if let Some(tick) = was.due {
+                        self.by_tick.remove(&(tick, at.raw()));
+                    }
+                    if let Some(tick) = due {
+                        self.by_tick.insert((tick, at.raw()));
+                    }
+                    was.due = due;
+                }
                 return;
             }
         }
+        let was = self.filed.remove(&at);
+        let now = row.zip(agents.id_at(at)).map(|(a, key)| Filed { due, key: key.clone(), agent_id: a.agent_id.clone(), world_entity: a.world_entity.clone(), granted: !a.observer_policies.is_empty() });
         let who = std::sync::Arc::make_mut(&mut self.who);
         // The entities whose actor in a world may be another now.
         let mut touched: Vec<(String, String)> = Vec::new();
         if let Some(was) = &was {
-            if let Some(list) = who.by_entity.get_mut(&was.entity) {
+            if let Some(tick) = was.due {
+                self.by_tick.remove(&(tick, at.raw()));
+            }
+            let entity = was.entity();
+            if let Some(list) = who.by_entity.get_mut(&entity) {
                 if let Ok(i) = list.binary_search(&was.key) {
                     list.remove(i);
                 }
                 if list.is_empty() {
-                    who.by_entity.remove(&was.entity);
+                    who.by_entity.remove(&entity);
                 }
             }
             if was.granted {
@@ -424,12 +428,16 @@ impl ActorIndex {
                     who.granted.remove(i);
                 }
             }
-            if let Some(world) = &was.world {
-                touched.push((world.clone(), was.entity.clone()));
+            if let Some(world) = &was.world_entity {
+                touched.push((world.instance_id.clone(), entity));
             }
         }
         if let Some(now) = now {
-            let list = who.by_entity.entry(now.entity.clone()).or_default();
+            if let Some(tick) = now.due {
+                self.by_tick.insert((tick, at.raw()));
+            }
+            let entity = now.entity();
+            let list = who.by_entity.entry(entity.clone()).or_default();
             if let Err(i) = list.binary_search(&now.key) {
                 list.insert(i, now.key.clone());
             }
@@ -438,10 +446,10 @@ impl ActorIndex {
                     who.granted.insert(i, now.key.clone());
                 }
             }
-            if let Some(world) = &now.world {
-                touched.push((world.clone(), now.entity.clone()));
+            if let Some(world) = &now.world_entity {
+                touched.push((world.instance_id.clone(), entity));
             }
-            self.named.insert(at, now);
+            self.filed.insert(at, now);
         }
         for (world, entity) in touched {
             // The last actor, in id order, whose entity in that world this is.
@@ -477,11 +485,27 @@ impl AnimusKernel {
                 self.index.file(&self.agents, at);
             }
         } else {
-            written.sort_unstable();
-            written.dedup();
-            for at in written {
+            // A row named twice is filed twice; the second time costs the lookup.
+            for at in written.drain(..) {
                 self.index.file(&self.agents, at);
             }
+            self.agents.give_back_log(written);
+        }
+        self.index.asked = true;
+    }
+
+    /// Once a tick, when the tick itself read nothing of the index: it is kept up while something reads it (events
+    /// arriving), and let go when nothing has since the last tick, so a kernel with no goals and no events pays
+    /// nothing for it. It is made again from every row when it is next read.
+    pub(crate) fn keep_or_drop_index(&mut self) {
+        if std::mem::take(&mut self.index.asked) {
+            self.follow_actors();
+            self.index.asked = false;
+        } else if self.index.serial != 0 {
+            self.index = ActorIndex::default();
+            self.agents.take_written();
+        } else {
+            self.agents.take_written();
         }
     }
 

@@ -87,6 +87,16 @@ impl<T> Subjects<T> {
         self.written.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
+    /// Hands an emptied log back, so the next tick's writes need no new room.
+    pub fn give_back_log(&mut self, mut log: Vec<Label>) {
+        log.clear();
+        if let Some(written) = &mut self.written {
+            if written.is_empty() && written.capacity() < log.capacity() {
+                *written = log;
+            }
+        }
+    }
+
     pub fn labels(&self) -> &Labels {
         &self.labels
     }
@@ -186,7 +196,10 @@ impl<T> Subjects<T> {
                 written.clear();
                 self.serial = next_serial();
             }
-            written.push(label);
+            // One actor is usually written several times running: it is named once.
+            if written.last() != Some(&label) {
+                written.push(label);
+            }
         }
         let i = label.index();
         if self.runs.len() <= i / RUN {
