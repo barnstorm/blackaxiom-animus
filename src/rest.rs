@@ -13,9 +13,9 @@
 use crate::beliefs::{BeliefDecayRule, BeliefStore, Fading, InferenceRule};
 use crate::motivation::NeedRule;
 use crate::types::{AgentLifecycle, AgentRecord};
-use nexus::{SharedMap, Tick};
+use crate::subjects::Subjects;
+use nexus::Tick;
 use std::borrow::Cow;
-use std::ops::Bound;
 
 /// Whom the next visit covers, and what the stored needs of the others are true for (section 3.3 of the work
 /// package). The invariant: every actor in `agents` whose lifecycle is `Active` is in `awake`, or has an
@@ -23,9 +23,9 @@ use std::ops::Bound;
 #[derive(Clone, Debug)]
 pub(crate) struct Rest {
     /// The ids the next visit covers, in id order.
-    pub(crate) awake: SharedMap<String, ()>,
+    pub(crate) awake: Subjects<()>,
     /// For each active actor NOT in `awake`: the tick its stored needs are true for.
-    pub(crate) needs_as_of: SharedMap<String, Tick>,
+    pub(crate) needs_as_of: Subjects<Tick>,
     /// The last tick whose visit is finished.
     pub(crate) swept: Tick,
     /// During a visit: the id the walk has reached. None outside a visit.
@@ -41,11 +41,12 @@ pub(crate) struct Rest {
     pub(crate) decay: DecayTable,
 }
 
-impl Default for Rest {
-    fn default() -> Self {
+impl Rest {
+    /// Nobody awake and nobody at rest, the subjects named in `labels`.
+    pub(crate) fn new(labels: nexus::Labels) -> Self {
         Rest {
-            awake: SharedMap::new(),
-            needs_as_of: SharedMap::new(),
+            awake: Subjects::new(labels.clone()),
+            needs_as_of: Subjects::new(labels),
             swept: 0,
             walk_at: None,
             rules_seen: (Vec::new(), Vec::new(), Vec::new()),
@@ -215,15 +216,7 @@ impl AnimusKernel {
     pub(crate) fn visit(&mut self, now: Tick, beliefs_world: &Option<String>) {
         let mut done: Option<String> = None;
         loop {
-            let next = match &done {
-                None => self.rest.awake.iter().next().map(|(k, _)| k.clone()),
-                Some(at) => self
-                    .rest
-                    .awake
-                    .range((Bound::Excluded(at.clone()), Bound::Unbounded))
-                    .next()
-                    .map(|(k, _)| k.clone()),
-            };
+            let next = self.rest.awake.next_after(done.as_deref()).cloned();
             let Some(id) = next else { break };
             // Named before anything is done for it: a settle while the walk is here knows how far it came.
             self.rest.walk_at = Some(id.clone());
@@ -295,7 +288,7 @@ impl AnimusKernel {
     /// restored tick, the rules as they now stand. A snapshot holds settled needs (3.5 point 3), so nothing is
     /// lost.
     pub(crate) fn rebuild_rest(&mut self) {
-        let mut rest = Rest::default();
+        let mut rest = Rest::new(self.labels.clone());
         rest.swept = self.tick();
         rest.rules_seen = (self.need_rules.clone(), self.inference_rules.clone(), self.belief_decay.clone());
         rest.closed_form = closed_form_of(&self.need_rules);

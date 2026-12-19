@@ -12,6 +12,7 @@ use crate::decision::{DecisionProvider, DecisionRecord, DecisionStage, GoalResul
 use crate::journal::{EventLog, IntentJournal};
 use crate::fidelity::{AggregateCohort, AggregationPolicy, FidelityManager};
 use crate::modules::{KernelModule, KernelModuleLoader};
+use crate::subjects::Subjects;
 use crate::motivation::{held_goal, predicate_met, select_goal, select_goal_by_score, suffix_entry_preconditions, ActivePlan, AgentActionDef, ArchetypeProfile, GoalDef, NeedRule, RetryPolicy, UtilityBreakdown};
 use crate::types::{
     ActionIntent, ActionOutcome, AgentLifecycle, AgentRecord, ClockAuthority, DeploymentMode,
@@ -645,11 +646,11 @@ struct CycleState {
     tick: Tick,
     provider_cursors: BTreeMap<String, u64>,
     failed_providers: BTreeSet<String>,
-    agents: SharedMap<String, AgentRecord>,
-    beliefs: SharedMap<String, BeliefStore>,
-    plans: SharedMap<String, ActivePlan>,
-    plan_input_revisions: SharedMap<String, InputRevision>,
-    goal_choices: SharedMap<String, Vec<UtilityBreakdown>>,
+    agents: Subjects<AgentRecord>,
+    beliefs: Subjects<BeliefStore>,
+    plans: Subjects<ActivePlan>,
+    plan_input_revisions: Subjects<InputRevision>,
+    goal_choices: Subjects<Vec<UtilityBreakdown>>,
     intent_basis: SharedMap<String, Value>,
     intent_basis_order: VecDeque<String>,
     intent_steps: SharedMap<String, String>,
@@ -904,10 +905,10 @@ pub struct AnimusKernel {
     failed_providers: BTreeSet<String>,
     executors: BTreeSet<String>,
     modules: Vec<Box<dyn KernelModule>>,
-    pub agents: SharedMap<String, AgentRecord>,
+    pub agents: Subjects<AgentRecord>,
     /// Retired agent IDs kept as tombstones so IDs are never reused (spec 7.2).
     retired_ids: BTreeSet<String>,
-    pub beliefs: SharedMap<String, BeliefStore>,
+    pub beliefs: Subjects<BeliefStore>,
     /// The label space every store of this kernel names things in: the one the composition shares, or the kernel's own.
     pub(crate) labels: nexus::Labels,
     /// Which predicates hold free text.
@@ -918,9 +919,9 @@ pub struct AnimusKernel {
     /// rest the tick its stored needs are true for. Built again from the records at a restore; never saved,
     /// hashed or exported.
     pub(crate) rest: crate::rest::Rest,
-    pub plans: SharedMap<String, ActivePlan>,
+    pub plans: Subjects<ActivePlan>,
     /// Input revision (SHA-256 of `PlanRequest`) carried by each agent's active plan (spec §10.2, tw 406).
-    plan_input_revisions: SharedMap<String, InputRevision>,
+    plan_input_revisions: Subjects<InputRevision>,
     pub need_rules: Vec<NeedRule>,
     pub goals: Vec<GoalDef>,
     pub actions: Vec<AgentActionDef>,
@@ -952,7 +953,7 @@ pub struct AnimusKernel {
     decision_records: Vec<DecisionRecord>,
     /// Latest goal evaluation per agent, every candidate with its utility terms (spec 19, A12). Saved in the snapshot
     /// (`/goal_choices`) because a later intent's explanation cites it, and left out of the state hash ([`UNHASHED`]).
-    pub goal_choices: SharedMap<String, Vec<UtilityBreakdown>>,
+    pub goal_choices: Subjects<Vec<UtilityBreakdown>>,
     /// Why each recent intent was issued: its goal with the utility terms, and every belief its target and
     /// preconditions rested on, cited with evidence (spec 19). Bounded by `MAX_INTENT_BASIS`; saved in the snapshot
     /// (`/intent_basis`) and left out of the state hash ([`UNHASHED`]).
@@ -1115,15 +1116,16 @@ impl AnimusKernel {
     /// into the new space. Done at load, before play.
     pub fn share_labels(&mut self, labels: nexus::Labels, text: &[&str]) {
         let types = std::sync::Arc::new(crate::beliefs::FactTypes { text: labels.write(|space| text.iter().map(|p| space.intern(p)).collect()) });
-        let ids: Vec<String> = self.beliefs.iter().map(|(id, _)| id.clone()).collect();
-        for id in ids {
-            let moved = BeliefStore::from_value_in(&self.beliefs[&id].to_value(), labels.clone(), types.clone());
-            self.beliefs.insert(id, moved);
-        }
+        self.beliefs = Subjects::from_pairs(labels.clone(), self.beliefs.iter().map(|(id, bs)| (id.clone(), BeliefStore::from_value_in(&bs.to_value(), labels.clone(), types.clone()))));
+        self.agents = Subjects::from_pairs(labels.clone(), self.agents.iter().map(|(id, a)| (id.clone(), a.clone())));
+        self.plans = Subjects::from_pairs(labels.clone(), self.plans.iter().map(|(id, p)| (id.clone(), p.clone())));
+        self.plan_input_revisions = Subjects::from_pairs(labels.clone(), self.plan_input_revisions.iter().map(|(id, r)| (id.clone(), r.clone())));
+        self.goal_choices = Subjects::from_pairs(labels.clone(), self.goal_choices.iter().map(|(id, c)| (id.clone(), c.clone())));
         self.no_beliefs = BeliefStore::in_space(labels.clone(), types.clone(), 1);
         self.labels = labels;
         self.fact_types = types;
-        // What was compiled names the old space.
+        // What was compiled names the old space, and so does who is awake.
+        self.rebuild_rest();
         self.rest.rules_seen = Default::default();
     }
 
@@ -1156,15 +1158,15 @@ impl AnimusKernel {
             failed_providers: BTreeSet::new(),
             executors: BTreeSet::new(),
             modules: Vec::new(),
-            agents: SharedMap::new(),
+            agents: Subjects::new(labels.clone()),
             retired_ids: BTreeSet::new(),
-            beliefs: SharedMap::new(),
+            beliefs: Subjects::new(labels.clone()),
             labels: labels.clone(),
             fact_types: fact_types.clone(),
-            no_beliefs: BeliefStore::in_space(labels, fact_types, 1),
-            rest: Default::default(),
-            plans: SharedMap::new(),
-            plan_input_revisions: SharedMap::new(),
+            no_beliefs: BeliefStore::in_space(labels.clone(), fact_types, 1),
+            rest: crate::rest::Rest::new(labels.clone()),
+            plans: Subjects::new(labels.clone()),
+            plan_input_revisions: Subjects::new(labels.clone()),
             need_rules: Vec::new(),
             goals: Vec::new(),
             actions: Vec::new(),
@@ -1177,7 +1179,7 @@ impl AnimusKernel {
             decision_providers: BTreeMap::new(),
             reference: ReferenceProvider,
             decision_records: Vec::new(),
-            goal_choices: SharedMap::new(),
+            goal_choices: Subjects::new(labels.clone()),
             intent_basis: SharedMap::new(),
             intent_basis_order: VecDeque::new(),
             intent_steps: SharedMap::new(),
@@ -4115,7 +4117,7 @@ impl AnimusKernel {
 
     fn embodied(&self) -> Embodied {
         let mut who = Embodied::default();
-        for (id, agent) in &self.agents {
+        for (id, agent) in self.agents.iter() {
             let named = agent.entity_id();
             if let Some(entity) = &agent.world_entity {
                 who.by_world.entry(entity.instance_id.clone()).or_default().insert(named.clone(), agent.agent_id.clone());
@@ -5004,8 +5006,9 @@ impl AnimusKernel {
             if fact.predicate == world::PLACE_ATTR {
                 if let Some(place) = fact.value.as_str().filter(|s| !s.is_empty()) {
                     self.wake_all();
-                    for a in self.agents.values_mut().filter(|a| a.entity_id() == fact.subject) {
-                        a.location = Some(place.to_string());
+                    let moved: Vec<nexus::Label> = self.agents.present().iter().copied().filter(|who| self.agents.at(*who).is_some_and(|a| a.entity_id() == fact.subject)).collect();
+                    for who in moved {
+                        self.agents.at_mut(who).expect("present").location = Some(place.to_string());
                     }
                 }
             }
@@ -7317,7 +7320,7 @@ impl AnimusKernel {
         let mut oldest_due_decision_tick = None;
         let mut missed_decision_windows = 0;
         if self.state == InstanceState::Running {
-            for (id, agent) in &self.agents {
+            for (id, agent) in self.agents.iter() {
                 if self.decision_due(id, self.tick) {
                     let due = agent.next_decision_tick;
                     oldest_due_decision_tick = Some(oldest_due_decision_tick.map_or(due, |old: Tick| old.min(due)));
@@ -7513,11 +7516,11 @@ fn migrate_snapshot(mut body: Value, ver: i64) -> Result<Value> {
 /// refused with the kernel as it was.
 struct Restored {
     tick: Tick,
-    agents: SharedMap<String, AgentRecord>,
+    agents: Subjects<AgentRecord>,
     /// The retired agents of the snapshot, and only they: the tombstones of the state being replaced go with it.
     retired_ids: BTreeSet<String>,
-    beliefs: SharedMap<String, BeliefStore>,
-    plans: SharedMap<String, ActivePlan>,
+    beliefs: Subjects<BeliefStore>,
+    plans: Subjects<ActivePlan>,
     activities: BTreeMap<String, ActivityInstance>,
     routines: BTreeMap<String, RoutineDef>,
     /// The leases as the snapshot writes them; `None` when it writes none (a snapshot from before they were saved).
@@ -7546,7 +7549,7 @@ struct Restored {
     handed_over: BTreeSet<String>,
     journal_closed: SharedMap<String, (Tick, String)>,
     provisional_tx: BTreeMap<String, Tick>,
-    plan_input_revisions: SharedMap<String, InputRevision>,
+    plan_input_revisions: Subjects<InputRevision>,
     failure_cooldowns: SharedMap<(String, String), Tick>,
     action_retry_counts: SharedMap<(String, String), u32>,
     goal_retry_state: SharedMap<(String, String), (u32, Tick)>,
@@ -7577,7 +7580,7 @@ struct Restored {
     belief_receipts: (SharedMap<String, nexus::Receipt>, VecDeque<String>),
     goal_receipts: (SharedMap<String, nexus::Receipt>, VecDeque<String>),
     /// What each actor's last goal evaluation weighed.
-    goal_choices: SharedMap<String, Vec<UtilityBreakdown>>,
+    goal_choices: Subjects<Vec<UtilityBreakdown>>,
 }
 
 impl Restored {
@@ -7591,7 +7594,7 @@ impl Restored {
             .filter_map(|c| Some((c.get("intent")?.as_str()?.to_string(), (c.get("tick")?.as_int()?, c.get("outcome")?.as_str()?.to_string()))))
             .collect();
         let provisional_tx = body.get("provisional_tx").and_then(Value::as_map).map(|m| m.iter().filter_map(|(k, v)| v.as_int().map(|t| (k.into(), t))).collect()).unwrap_or_default();
-        let mut plan_input_revisions = SharedMap::new();
+        let mut plan_input_revisions = Subjects::new(labels.clone());
         if let Some(pir) = body.get("plan_input_revisions") {
             let map = pir.as_map().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "plan_input_revisions must be a map"))?;
             for (agent, rev_v) in map {
@@ -7712,7 +7715,7 @@ impl Restored {
         // Schema 2: the authority map and the profile overrides, kept beside the hashed state.
         let authority_map: BTreeMap<String, String> = body.get("authority_map").and_then(Value::as_map).map(|m| m.iter().filter_map(|(s, o)| o.as_str().map(|o| (s.into(), o.to_string()))).collect()).unwrap_or_default();
         let profile_overrides = body.get("profile_overrides").and_then(Value::as_map).map(|m| m.iter().filter_map(|(a, p)| p.as_str().map(|p| (a.into(), p.to_string()))).collect());
-        let mut agents = SharedMap::new();
+        let mut agents = Subjects::new(labels.clone());
         let mut retired_ids = BTreeSet::new();
         if let Some(agents_map) = st.get("agents").and_then(Value::as_map) {
             for (id, av) in agents_map {
@@ -7756,16 +7759,16 @@ impl Restored {
                 agents.insert(id.to_string(), a);
             }
         }
-        let beliefs: SharedMap<String, BeliefStore> = st
+        let beliefs: Subjects<BeliefStore> = st
             .get("beliefs")
             .and_then(Value::as_map)
-            .map(|m| m.iter().map(|(id, bv)| (id.into(), BeliefStore::from_value_in(bv, labels.clone(), types.clone()))).collect())
-            .unwrap_or_default();
-        let plans: SharedMap<String, ActivePlan> = st
+            .map(|m| Subjects::from_pairs(labels.clone(), m.iter().map(|(id, bv)| (id.to_string(), BeliefStore::from_value_in(bv, labels.clone(), types.clone())))))
+            .unwrap_or_else(|| Subjects::new(labels.clone()));
+        let plans: Subjects<ActivePlan> = st
             .get("plans")
             .and_then(Value::as_map)
-            .map(|m| m.iter().filter_map(|(id, pv)| Some((id.into(), ActivePlan::from_value(pv)?))).collect())
-            .unwrap_or_default();
+            .map(|m| Subjects::from_pairs(labels.clone(), m.iter().filter_map(|(id, pv)| Some((id.to_string(), ActivePlan::from_value(pv)?)))))
+            .unwrap_or_else(|| Subjects::new(labels.clone()));
         let activities: BTreeMap<String, ActivityInstance> = st
             .get("activities")
             .and_then(Value::as_map)
@@ -7927,7 +7930,7 @@ impl Restored {
         let puts = body.get("put_receipts");
         let belief_receipts = receipts_from(puts.and_then(|p| p.get("beliefs")))?;
         let goal_receipts = receipts_from(puts.and_then(|p| p.get("goals")))?;
-        let mut goal_choices = SharedMap::new();
+        let mut goal_choices = Subjects::new(labels.clone());
         for (agent, choices) in body.get("goal_choices").and_then(Value::as_map).into_iter().flatten() {
             let list = choices.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{agent}'s goal choices are a list")))?;
             goal_choices.insert(agent.to_string(), list.iter().map(UtilityBreakdown::from_value).collect::<Result<Vec<_>>>()?);
