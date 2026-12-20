@@ -13,7 +13,7 @@ use nexus::{Cell, ErrorCode, Label, LabelSpace, NexusError, Result, Tick, Value}
 use std::collections::BTreeMap;
 
 /// How long the key of an applied lesson is kept when the rule does not say.
-pub const DEFAULT_KEEP_EVIDENCE: Tick = 1000;
+pub const DEFAULT_KEEP_EVIDENCE: Tick = 100;
 /// Stands for what the lesson is about, in a `given` fact: `{subject}.ringing`.
 pub const LESSON_SUBJECT: &str = "{subject}";
 

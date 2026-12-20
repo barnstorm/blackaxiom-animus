@@ -90,7 +90,7 @@ the evidence each time. Without any, nothing is learned.
 "learning_rules": [
   {"id": "learning:lost", "event_type": "match.finished", "recipients": {"payload": "loser"},
    "subject": {"payload": "winner"}, "predicate": {"value": "wary"}, "value": {"value": true},
-   "rate": 250, "min": 0, "max": 1000, "initial": 0, "keep_evidence_ticks": 1000},
+   "rate": 250, "min": 0, "max": 1000, "initial": 0, "keep_evidence_ticks": 100},
   {"id": "learning:bell", "event_type": "dog.fed", "subject": {"payload": "near"},
    "predicate": {"value": "means_food"}, "value": {"value": true}, "rate": 300,
    "given": {"{subject}.ringing": true}, "otherwise": 0}
@@ -104,8 +104,9 @@ the evidence each time. Without any, nothing is learned.
 - `given` makes it associative (Hebbian): the event is evidence only while the actor believes those facts. `{subject}` is what
   the estimate is about. When they do not hold, the estimate moves toward `otherwise`, or stays as it is without one. How
   long a belief lasts (`expires_after`) is how close together two things must happen.
-- An actor learns only from events it may see. One event teaches an actor once by one rule; its key is kept
-  `keep_evidence_ticks`, then dropped. Keys and estimates are in the checkpoint.
+- An actor learns only from events it may see. One event teaches an actor once by one rule; that is remembered
+  for `keep_evidence_ticks`, as one record for everyone the event taught, then dropped. Records and estimates are in the
+  checkpoint.
 - The belief's evidence names the rule, the event, and the step (`from`, `toward`).
 - A learned estimate fades by `belief_decay` like any belief. Once forgotten, the next lesson starts from `initial`.
 - A relationship the world owns is not learned here: ask the world to change it.

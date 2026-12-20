@@ -5696,8 +5696,7 @@ impl AnimusKernel {
         let from = held(obs.key()).and_then(|row| row.value.as_int()).unwrap_or(lesson.initial);
         let estimate = lesson.arithmetic.step(from, toward).ok()?;
         if let Some(event) = obs.evidence.get("event").and_then(Value::as_str) {
-            let actor = self.labels.name(obs.recipient);
-            if !self.adaptation.apply_once(&lesson.arithmetic.rule_id, &actor, event, now.saturating_add(lesson.keep)) {
+            if !self.adaptation.teach(&lesson.arithmetic.rule_id, event, obs.recipient, now.saturating_add(lesson.keep)) {
                 return None;
             }
         }
@@ -7420,6 +7419,15 @@ impl AnimusKernel {
                     ]),
                 );
             }
+            if !self.adaptation.taught.is_empty() {
+                let record = |event: &String, rule: &String, taught: &crate::agency::Taught| {
+                    // By name: two kernels may have numbered the same actors differently.
+                    let mut actors: Vec<_> = taught.actors.iter().map(|who| self.labels.name(*who)).collect();
+                    actors.sort_unstable();
+                    Value::map([("event", event.as_str().into()), ("rule", rule.as_str().into()), ("until", taught.until.into()), ("actors", Value::List(actors.iter().map(|a| Value::from(&**a)).collect()))])
+                };
+                m.insert("taught".into(), Value::List(self.adaptation.taught.iter().flat_map(|(event, rules)| rules.iter().map(move |(rule, t)| (event, rule, t))).map(|(e, r, t)| record(e, r, t)).collect()));
+            }
             if !self.adaptation.estimates.is_empty() || !self.adaptation.applied_keys.is_empty() {
                 m.insert(
                     "adaptation".into(),
@@ -7428,11 +7436,6 @@ impl AnimusKernel {
                         ("applied_keys", Value::List(self.adaptation.applied_keys.iter().map(|k| k.as_str().into()).collect())),
                     ]),
                 );
-                if !self.adaptation.key_expiry.is_empty() {
-                    if let Some(Value::Map(ad)) = m.get_mut("adaptation") {
-                        ad.insert("key_expiry".into(), Value::List(self.adaptation.key_expiry.iter().map(|(t, keys)| Value::map([("tick", (*t).into()), ("keys", Value::List(keys.iter().map(|k| k.as_str().into()).collect()))])).collect()));
-                    }
-                }
             }
         }
         v
@@ -8003,7 +8006,7 @@ struct Restored {
     /// The temporal constraints, per goal and per agent and goal (AN-06).
     temporal: (BTreeMap<String, crate::motivation::TemporalConstraint>, BTreeMap<(String, String), crate::motivation::TemporalConstraint>),
     /// The adaptation estimates and applied keys (A8); the rules are content and stay the kernel's own.
-    adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>, BTreeMap<Tick, Vec<String>>),
+    adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>, Vec<(String, String, Tick, Vec<String>)>),
     /// The authority map (spec 17): scope -> owner.
     authority_map: BTreeMap<String, String>,
     /// `None` when the snapshot writes no overrides: the content's own stand (A6.1).
@@ -8329,16 +8332,16 @@ impl Restored {
         );
         let mut estimates: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut applied_keys: BTreeSet<String> = BTreeSet::new();
-        let mut key_expiry: BTreeMap<Tick, Vec<String>> = BTreeMap::new();
+        let mut taught: Vec<(String, String, Tick, Vec<String>)> = Vec::new();
+        for t in st.get("taught").and_then(Value::as_list).unwrap_or(&[]) {
+            let until = t.get("until").and_then(Value::as_int).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "taught has no until"))?;
+            let actors = t.get("actors").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
+            taught.push((req_str(t, "event")?, req_str(t, "rule")?, until, actors));
+        }
         if let Some(ad) = st.get("adaptation") {
             for e in ad.get("estimates").and_then(Value::as_list).unwrap_or(&[]) {
                 if let (Some(s), Some(f), Some(v)) = (e.get("subject").and_then(Value::as_str), e.get("field").and_then(Value::as_str), e.get("estimate").and_then(Value::as_int)) {
                     estimates.insert((s.to_string(), f.to_string()), v);
-                }
-            }
-            for e in ad.get("key_expiry").and_then(Value::as_list).unwrap_or(&[]) {
-                if let Some(t) = e.get("tick").and_then(Value::as_int) {
-                    key_expiry.insert(t, e.get("keys").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(|k| k.as_str().map(str::to_string)).collect());
                 }
             }
             applied_keys = ad.get("applied_keys").and_then(Value::as_list).map(|l| l.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -8437,7 +8440,7 @@ impl Restored {
             negotiations,
             reservations,
             temporal,
-            adaptation: (estimates, applied_keys, key_expiry),
+            adaptation: (estimates, applied_keys, taught),
             authority_map,
             profile_overrides,
             intents,
@@ -8590,7 +8593,12 @@ impl Restored {
         (k.goal_temporal_constraints, k.agent_goal_temporal_constraints) = temporal;
         k.adaptation.estimates = adaptation.0;
         k.adaptation.applied_keys = adaptation.1;
-        k.adaptation.key_expiry = adaptation.2;
+        k.adaptation.taught.clear();
+        for (event, rule, until, actors) in adaptation.2 {
+            let mut actors: Vec<_> = actors.iter().map(|a| k.labels.intern(a)).collect();
+            actors.sort_unstable();
+            k.adaptation.remember(&event, &rule, crate::agency::Taught { until, actors });
+        }
         k.authority_map = authority_map;
         if let Some(overrides) = profile_overrides {
             k.profile_overrides = overrides;

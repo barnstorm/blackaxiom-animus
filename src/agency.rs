@@ -1,7 +1,7 @@
 //! ANIMUS Addendum 01: Persistent activities, routines, collective agency, assignments,
 //! deterministic behavioral adaptation, and fidelity calibration fixtures (A4, A5, A8, A10).
 
-use nexus::{ErrorCode, NexusError, Result, Tick, Value};
+use nexus::{ErrorCode, Label, NexusError, Result, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 // ============================================================================
@@ -688,6 +688,14 @@ impl AdaptationRule {
     }
 }
 
+/// Whom one event has taught by one rule, and until when that is remembered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Taught {
+    pub until: Tick,
+    /// In the order of their labels, each once.
+    pub actors: Vec<Label>,
+}
+
 /// Deterministic, bounded, idempotent behavioral adaptation engine (A8, AN-V032).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdaptationEngine {
@@ -696,26 +704,42 @@ pub struct AdaptationEngine {
     pub estimates: BTreeMap<(String, String), i64>,
     /// Applied idempotency keys `(rule_id, subject_id, source_id)` so each evidence applies once.
     pub applied_keys: BTreeSet<String>,
-    /// When each key of an authored rule is dropped (A8: "retention policy"). A key applied by a host is kept.
-    pub key_expiry: BTreeMap<Tick, Vec<String>>,
+    /// What authored rules have taught: by event, then by rule. One entry serves every actor the event taught, since
+    /// one event may teach them all.
+    pub taught: BTreeMap<String, BTreeMap<String, Taught>>,
+    /// The events to forget, by the tick each is due. Made from `taught` on a restore.
+    due: BTreeMap<Tick, Vec<(String, String)>>,
 }
 
 impl AdaptationEngine {
-    /// Records that this evidence has taught this subject by this rule, until `until`; false when it already has.
-    pub fn apply_once(&mut self, rule_id: &str, subject_id: &str, source_id: &str, until: Tick) -> bool {
-        let key = format!("{rule_id}:{subject_id}:{source_id}");
-        let new = self.applied_keys.insert(key.clone());
-        if new {
-            self.key_expiry.entry(until).or_default().push(key);
+    /// Records that this event has taught this actor by this rule; false when it already has. The record is kept until
+    /// `until` (A8: "retention policy"), counted from the first actor it taught.
+    pub fn teach(&mut self, rule_id: &str, event_id: &str, actor: Label, until: Tick) -> bool {
+        if let Some(taught) = self.taught.get_mut(event_id).and_then(|rules| rules.get_mut(rule_id)) {
+            let Err(at) = taught.actors.binary_search(&actor) else { return false };
+            taught.actors.insert(at, actor);
+            return true;
         }
-        new
+        self.remember(event_id, rule_id, Taught { until, actors: vec![actor] });
+        true
     }
 
-    /// Drops the keys whose rule no longer keeps them.
+    /// Puts a record in, with the tick it is due to be forgotten. The actors are in order.
+    pub(crate) fn remember(&mut self, event_id: &str, rule_id: &str, taught: Taught) {
+        self.due.entry(taught.until).or_default().push((event_id.to_string(), rule_id.to_string()));
+        self.taught.entry(event_id.to_string()).or_default().insert(rule_id.to_string(), taught);
+    }
+
+    /// Forgets the events whose rule no longer keeps them.
     pub fn prune(&mut self, now: Tick) {
-        while let Some(entry) = self.key_expiry.first_entry().filter(|e| *e.key() <= now) {
-            for key in entry.remove() {
-                self.applied_keys.remove(&key);
+        while let Some(entry) = self.due.first_entry().filter(|e| *e.key() <= now) {
+            for (event, rule) in entry.remove() {
+                if let Some(rules) = self.taught.get_mut(&event) {
+                    rules.remove(&rule);
+                    if rules.is_empty() {
+                        self.taught.remove(&event);
+                    }
+                }
             }
         }
     }

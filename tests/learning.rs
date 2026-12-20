@@ -132,16 +132,35 @@ fn lessons_of_one_tick_add_up_and_one_event_teaches_once() {
     }
 }
 
+/// Everyone one event teaches shares one record of it.
+#[test]
+fn an_event_that_teaches_many_is_remembered_once() {
+    let p = package(vec![trust()]);
+    let (world, mut k) = start(&p);
+    for _ in 0..2 {
+        world.repeat("world:ev:1", "t:delivered", "c:1", r#"{"came": true, "to": ["agent:b", "agent:a"]}"#, PUBLIC_POLICY);
+    }
+    k.step(1, 100).unwrap();
+    assert_eq!((held(&k, "agent:a", "c:1", "trust"), held(&k, "agent:b", "c:1", "trust")), (Some(700), Some(700)));
+    let record = &k.adaptation.taught["world:ev:1"]["learning:trust"];
+    assert_eq!((k.adaptation.taught.len(), record.actors.len()), (1, 2));
+    let mut r = p.instantiate().unwrap();
+    r.restore_snapshot(&k.export_snapshot()).unwrap();
+    assert_eq!(r.adaptation.taught["world:ev:1"]["learning:trust"].actors.len(), 2);
+    r.step(102, 200).unwrap();
+    assert!(r.adaptation.taught.is_empty(), "a restored record is forgotten on time too");
+}
+
 #[test]
 fn evidence_is_remembered_as_long_as_the_rule_says() {
     let (world, mut k) = start(&package(vec![LearningRule { keep_evidence_ticks: 3, ..trust() }]));
     world.publish("t:delivered", "c:1", r#"{"came": true, "to": ["agent:a"]}"#, PUBLIC_POLICY);
     k.step(1, 100).unwrap();
-    assert_eq!(k.adaptation.applied_keys.len(), 1);
+    assert_eq!(k.adaptation.taught.len(), 1);
     k.step(3, 100).unwrap();
-    assert_eq!(k.adaptation.applied_keys.len(), 1);
+    assert_eq!(k.adaptation.taught.len(), 1);
     k.step(4, 100).unwrap();
-    assert!(k.adaptation.applied_keys.is_empty() && k.adaptation.key_expiry.is_empty());
+    assert!(k.adaptation.taught.is_empty());
     assert_eq!(held(&k, "agent:a", "c:1", "trust"), Some(700), "what it learned stays");
 }
 
@@ -155,7 +174,7 @@ fn a_restored_actor_goes_on_from_what_it_learned_and_from_which_events() {
     let mut r = p.instantiate().unwrap();
     r.restore_snapshot(&snap).unwrap();
     r.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
-    assert_eq!(r.adaptation.key_expiry, k.adaptation.key_expiry);
+    assert_eq!(r.state_hash(), k.state_hash());
     world.repeat("world:ev:1", "t:delivered", "c:1", r#"{"came": true, "to": ["agent:a"]}"#, PUBLIC_POLICY);
     world.publish("t:delivered", "c:1", r#"{"came": false, "to": ["agent:a"]}"#, PUBLIC_POLICY);
     for k in [&mut k, &mut r] {
