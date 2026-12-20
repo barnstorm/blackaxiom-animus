@@ -669,6 +669,25 @@ pub struct AdaptationRule {
     pub learning_rate: i64,
 }
 
+impl AdaptationRule {
+    /// The reference formula: `old` moved toward `observed_value` by the rate, within the bounds. Whole numbers, and
+    /// what is left of a division is dropped.
+    pub fn step(&self, old: i64, observed_value: i64) -> Result<i64> {
+        let rate = self.learning_rate.clamp(0, 1000);
+        let diff = observed_value
+            .checked_sub(old)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation delta arithmetic overflow"))?;
+        let scaled = diff
+            .checked_mul(rate)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation rate arithmetic overflow"))?;
+        let delta = scaled / 1000;
+        Ok(old
+            .checked_add(delta)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation estimate arithmetic overflow"))?
+            .clamp(self.min_value, self.max_value))
+    }
+}
+
 /// Deterministic, bounded, idempotent behavioral adaptation engine (A8, AN-V032).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdaptationEngine {
@@ -677,9 +696,30 @@ pub struct AdaptationEngine {
     pub estimates: BTreeMap<(String, String), i64>,
     /// Applied idempotency keys `(rule_id, subject_id, source_id)` so each evidence applies once.
     pub applied_keys: BTreeSet<String>,
+    /// When each key of an authored rule is dropped (A8: "retention policy"). A key applied by a host is kept.
+    pub key_expiry: BTreeMap<Tick, Vec<String>>,
 }
 
 impl AdaptationEngine {
+    /// Records that this evidence has taught this subject by this rule, until `until`; false when it already has.
+    pub fn apply_once(&mut self, rule_id: &str, subject_id: &str, source_id: &str, until: Tick) -> bool {
+        let key = format!("{rule_id}:{subject_id}:{source_id}");
+        let new = self.applied_keys.insert(key.clone());
+        if new {
+            self.key_expiry.entry(until).or_default().push(key);
+        }
+        new
+    }
+
+    /// Drops the keys whose rule no longer keeps them.
+    pub fn prune(&mut self, now: Tick) {
+        while let Some(entry) = self.key_expiry.first_entry().filter(|e| *e.key() <= now) {
+            for key in entry.remove() {
+                self.applied_keys.remove(&key);
+            }
+        }
+    }
+
     pub fn register_rule(&mut self, rule: AdaptationRule) {
         self.rules.insert(rule.rule_id.clone(), rule);
     }
@@ -718,18 +758,7 @@ impl AdaptationEngine {
                 .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation bounds arithmetic overflow"))?
                 / 2,
         };
-        let rate = rule.learning_rate.clamp(0, 1000);
-        let diff = observed_value
-            .checked_sub(old)
-            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation delta arithmetic overflow"))?;
-        let scaled = diff
-            .checked_mul(rate)
-            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation rate arithmetic overflow"))?;
-        let delta = scaled / 1000;
-        let updated = old
-            .checked_add(delta)
-            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "adaptation estimate arithmetic overflow"))?
-            .clamp(rule.min_value, rule.max_value);
+        let updated = rule.step(old, observed_value)?;
         self.applied_keys.insert(key);
         self.estimates.insert(ek, updated);
         Ok(Some(updated))

@@ -68,7 +68,7 @@ impl Scored {
 pub(crate) fn cite_keys(goal: &GoalDef) -> Vec<&str> {
     let mut keys: Vec<&str> = goal.eligibility.keys().map(|k| k.as_str()).collect();
     keys.extend(goal.terms.iter().filter_map(|t| match &t.input {
-        UtilityInput::Belief(k) => Some(k.as_str()),
+        UtilityInput::Belief(k) => Some(crate::motivation::through(k).map_or(k.as_str(), |(named_by, _)| named_by)),
         _ => None,
     }));
     keys.sort_unstable();

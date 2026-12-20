@@ -127,8 +127,15 @@ pub enum UtilityInput {
     /// The agent's declared preference.
     Preference(String),
     /// A believed integer value, as `subject.predicate`. An unknown or non-integer belief contributes nothing and
-    /// is reported as unknown.
+    /// is reported as unknown. `{agent.across}.wary` reads it of whoever another belief names ([`through`]).
     Belief(String),
+}
+
+/// `{agent.across}.wary`: the belief that names somebody (`agent.across`), and the predicate read of whoever it names.
+/// None for a belief named outright.
+pub fn through(key: &str) -> Option<(&str, &str)> {
+    let (named_by, predicate) = key.strip_prefix('{')?.split_once("}.")?;
+    (named_by.contains('.') && !predicate.is_empty()).then_some((named_by, predicate))
 }
 
 /// One weighted utility term: `contribution = weight * input / 1000`.
@@ -151,6 +158,12 @@ impl UtilityInput {
         match self {
             UtilityInput::Need(n) => Some(agent.needs.get(n).copied().unwrap_or(0)),
             UtilityInput::Preference(n) => Some(agent.preferences.get(n).copied().unwrap_or(0)),
+            UtilityInput::Belief(k) if through(k).is_some() => {
+                let (named_by, predicate) = through(k)?;
+                let (subject, of) = named_by.rsplit_once('.')?;
+                let named = beliefs.get(subject, of);
+                beliefs.key_of(named.as_str()?, predicate).and_then(|key| beliefs.row(key)).and_then(|row| row.value.as_int())
+            }
             UtilityInput::Belief(k) => {
                 let (subject, predicate) = k.rsplit_once('.')?;
                 beliefs.key_of(subject, predicate).and_then(|key| beliefs.row(key)).and_then(|row| row.value.as_int())
@@ -259,7 +272,7 @@ impl GoalDef {
         }
         let mut keys: Vec<&str> = self.eligibility.keys().map(|k| k.as_str()).collect();
         keys.extend(self.terms.iter().filter_map(|t| match &t.input {
-            UtilityInput::Belief(k) => Some(k.as_str()),
+            UtilityInput::Belief(k) => Some(through(k).map_or(k.as_str(), |(named_by, _)| named_by)),
             _ => None,
         }));
         keys.sort_unstable();
@@ -288,7 +301,7 @@ impl GoalDef {
         let raw = terms.iter().filter_map(|(_, c)| *c).fold(0i64, |a, c| a.saturating_add(c));
         let mut keys: Vec<&str> = self.eligibility.keys().map(|k| k.as_str()).collect();
         keys.extend(self.terms.iter().filter_map(|t| match &t.input {
-            UtilityInput::Belief(k) => Some(k.as_str()),
+            UtilityInput::Belief(k) => Some(through(k).map_or(k.as_str(), |(named_by, _)| named_by)),
             _ => None,
         }));
         keys.sort_unstable();

@@ -527,6 +527,13 @@ impl AgentPackage {
                 }),
                 &at,
             );
+            for t in &g.terms {
+                if let crate::motivation::UtilityInput::Belief(key) = &t.input {
+                    if let Some((_, predicate)) = crate::motivation::through(key).and_then(|(named_by, _)| split_fact(named_by)) {
+                        uses.name(SymbolKind::Predicate, predicate, &at);
+                    }
+                }
+            }
         }
         for a in &self.actions {
             let at = format!("actions/{}", a.id);
@@ -576,6 +583,12 @@ impl AgentPackage {
             if let PerceptionSource::Literal(Value::Str(predicate)) = &r.predicate {
                 uses.name(SymbolKind::Predicate, predicate, &at);
             }
+        }
+        for r in &self.learning_rules {
+            let at = format!("learning_rules/{}", r.sensor.id);
+            uses.name(SymbolKind::Event, &r.sensor.event_type, &at);
+            uses.name(SymbolKind::Predicate, r.predicate(), &at);
+            uses.fact(r.given.keys(), &at);
         }
         for action in self.action_failure_cooldowns.keys() {
             uses.name(SymbolKind::Action, action, &format!("action_failure_cooldowns/{action}"));

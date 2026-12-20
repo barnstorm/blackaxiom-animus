@@ -821,6 +821,7 @@ pub const STATE_INVENTORY: &[(&str, &str)] = &[
     ("inference_rules", "content"),
     ("belief_decay", "content"),
     ("perception_rules", "content"),
+    ("learning_rules", "content"),
     ("profiles", "content"),
     ("profile_overrides", "snapshot:/profile_overrides"),
     ("decision_profiles", "content"),
@@ -968,6 +969,8 @@ pub struct AnimusKernel {
     /// Sensor rules that turn provider events into observations (spec 8). Starts with the reference graph
     /// world's `open` sensor and its place sensors; a host replaces or extends the list for its own world.
     pub perception_rules: Vec<PerceptionRule>,
+    /// Events that move an estimate an actor holds (addendum A8).
+    pub learning_rules: Vec<crate::learning::LearningRule>,
     /// Archetype profiles: which goals and actions each kind of agent uses (spec A6.1). An agent whose archetype
     /// has no profile uses every registered goal and action.
     pub profiles: BTreeMap<String, ArchetypeProfile>,
@@ -1187,7 +1190,7 @@ impl AnimusKernel {
             self.share_labels(wire.labels().clone(), &text);
         }
         self.wire = wire.clone();
-        self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, wire);
+        self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.learning_rules, &self.fact_types, wire);
     }
 
     /// What each goal the actor was offered scored at its last decision, in the order they were offered: each term
@@ -1241,6 +1244,7 @@ impl AnimusKernel {
             inference_rules: Vec::new(),
             belief_decay: Vec::new(),
             perception_rules: std::iter::once(PerceptionRule::reference_open()).chain(crate::world_provider::location_perception()).collect(),
+            learning_rules: Vec::new(),
             profiles: BTreeMap::new(),
             profile_overrides: BTreeMap::new(),
             decision_profiles: BTreeMap::new(),
@@ -4252,7 +4256,7 @@ impl AnimusKernel {
         let subject = subject_of(ev);
         let mut observed = Vec::new();
         for sensor in rules {
-            let seen = self.perception_rules[sensor.rule].see(&ev.event_id, &ev.event_type, &subject, || visible().clone(), named, now, |i, _| sensor.read(i, typed, &self.wire, &ev.payload));
+            let seen = self.sensors.rules[sensor.rule].see(&ev.event_id, &ev.event_type, &subject, || visible().clone(), named, now, |i, _| sensor.read(i, typed, &self.wire, &ev.payload));
             let Some(seen) = seen else { continue };
             // What is learned is named once, whoever learns it.
             let (subject, predicate, source, value) = self.fact_named(&seen.subject, &seen.predicate, pid, &seen.value);
@@ -5677,10 +5681,38 @@ impl AnimusKernel {
             && (row.placed || !put)
     }
 
+    /// The learning rule this observation is evidence for, if it is.
+    fn lesson_of(&self, obs: &Obs) -> Option<Shared<crate::learning::Lesson>> {
+        let rule = obs.evidence.get("rule").and_then(Value::as_str)?;
+        self.sensors.lessons.get(&self.labels.find(rule)?).cloned()
+    }
+
+    /// What the actor estimates after this evidence (addendum A8), as an observation of its estimate; none when the
+    /// evidence teaches nothing: it is no number, the facts the rule asks for are not believed, or it has taught this
+    /// actor before. The estimate it starts from is the belief it holds now, so lessons of one tick add up in order.
+    fn learn(&mut self, lesson: &crate::learning::Lesson, obs: &Obs, now: Tick) -> Option<Obs> {
+        let held = |key: crate::beliefs::FactKey| self.beliefs.at(obs.recipient).and_then(|bs| bs.row(key)).filter(|row| row.expiry_tick.map_or(true, |t| t > now));
+        let toward = lesson.toward(&obs.value, obs.subject, |key, value| held(key).is_some_and(|row| row.value == *value))?;
+        let from = held(obs.key()).and_then(|row| row.value.as_int()).unwrap_or(lesson.initial);
+        let estimate = lesson.arithmetic.step(from, toward).ok()?;
+        if let Some(event) = obs.evidence.get("event").and_then(Value::as_str) {
+            let actor = self.labels.name(obs.recipient);
+            if !self.adaptation.apply_once(&lesson.arithmetic.rule_id, &actor, event, now.saturating_add(lesson.keep)) {
+                return None;
+            }
+        }
+        let mut evidence = obs.evidence.as_map().cloned().unwrap_or_default();
+        evidence.insert("from".into(), from.into());
+        evidence.insert("toward".into(), toward.into());
+        Some(Obs { value: nexus::Cell::Int(estimate), evidence: Value::Map(evidence.into()), ..obs.clone() })
+    }
+
     fn deliver_queued(&mut self, now: Tick) {
         let beliefs_world = self.beliefs_world();
         self.sync_sensors();
         let some_ignore = !self.sensors.ignored.is_empty();
+        let some_learn = !self.sensors.lessons.is_empty();
+        self.adaptation.prune(now);
         loop {
             // Carried observations go back into the queue as it empties, behind what was already there; then the
             // host's lane (spec 13: a fair queue).
@@ -5698,6 +5730,14 @@ impl AnimusKernel {
             if some_ignore && self.is_ignored_repeat(&obs, beliefs_world.is_some()) {
                 continue;
             }
+            // Evidence of a learning rule becomes what the actor now estimates, or nothing.
+            let obs = match some_learn.then(|| self.lesson_of(&obs)).flatten() {
+                None => obs,
+                Some(lesson) => match self.learn(&lesson, &obs, now) {
+                    Some(estimate) => Shared::new(estimate),
+                    None => continue,
+                },
+            };
             let recipient = obs.recipient;
             let mut formed_or_confirmed = false;
             if !self.beliefs.has(recipient) {
@@ -6853,13 +6893,13 @@ impl AnimusKernel {
     }
 
     fn sync_sensors(&mut self) {
-        if !self.sensors.ready || self.sensors.rules != self.perception_rules {
-            self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.wire);
+        if !self.sensors.current(&self.perception_rules, &self.learning_rules) {
+            self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.learning_rules, &self.fact_types, &self.wire);
         }
     }
 
     fn compile_profiles(&mut self) {
-        self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.wire);
+        self.sensors = crate::sensors::Sensors::compile(&self.perception_rules, &self.learning_rules, &self.fact_types, &self.wire);
         self.programs = self.labels.write(|space| {
             let mut compile = |id| {
                 let (goals, defs) = self.offered_by(id);
@@ -7388,6 +7428,11 @@ impl AnimusKernel {
                         ("applied_keys", Value::List(self.adaptation.applied_keys.iter().map(|k| k.as_str().into()).collect())),
                     ]),
                 );
+                if !self.adaptation.key_expiry.is_empty() {
+                    if let Some(Value::Map(ad)) = m.get_mut("adaptation") {
+                        ad.insert("key_expiry".into(), Value::List(self.adaptation.key_expiry.iter().map(|(t, keys)| Value::map([("tick", (*t).into()), ("keys", Value::List(keys.iter().map(|k| k.as_str().into()).collect()))])).collect()));
+                    }
+                }
             }
         }
         v
@@ -7958,7 +8003,7 @@ struct Restored {
     /// The temporal constraints, per goal and per agent and goal (AN-06).
     temporal: (BTreeMap<String, crate::motivation::TemporalConstraint>, BTreeMap<(String, String), crate::motivation::TemporalConstraint>),
     /// The adaptation estimates and applied keys (A8); the rules are content and stay the kernel's own.
-    adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>),
+    adaptation: (BTreeMap<(String, String), i64>, BTreeSet<String>, BTreeMap<Tick, Vec<String>>),
     /// The authority map (spec 17): scope -> owner.
     authority_map: BTreeMap<String, String>,
     /// `None` when the snapshot writes no overrides: the content's own stand (A6.1).
@@ -8284,10 +8329,16 @@ impl Restored {
         );
         let mut estimates: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut applied_keys: BTreeSet<String> = BTreeSet::new();
+        let mut key_expiry: BTreeMap<Tick, Vec<String>> = BTreeMap::new();
         if let Some(ad) = st.get("adaptation") {
             for e in ad.get("estimates").and_then(Value::as_list).unwrap_or(&[]) {
                 if let (Some(s), Some(f), Some(v)) = (e.get("subject").and_then(Value::as_str), e.get("field").and_then(Value::as_str), e.get("estimate").and_then(Value::as_int)) {
                     estimates.insert((s.to_string(), f.to_string()), v);
+                }
+            }
+            for e in ad.get("key_expiry").and_then(Value::as_list).unwrap_or(&[]) {
+                if let Some(t) = e.get("tick").and_then(Value::as_int) {
+                    key_expiry.insert(t, e.get("keys").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(|k| k.as_str().map(str::to_string)).collect());
                 }
             }
             applied_keys = ad.get("applied_keys").and_then(Value::as_list).map(|l| l.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -8386,7 +8437,7 @@ impl Restored {
             negotiations,
             reservations,
             temporal,
-            adaptation: (estimates, applied_keys),
+            adaptation: (estimates, applied_keys, key_expiry),
             authority_map,
             profile_overrides,
             intents,
@@ -8539,6 +8590,7 @@ impl Restored {
         (k.goal_temporal_constraints, k.agent_goal_temporal_constraints) = temporal;
         k.adaptation.estimates = adaptation.0;
         k.adaptation.applied_keys = adaptation.1;
+        k.adaptation.key_expiry = adaptation.2;
         k.authority_map = authority_map;
         if let Some(overrides) = profile_overrides {
             k.profile_overrides = overrides;

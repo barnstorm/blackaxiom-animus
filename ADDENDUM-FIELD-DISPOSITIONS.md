@@ -124,16 +124,16 @@ Evidence shorthand (paths are relative to this repository):
 | A5.3 | Stable allocation | Built (Assignment, `tests/life.rs`); existing ranking logic is not extended (D4(a)). |
 | A5.3 | Custom assignment provider | Recipient answer can be replaced (Assignment); no custom allocation stage wired in. D5 supplies the host-message shape; no engine link (D1/rule 1), owner approval pending for omission. |
 | A5.3 | Upward outcome report / downward assignment | Built (Assignment, failure-response test above). |
-| A8 | Adaptation stage | No autonomous adaptation call in the tick. Host relationships/choices work (Memory); reference arithmetic frozen (D4(a)/D5). |
-| A8 | Rule ID and output field | Stored in the reference `AdaptationRule` API (`tests/addendum_01.rs::an_v030_v031_v032_collectives_delegation_safety_and_adaptation`); not an authored runtime stage. |
-| A8 | Rule inputs | Host supplies source ID and observed value to the reference API; no authored input list or live stage, D4(a)/D5. |
-| A8 | Owner | No adaptation-rule owner field. World relationship authority is enforced through a separate update path (Memory); no duplicate store (rule 2). Owner approval pending for remaining private estimate schema. |
-| A8 | Update formula | Reference formula exists and is frozen (D4(a)); no new formula language (rule 3/D5). |
-| A8 | Bounds | Built in frozen reference API (adaptation test above), not evaluated as an authored stage. |
-| A8 | Rate | Same as bounds. |
-| A8 | Retention policy | Not built for reference adaptation evidence keys; owner approval pending; no kernel retention-policy language (D5). |
-| A8 | Provenance | Built for committed relationship evidence (Memory) and reference adaptation keys (Snapshot); no additional authored rule provenance field, owner approval pending. |
-| A8 | Idempotency key (rule, subject, source) | Built in frozen reference API and persisted (adaptation test above, Snapshot); no live adaptation stage claimed. |
+| A8 | Adaptation stage | Built (2026-12-19): an authored learning rule is applied as its evidence is delivered (`src/learning.rs`, `AnimusKernel::learn`; `tests/learning.rs`). Optional: without rules nothing adapts. |
+| A8 | Rule ID and output field | Built: `learning_rules[].id`, and the sensor's `subject` and `predicate`. The output is the actor's own belief. |
+| A8 | Rule inputs | Built: one event type, `value` as the evidence, and the facts in `given`. |
+| A8 | Owner | Built: each recipient owns its own estimate, held as its belief and put to the world where the world owns beliefs. World relationship authority is enforced through a separate update path (Memory); no duplicate store (rule 2). |
+| A8 | Update formula | Built: the reference formula, `AdaptationRule::step`, shared by the host-called engine and the authored rules. There is no formula language. |
+| A8 | Bounds | Built: `min`, `max`; a rule that could never move its estimate is refused. |
+| A8 | Rate | Built: `rate`, 1 to 1000 per thousand of the distance. |
+| A8 | Retention policy | Built: `keep_evidence_ticks` (`evidence_is_remembered_as_long_as_the_rule_says`). Keys a host applies through `AdaptationEngine::adapt` are kept. |
+| A8 | Provenance | Built: the belief's evidence carries the rule, the event, `from`, `toward` and the declared `evidence_fields`. Also for committed relationship evidence (Memory). |
+| A8 | Idempotency key (rule, subject, source) | Built and persisted, for authored rules (the actor is the subject, the event the source) and for the host-called engine (Snapshot). |
 | A8 | Relationship assessment | Built as authorized decision input (Memory); no autonomous formula extension (D4(a)/D5). |
 | A8 | Relationship write authority | Built: request to the world, projection from its commit (Memory). |
 | A8 | Skills | Not built as a separately registered persistent schema; owner approval pending for a shared/world-backed representation. No new authoritative local store (rule 2). |

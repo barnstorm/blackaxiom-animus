@@ -94,6 +94,19 @@ enum TermInput {
     Preference(String),
     /// None for a belief no actor can hold (its key has no subject).
     Belief(Option<FactKey>),
+    /// The predicate of whoever this belief names.
+    Through(FactKey, Label),
+}
+
+/// The number an actor believes of whoever `named_by` names.
+fn named_row(beliefs: &BeliefStore, named_by: FactKey, predicate: Label) -> Option<i64> {
+    let who = match &beliefs.row(named_by)?.value {
+        nexus::Cell::Label(who) => *who,
+        // Named in a fact declared as free text.
+        nexus::Cell::Data(text) => beliefs.labels().find(text.as_str()?)?,
+        _ => return None,
+    };
+    beliefs.row(FactKey::new(who, predicate))?.value.as_int()
 }
 
 /// A goal as the kernel evaluates it.
@@ -135,6 +148,10 @@ impl CompiledGoal {
                     let input = match &t.input {
                         UtilityInput::Need(n) => TermInput::Need(n.clone()),
                         UtilityInput::Preference(n) => TermInput::Preference(n.clone()),
+                        UtilityInput::Belief(k) if crate::motivation::through(k).is_some() => {
+                            let (named_by, predicate) = crate::motivation::through(k).expect("checked");
+                            TermInput::Through(fact_key(named_by, space), space.intern(predicate))
+                        }
                         UtilityInput::Belief(k) => TermInput::Belief(k.contains('.').then(|| fact_key(k, space))),
                     };
                     (input, t.weight)
@@ -160,6 +177,7 @@ impl CompiledGoal {
                 TermInput::Need(n) => Some(agent.needs.get(n).copied().unwrap_or(0)),
                 TermInput::Preference(n) => Some(agent.preferences.get(n).copied().unwrap_or(0)),
                 TermInput::Belief(key) => key.and_then(|key| beliefs.row(key)).and_then(|row| row.value.as_int()),
+                TermInput::Through(named_by, predicate) => named_row(beliefs, *named_by, *predicate),
             };
             let contribution = read.map(|v| weight.saturating_mul(v) / 1000);
             if let Some(c) = contribution {
@@ -201,6 +219,7 @@ impl CompiledGoal {
                 TermInput::Need(n) => Some(agent.needs.get(n).copied().unwrap_or(0)),
                 TermInput::Preference(n) => Some(agent.preferences.get(n).copied().unwrap_or(0)),
                 TermInput::Belief(key) => key.and_then(|key| beliefs.row(key)).and_then(|row| row.value.as_int()),
+                TermInput::Through(named_by, predicate) => named_row(beliefs, *named_by, *predicate),
             };
             if let Some(v) = read {
                 raw = raw.saturating_add(weight.saturating_mul(v) / 1000);
@@ -956,7 +975,7 @@ impl Program {
                 tests.columns = tests.facts.iter().map(|(key,_)| slot(*key)).collect();
             }
             for (term,_) in &g.terms {
-                if let TermInput::Belief(Some(key)) = term { slot(*key); }
+                if let TermInput::Belief(Some(key)) | TermInput::Through(key, _) = term { slot(*key); }
             }
         }
         for action in &actions {
@@ -971,5 +990,28 @@ impl Program {
             }
         }
         Self { goals: goals.into(), defs: defs.into(), actions: actions.into(), conditions: conditions.into(), layout }
+    }
+}
+
+#[cfg(test)]
+mod through_tests {
+    use super::*;
+
+    /// A fact that names somebody names them whether it is declared as a reference or as free text.
+    #[test]
+    fn a_weight_reads_whoever_is_named_in_either_form() {
+        for text in [false, true] {
+            let labels = nexus::Labels::default();
+            let across = labels.intern("across");
+            let types = std::sync::Arc::new(FactTypes { text: text.then_some(across).into_iter().collect() });
+            let mut held = BeliefStore::in_space(labels.clone(), types.clone(), 8);
+            for (subject, predicate, value) in [("agent", "across", nexus::Value::from("c:1")), ("c:1", "trust", 700.into()), ("c:2", "trust", 10.into())] {
+                held.observe(crate::beliefs::Observation { recipient: "agent:a".into(), subject: subject.into(), predicate: predicate.into(), value, tick: 1, source: "t".into(), confidence: 1000, expiry_tick: None, evidence: nexus::Value::Null });
+            }
+            let def = GoalDef::from_value(&nexus::json::parse(r#"{"id": "g", "desired_state": {"agent.done": true}, "terms": [{"input": {"belief": "{agent.across}.trust"}, "weight": 1000}]}"#).unwrap()).unwrap();
+            let goal = labels.write(|space| CompiledGoal::compile(&def, None, &types, space));
+            let actor = AgentRecord::new("agent:a", "t:any");
+            assert_eq!((goal.utility(&actor, &held), def.breakdown(&actor, &held).utility), (700, 700), "text: {text}");
+        }
     }
 }

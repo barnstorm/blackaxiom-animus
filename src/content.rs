@@ -396,6 +396,8 @@ pub struct AgentPackage {
     pub profile_overrides: BTreeMap<String, String>,
     /// Sensor rules added to the kernel's defaults (spec 8); written only when present.
     pub perception_rules: Vec<PerceptionRule>,
+    /// Events that move an estimate an actor holds (addendum A8); written only when present.
+    pub learning_rules: Vec<crate::learning::LearningRule>,
     /// Per-action failure cooldowns, overriding `failure_cooldown_ticks` (action id -> ticks; 0 retries at once).
     pub action_failure_cooldowns: BTreeMap<String, i64>,
     /// Separate goal completion predicates (goal id -> predicate map, spec §9.2, tw 408); written on `goals[]`.
@@ -439,6 +441,7 @@ impl AgentPackage {
             profiles: Vec::new(),
             profile_overrides: BTreeMap::new(),
             perception_rules: Vec::new(),
+            learning_rules: Vec::new(),
             action_failure_cooldowns: BTreeMap::new(),
             goal_completion_predicates: BTreeMap::new(),
             goal_retry_policies: BTreeMap::new(),
@@ -526,6 +529,9 @@ impl AgentPackage {
             }
             if !self.perception_rules.is_empty() {
                 m.insert("perception_rules".into(), Value::List(self.perception_rules.iter().map(perception_to_value).collect()));
+            }
+            if !self.learning_rules.is_empty() {
+                m.insert("learning_rules".into(), Value::List(self.learning_rules.iter().map(crate::learning::LearningRule::to_value).collect()));
             }
             if !self.belief_decay.is_empty() {
                 m.insert("belief_decay".into(), Value::List(self.belief_decay.iter().map(BeliefDecayRule::to_value).collect()));
@@ -660,6 +666,7 @@ impl AgentPackage {
             agents: entries(section("agents"), "agents", AgentSpec::from_value)?,
             profiles: entries(section("profiles"), "profiles", |p| Ok(ArchetypeProfile { id: req_str(p, "id")?, goals: strings(p, "goals"), actions: strings(p, "actions") }))?,
             perception_rules: entries(section("perception_rules"), "perception_rules", perception_from_value)?,
+            learning_rules: entries(section("learning_rules"), "learning_rules", crate::learning::LearningRule::from_value)?,
             belief_decay: entries(section("belief_decay"), "belief_decay", BeliefDecayRule::from_value)?,
             fidelity: match v.get("fidelity") {
                 None | Some(Value::Null) => None,
@@ -864,6 +871,18 @@ impl AgentPackage {
                 issue(false, format!("{path}/assigns"), format!("no goal or action reads the belief {:?}, so an assigned member does nothing about it", c.assigns));
             }
         }
+        for r in &self.learning_rules {
+            let path = format!("learning_rules/{}", r.sensor.id);
+            for (key, message) in r.faults() {
+                issue(true, format!("{path}/{key}"), message);
+            }
+            if self.learning_rules.iter().filter(|o| o.sensor.id == r.sensor.id).count() + self.perception_rules.iter().filter(|o| o.id == r.sensor.id).count() > 1 {
+                issue(true, path.clone(), format!("{} is also the id of another learning or perception rule", r.sensor.id));
+            }
+            if let Some(o) = self.learning_rules.iter().find(|o| o.predicate() == r.predicate() && (o.min, o.max, o.initial) != (r.min, r.max, r.initial)) {
+                issue(false, format!("{path}/min"), format!("{} gives {:?} other bounds or another start, so what the estimate means depends on which came last", o.sensor.id, r.predicate()));
+            }
+        }
         for r in &self.belief_decay {
             let path = format!("belief_decay/{}", r.id);
             if !(0..=1000).contains(&r.per_tick) || !(0..=1000).contains(&r.forget_at) {
@@ -1016,6 +1035,7 @@ impl AgentPackage {
         kernel.actions = self.actions.clone();
         kernel.inference_rules = self.inference_rules.clone();
         kernel.belief_decay = self.belief_decay.clone();
+        kernel.learning_rules = self.learning_rules.clone();
         kernel.fidelity_policy = self.fidelity.clone();
         kernel.collective_defs = self.collectives.clone();
         kernel.profiles = self.profiles.iter().map(|p| (p.id.clone(), p.clone())).collect();

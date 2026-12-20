@@ -1,5 +1,6 @@
 //! Event hooks and compiled sensor operands (spec 8, A9).
-use crate::beliefs::{PerceptionRecipients, PerceptionRule, PerceptionSource};
+use crate::beliefs::{FactTypes, PerceptionRecipients, PerceptionRule, PerceptionSource};
+use crate::learning::{LearningRule, Lesson};
 use nexus::{Cell, HookKey, KeyMap, Label, TypedEvent, Value, Wire};
 
 struct Path {
@@ -58,7 +59,11 @@ pub(crate) struct Sensors {
     pub belief_batch: Option<(Label, Label, Label)>,
     /// The projection each event type is read by, for those that have one.
     projected: KeyMap<Label, Projection>,
+    /// Every rule read: the perception rules, then the sensors of the learning rules.
     pub rules: Vec<PerceptionRule>,
+    learned: Vec<LearningRule>,
+    /// What each learning rule does with its evidence, by the rule's id.
+    pub lessons: KeyMap<Label, nexus::Shared<Lesson>>,
     code: Vec<Sensor>,
     by_type: KeyMap<HookKey, Vec<usize>>,
     any: Vec<usize>,
@@ -68,9 +73,18 @@ pub(crate) struct Sensors {
 }
 
 impl Sensors {
-    pub fn compile(rules: &[PerceptionRule], wire: &Wire) -> Self {
+    /// Whether this was compiled from these rules.
+    pub fn current(&self, perception: &[PerceptionRule], learning: &[LearningRule]) -> bool {
+        self.ready && self.learned == learning && self.rules.len() == perception.len() + learning.len() && self.rules[..perception.len()] == *perception
+    }
+
+    pub fn compile(perception: &[PerceptionRule], learning: &[LearningRule], types: &FactTypes, wire: &Wire) -> Self {
+        let rules: Vec<PerceptionRule> = perception.iter().chain(learning.iter().map(|l| &l.sensor)).cloned().collect();
+        let lessons = wire.labels().write(|space| learning.iter().map(|l| (space.intern(&l.sensor.id), nexus::Shared::new(Lesson::compile(l, types, space)))).collect());
         let mut sensors = Self {
-            rules: rules.to_vec(),
+            rules: rules.clone(),
+            learned: learning.to_vec(),
+            lessons,
             ready: true,
             ..Self::default()
         };
