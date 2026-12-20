@@ -184,6 +184,50 @@ fn a_restored_actor_goes_on_from_what_it_learned_and_from_which_events() {
     assert_eq!(r.state_hash(), k.state_hash());
 }
 
+/// The observed estimate and the event's duplicate key have independent lifetimes.
+#[test]
+fn a_private_estimate_fades_across_restore_without_relearning_old_evidence() {
+    let mut p = package(vec![trust()]);
+    p.belief_decay.push(animus::beliefs::BeliefDecayRule::from_value(&v(
+        r#"{"id":"fade:trust","predicate":"trust","per_tick":400,"forget_at":200,"interval_ticks":3}"#,
+    )).unwrap());
+    let (world, mut live) = start(&p);
+    live.cfg.host_writes_state_directly = false;
+    let delivered = r#"{"came":true,"to":["agent:a"]}"#;
+    world.publish("t:delivered", "c:1", delivered, PUBLIC_POLICY);
+    live.step(4, 100).unwrap();
+    assert_eq!(live.beliefs["agent:a"].confidence("c:1", "trust"), 600);
+    live.step(5, 100).unwrap();
+
+    let mut restored = p.instantiate().unwrap();
+    restored.cfg.host_writes_state_directly = false;
+    restored.restore_snapshot(&live.export_snapshot()).unwrap();
+    restored.register_nexus_provider(Box::new(world.clone()), Observer::unrestricted("animus")).unwrap();
+    let mut check = |tick, value, confidence| {
+        for k in [&mut live, &mut restored] {
+            k.step(tick, 100).unwrap();
+            assert_eq!(held(k, "agent:a", "c:1", "trust"), value, "tick {tick}");
+            assert_eq!(k.beliefs["agent:a"].confidence("c:1", "trust"), confidence, "tick {tick}");
+            assert_eq!(held(k, "agent:b", "c:1", "trust"), None, "tick {tick}");
+        }
+        assert_eq!(restored.state_hash(), live.state_hash(), "tick {tick}");
+    };
+    let retry = || world.repeat("world:ev:1", "t:delivered", "c:1", delivered, PUBLIC_POLICY);
+    retry();
+    world.publish("t:delivered", "c:1", r#"{"came":false,"to":["agent:a","agent:b"]}"#, "policy:secret");
+    check(6, Some(700), 600);
+    check(7, None, 0);
+    retry();
+    check(8, None, 0);
+    // Fresh evidence starts from 400. A reminder then restarts the interval at tick 10.
+    world.publish("t:delivered", "c:1", r#"{"came":false,"to":["agent:a"]}"#, PUBLIC_POLICY);
+    check(9, Some(200), 1000);
+    world.publish("t:delivered", "c:1", delivered, PUBLIC_POLICY);
+    check(10, Some(600), 1000);
+    check(12, Some(600), 1000);
+    check(13, Some(600), 600);
+}
+
 /// Things that happen together become linked, and come apart when they happen apart (Hebbian). How close together
 /// counts is how long the first is believed.
 #[test]
