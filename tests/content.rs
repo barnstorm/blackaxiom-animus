@@ -129,6 +129,7 @@ fn beliefs_fade_by_content_rule_and_a_forgotten_fact_invalidates_the_plan() {
         archetype: archetype.map(str::to_string),
         per_tick,
         forget_at,
+        interval_ticks: 1,
     };
     // Everything fades slowly; what the market holds is forgotten fast; where the forest is never fades.
     pkg.belief_decay = vec![rule("slow", "*", None, 10, 0), rule("stock", "has_food", None, 300, 200), rule("route", "open", None, 0, 0)];

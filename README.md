@@ -67,7 +67,8 @@ until they expire, as before.
 ```json
 "belief_decay": [
   {"id": "sightings", "predicate": "last_seen_at", "per_tick": 50, "forget_at": 200},
-  {"id": "grudges",   "predicate": "wronged_by",   "per_tick": 0},
+  {"id": "grudges",   "predicate": "wronged_by",   "per_tick": 1, "interval_ticks": 30, "forget_at": 300},
+  {"id": "home",      "predicate": "lives_at",     "per_tick": 0},
   {"id": "guards",    "predicate": "*", "archetype": "guard", "per_tick": 5}
 ]
 ```
@@ -76,6 +77,12 @@ until they expire, as before.
 - At or below `forget_at` it is forgotten, and a plan that depended on it is invalidated.
 - The most specific rule applies: archetype and predicate, then predicate, then archetype, then `*`.
 - `per_tick: 0` exempts a predicate from a wider rule.
+- `interval_ticks` (1 unless given) makes it lose `per_tick` once in every so many ticks, counted from when the
+  belief was last confirmed. The grudge above lasts 21,000 ticks.
+- An actor rests until the next tick that fades or expires a belief of its own, when that is at least four ticks off.
+  So slow fading costs little: 10,000 actors with one fading belief each took 16 ms a tick at `interval_ticks: 1` and
+  1.6 ms at 30 (release build, beliefs begun on different ticks). Beliefs begun on one tick also fade on one tick:
+  10,000 such steps together took 47 ms.
 - Inferred beliefs do not fade; they stand on their premises.
 
 A snapshot now also restores each agent's capabilities, memberships, observer policies, preferences, lifecycle (a

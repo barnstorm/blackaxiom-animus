@@ -869,6 +869,9 @@ impl AgentPackage {
             if !(0..=1000).contains(&r.per_tick) || !(0..=1000).contains(&r.forget_at) {
                 issue(true, path.clone(), "per_tick and forget_at must be between 0 and 1000".into());
             }
+            if r.interval_ticks < 1 {
+                issue(true, path.clone(), "interval_ticks must be at least 1".into());
+            }
             if let Some(a) = &r.archetype {
                 if !self.agents.is_empty() && !self.agents.iter().any(|x| &x.archetype == a) {
                     issue(false, path.clone(), format!("no agent has the archetype {a:?}, so this rule never applies"));

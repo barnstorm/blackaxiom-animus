@@ -314,8 +314,11 @@ pub struct BeliefDecayRule {
     pub predicate: String,
     /// Only agents of this archetype, if given.
     pub archetype: Option<String>,
-    /// Confidence lost each tick (0..=1000).
+    /// Confidence lost each tick (0..=1000), or once in every `interval_ticks` when that is more than one.
     pub per_tick: i64,
+    /// How many ticks apart the losses are, counted from when the belief was last confirmed. 1 unless given: a loss
+    /// every tick. More makes a belief that lasts longer than 1000 ticks, and lets its holder rest in between.
+    pub interval_ticks: Tick,
     /// The belief is forgotten once its confidence is at or below this (0..=1000).
     pub forget_at: i64,
 }
@@ -360,25 +363,63 @@ impl BeliefDecayRule {
         if let (Some(a), Value::Map(m)) = (&self.archetype, &mut v) {
             m.insert("archetype".into(), a.as_str().into());
         }
+        // Written only when it says something, so a package from before it keeps its hash.
+        if let (true, Value::Map(m)) = (self.interval_ticks != 1, &mut v) {
+            m.insert("interval_ticks".into(), self.interval_ticks.into());
+        }
         v
     }
 
     pub fn from_value(v: &Value) -> nexus::Result<Self> {
+        let interval_ticks = match v.get("interval_ticks") {
+            None | Some(Value::Null) => 1,
+            Some(_) => nexus::message::req_int(v, "interval_ticks")?,
+        };
         Ok(BeliefDecayRule {
             id: nexus::message::req_str(v, "id")?,
             predicate: v.get("predicate").and_then(Value::as_str).unwrap_or("*").to_string(),
             archetype: v.get("archetype").and_then(Value::as_str).map(str::to_string),
             per_tick: nexus::message::req_int(v, "per_tick")?,
             forget_at: v.get("forget_at").and_then(Value::as_int).unwrap_or(0),
+            interval_ticks,
         })
+    }
+
+    /// What the rule does to a belief it governs.
+    pub fn fading(&self) -> Fading {
+        Fading { per_tick: self.per_tick, forget_at: self.forget_at, interval: self.interval_ticks.max(1) }
     }
 }
 
-/// How a belief of one predicate fades for one archetype: what it loses each tick, and where it is forgotten.
+/// How a belief of one predicate fades for one archetype: what it loses at each step, how many ticks apart the steps
+/// are, and where it is forgotten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fading {
     pub per_tick: i64,
     pub forget_at: i64,
+    /// At least 1.
+    pub interval: Tick,
+}
+
+impl Fading {
+    /// Whether a belief confirmed at `updated` loses a step at `tick`. The steps are counted from the confirmation,
+    /// so nothing but the belief itself has to be kept, saved or restored to know when they fall.
+    fn steps_at(&self, updated: Tick, tick: Tick) -> bool {
+        self.per_tick > 0 && updated < tick && (self.interval <= 1 || tick.saturating_sub(updated) % self.interval == 0)
+    }
+
+    /// The first tick after `now` at which a belief confirmed at `updated` loses a step.
+    fn next_step(&self, updated: Tick, now: Tick) -> Option<Tick> {
+        if self.per_tick <= 0 {
+            return None;
+        }
+        let from = now.max(updated);
+        if self.interval <= 1 {
+            return Some(from.saturating_add(1));
+        }
+        let steps = from.saturating_sub(updated) / self.interval + 1;
+        Some(updated.saturating_add(steps.saturating_mul(self.interval)))
+    }
 }
 
 /// A profile assigns each statically known fact a compact column number.
@@ -846,9 +887,9 @@ impl BeliefStore {
     }
 
     /// One tick of fading (spec 8): removes expired beliefs, lowers the confidence of each observed belief by what
-    /// `fading` says of its predicate, and forgets a belief that falls to its floor. Returns the keys that were
-    /// removed, so plans resting on them can be invalidated. Inferred beliefs are left alone (they stand on their
-    /// premises), and so is a belief confirmed this tick.
+    /// `fading` says of its predicate when a step of it falls on this tick, and forgets a belief that falls to its
+    /// floor. Returns the keys that were removed, so plans resting on them can be invalidated. Inferred beliefs are
+    /// left alone (they stand on their premises), and so is a belief confirmed this tick.
     pub fn fade_by(&mut self, tick: Tick, mut fading: impl FnMut(Label) -> Option<Fading>) -> Vec<FactKey> {
         let mut gone = Vec::new();
         let mut i = 0;
@@ -856,7 +897,7 @@ impl BeliefStore {
             let row = &self.rows[i];
             let mut forget = row.expiry_tick.is_some_and(|exp| tick >= exp);
             if !forget && !row.inferred && row.updated_tick < tick {
-                if let Some(f) = fading(row.key.predicate()).filter(|f| f.per_tick > 0) {
+                if let Some(f) = fading(row.key.predicate()).filter(|f| f.steps_at(row.updated_tick, tick)) {
                     let left = (row.confidence - f.per_tick).max(0);
                     if left <= f.forget_at.max(0) {
                         forget = true;
@@ -877,10 +918,23 @@ impl BeliefStore {
         gone
     }
 
-    /// Whether any belief held would be changed by a later [`fade_by`](Self::fade_by): it expires, or it was observed
-    /// and its predicate fades.
-    pub fn fades(&self, mut fading: impl FnMut(Label) -> Option<Fading>) -> bool {
-        self.rows.iter().any(|row| row.expiry_tick.is_some() || (!row.inferred && fading(row.key.predicate()).is_some_and(|f| f.per_tick > 0)))
+    /// The first tick after `now` at which [`fade_by`](Self::fade_by) would change a belief held, as they stand: one
+    /// expires, or one that was observed loses a step. None when none ever would. On every tick before it `fade_by`
+    /// does nothing.
+    pub fn next_fade(&self, now: Tick, mut fading: impl FnMut(Label) -> Option<Fading>) -> Option<Tick> {
+        let soonest = now.saturating_add(1);
+        let mut next: Option<Tick> = None;
+        for row in self.rows.iter() {
+            let expires = row.expiry_tick.map(|at| at.max(soonest));
+            let steps = if row.inferred { None } else { fading(row.key.predicate()).and_then(|f| f.next_step(row.updated_tick, now)) };
+            for at in [expires, steps].into_iter().flatten() {
+                if at <= soonest {
+                    return Some(soonest);
+                }
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+        }
+        next
     }
 
     /// [`fade_by`](Self::fade_by) for an agent of `archetype` under `rules`, the most specific rule governing each
@@ -888,7 +942,7 @@ impl BeliefStore {
     pub fn fade(&mut self, tick: Tick, archetype: &str, rules: &[BeliefDecayRule]) -> Vec<String> {
         let labels = self.labels.clone();
         let space = labels.read();
-        let mut gone = self.fade_by(tick, |predicate| BeliefDecayRule::select(rules, archetype, space.name(predicate)).map(|r| Fading { per_tick: r.per_tick, forget_at: r.forget_at }));
+        let mut gone = self.fade_by(tick, |predicate| BeliefDecayRule::select(rules, archetype, space.name(predicate)).map(BeliefDecayRule::fading));
         gone.sort_by_key(|key| (space.rank(key.subject()), space.rank(key.predicate())));
         gone.into_iter().map(|key| format!("{}.{}", space.name(key.subject()), space.name(key.predicate()))).collect()
     }

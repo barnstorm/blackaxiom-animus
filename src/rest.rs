@@ -4,7 +4,8 @@
 //! ANIMUS 13: a queue of due work. The tick's visit covers only the ids in `awake`; every other active actor is
 //! at rest, and its stored needs are behind by the ticks since it was last brought up to date, corrected by
 //! arithmetic ([`AnimusKernel::settle`], 3.4 of the work package) when anything touches it. A stored belief is
-//! never behind: an actor whose beliefs fade or expire is never at rest.
+//! never behind: an actor whose beliefs fade or expire rests only until the first tick that changes one of them,
+//! and is in that tick's visit ([`Rest::until`]).
 //!
 //! Nothing here is saved, hashed or exported. A restore builds it again: every actor awake, `swept` at the
 //! restored tick ([`AnimusKernel::rebuild_rest`]). A prepared transaction captures it with the rest of the
@@ -26,6 +27,10 @@ pub(crate) struct Rest {
     pub(crate) awake: Subjects<()>,
     /// For each active actor NOT in `awake`: the tick its stored needs are true for.
     pub(crate) needs_as_of: Subjects<Tick>,
+    /// For each actor at rest that holds a belief something will happen to: the tick it has to be awake for.
+    pub(crate) until: nexus::KeyMap<nexus::Label, Tick>,
+    /// The same, by the tick: (tick, actor's label). The visit reads who is due from the front of it.
+    pub(crate) due: std::collections::BTreeSet<(Tick, u32)>,
     /// The last tick whose visit is finished.
     pub(crate) swept: Tick,
     /// During a visit: the id the walk has reached. None outside a visit.
@@ -47,6 +52,8 @@ impl Rest {
         Rest {
             awake: Subjects::new(labels.clone()),
             needs_as_of: Subjects::new(labels),
+            until: Default::default(),
+            due: Default::default(),
             swept: 0,
             walk_at: None,
             rules_seen: (Vec::new(), Vec::new(), Vec::new()),
@@ -55,7 +62,33 @@ impl Rest {
             decay: DecayTable::default(),
         }
     }
+
+    /// The actor is at rest no longer, or is to be filed anew: it is due at no tick.
+    fn not_due(&mut self, actor: nexus::Label) {
+        if let Some(tick) = self.until.remove(&actor) {
+            self.due.remove(&(tick, actor.raw()));
+        }
+    }
+
+    /// The actor, going to rest, has to be awake for `tick`.
+    fn due_at(&mut self, actor: nexus::Label, tick: Tick) {
+        self.not_due(actor);
+        self.until.insert(actor, tick);
+        self.due.insert((tick, actor.raw()));
+    }
+
+    /// Takes out and answers one actor that has to be awake for `now`.
+    fn take_due(&mut self, now: Tick) -> Option<nexus::Label> {
+        let first = *self.due.first().filter(|(tick, _)| *tick <= now)?;
+        let actor = nexus::Label::from_raw(first.1);
+        self.not_due(actor);
+        Some(actor)
+    }
 }
+
+/// How many ticks off the next change to an actor's beliefs has to be for it to rest until then. To lay an actor down
+/// and wake it again costs about three visits, so one that is due sooner stays awake. A matter of speed only.
+const WORTH_RESTING: Tick = 4;
 
 /// Whether any need is named by two of the rules.
 fn closed_form_of(rules: &[NeedRule]) -> bool {
@@ -104,8 +137,7 @@ impl AnimusKernel {
         }
         let elapsed = through - t;
         if let Some(a) = self.agents.get_mut(id) {
-            let rules = self.rest.rules_seen.0.clone();
-            apply_needs_over(a, &rules, elapsed);
+            apply_needs_over(a, &self.rest.rules_seen.0, elapsed);
         }
         if let Some(entry) = self.rest.needs_as_of.get_mut(id) {
             *entry = through;
@@ -134,6 +166,9 @@ impl AnimusKernel {
         }
         self.settle(id);
         self.rest.needs_as_of.remove(id);
+        if let Some(actor) = self.agents.label_of(id) {
+            self.rest.not_due(actor);
+        }
         self.rest.awake.insert(id.to_string(), ());
     }
 
@@ -223,6 +258,10 @@ impl AnimusKernel {
     /// counts this tick. Each id gets today's loop body unchanged. An id that names nobody, or a nobody active,
     /// leaves both maps. After the walk, the visit is over and `swept` names this tick.
     pub(crate) fn visit(&mut self, now: Tick, beliefs_world: &Option<String>) {
+        // Whoever rested until a belief of its own fades or expires at this tick is in this visit.
+        while let Some(actor) = self.rest.take_due(now) {
+            self.wake_at(actor);
+        }
         let mut done: Option<String> = None;
         loop {
             let next = self.rest.awake.next_after(done.as_deref()).cloned();
@@ -289,14 +328,19 @@ impl AnimusKernel {
             }
             // -- end of the loop body --
             // The actor may rest (3.6): the rules work needs ahead, the rules inferred nothing this tick, and no
-            // belief of its own expires or fades. Then this tick was its last visit until something touches it,
-            // and its stored needs are true for this one.
-            let may_rest = self.rest.closed_form
-                && inferred.is_empty()
-                && self.beliefs.get(&id).map_or(true, |bs| !bs.fades(|predicate| self.rest.decay.fading(archetype, predicate)));
-            if may_rest {
-                self.rest.awake.remove(&id);
-                self.rest.needs_as_of.insert(id.clone(), now);
+            // belief of its own expires or fades in the next few. Then this tick was its last visit until something
+            // touches it or a belief of its own is due, and its stored needs are true for this one.
+            if self.rest.closed_form && inferred.is_empty() {
+                let next = self.beliefs.get(&id).and_then(|bs| bs.next_fade(now, |predicate| self.rest.decay.fading(archetype, predicate)));
+                let rests = match next {
+                    None => true,
+                    Some(tick) if tick < now + WORTH_RESTING => false,
+                    Some(tick) => self.agents.label_of(&id).map(|actor| self.rest.due_at(actor, tick)).is_some(),
+                };
+                if rests {
+                    self.rest.awake.remove(&id);
+                    self.rest.needs_as_of.insert(id.clone(), now);
+                }
             }
             done = Some(id);
         }
@@ -338,7 +382,7 @@ impl DecayTable {
     pub(crate) fn compile(rules: &[BeliefDecayRule], space: &mut nexus::LabelSpace) -> DecayTable {
         let mut table = DecayTable::default();
         for r in rules {
-            let fading = Fading { per_tick: r.per_tick, forget_at: r.forget_at };
+            let fading = r.fading();
             let archetype = r.archetype.as_deref().map(|a| space.intern(a));
             match (archetype, r.predicate.as_str()) {
                 (Some(a), "*") => drop(table.archetype.entry(a).or_insert(fading)),
