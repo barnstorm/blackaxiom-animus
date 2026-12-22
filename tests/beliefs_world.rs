@@ -860,6 +860,58 @@ fn through_the_composition_two_beliefs_of_one_actor_are_one_intent() {
     assert_eq!(k.belief_receipts["batchedc:beliefs:agent:a:1"].status, Status::Accepted);
 }
 
+fn estimate_rule() -> animus::LearningRule {
+    animus::LearningRule::from_value(&nexus::json::parse(r#"{
+        "id":"example:estimate", "event_type":"example:result", "subject":{"event_subject":true},
+        "predicate":{"value":"estimate"}, "value":{"payload":"success"}, "recipients":{"payload":"to"},
+        "rate":500, "initial":0
+    }"#).unwrap()).unwrap()
+}
+
+#[test]
+fn a_mixed_batch_keeps_the_first_ordinary_offer_and_final_estimate_in_place() {
+    let (world, mut k) = with_world("mixed");
+    k.perception_rules.push(stock_rule(700));
+    k.learning_rules.push(estimate_rule());
+    for (amount, success) in [(120_i64, true), (90, false)] {
+        world.publish("example:stock", vec!["market:1"], Value::map([("market", "market:1".into()), ("amount", amount.into())]), PUBLIC_POLICY);
+        world.publish("example:result", vec!["service:1"], Value::map([("success", success.into()), ("to", Value::List(vec!["agent:a".into()]))]), PUBLIC_POLICY);
+    }
+    k.start().unwrap();
+    k.step(1, 100).unwrap();
+    let submitted = world.submitted();
+    assert_eq!(submitted.len(), 1);
+    let entries = submitted[0].1.get("beliefs").and_then(Value::as_list).unwrap();
+    let values: Vec<_> = entries.iter().map(|e| e.get("proposition").unwrap().get("value").unwrap()).collect();
+    assert_eq!(values, [&Value::Int(120), &Value::Int(250)]);
+}
+
+/// AN-V032 at the world boundary. Equal payloads can describe different experiences.
+/// A fresh stream position carrying the same event id is a redelivery.
+#[test]
+fn the_world_gets_the_estimate_after_each_distinct_experience_once() {
+    for (ids, expected) in [([1, 1, 1], 500), ([1, 2, 1], 750)] {
+        let mut world = BeliefWorld::new();
+        let mut k = AnimusKernel::new(KernelConfig::new("lessons", 1));
+        k.create_agent(actor("agent:a", "a")).unwrap();
+        k.learning_rules.push(estimate_rule());
+        for id in ids {
+            let payload = Value::map([("success", true.into()), ("to", Value::List(vec!["agent:a".into()]))]);
+            world.publish("example:result", vec!["service:1"], payload, PUBLIC_POLICY);
+            world.0.lock().unwrap().events.last_mut().unwrap().event_id = format!("tiny:ev:{id}");
+        }
+        k.start().unwrap();
+        let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), agency: Some("animus:lessons".into()), ..Slots::default() };
+        let mut comp = Composition::new("sess:learning", &slots, &[&world]).unwrap();
+        for tick in 1..=2 {
+            comp.step_tick(&mut world, Some(&mut k), None, &Observer::unrestricted("coord"), tick, 100).unwrap();
+            assert_eq!(k.beliefs["agent:a"].get("service:1", "estimate").clone(), expected.into(), "{ids:?} at {tick}");
+        }
+        assert_eq!(world.submitted().len(), 1);
+        assert_eq!(world.records()[0].value, expected.into());
+    }
+}
+
 fn s(x: &str) -> Value {
     x.into()
 }

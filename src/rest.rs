@@ -317,7 +317,7 @@ impl AnimusKernel {
                             evidence: nexus::Value::map([("channel", "inference".into())]),
                         };
                         let told = self.obs_in(&told);
-                        self.offer_belief(actor, &nexus::Shared::new(told));
+                        self.offer_belief(actor, &nexus::Shared::new(told), false);
                     }
                 }
             }

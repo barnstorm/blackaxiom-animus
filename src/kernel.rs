@@ -655,6 +655,13 @@ struct DeferredEvent {
     event: Shared<nexus::Event>,
 }
 
+#[derive(Clone, Debug)]
+struct BeliefOffer {
+    actor: nexus::Label,
+    observation: Shared<Obs>,
+    cumulative: bool,
+}
+
 /// The kernel's state as one decision cycle finds it and may leave it (addendum A11: "Commit or abort provisional
 /// state according to the world's durable transaction decision"; AN-V039: "Failed world tick discards provisional
 /// decision state"): every field a decision cycle touches (its step, the perceptions and cursor reads of a
@@ -710,7 +717,7 @@ struct CycleState {
     contract_families: BTreeSet<String>,
     offered: Vec<nexus::Intent>,
     offered_ids: Rows<(String, Option<String>)>,
-    belief_offers: Vec<(nexus::Label, Shared<Obs>)>,
+    belief_offers: Vec<BeliefOffer>,
     belief_receipts: Rows<nexus::Receipt>,
     belief_receipt_order: VecDeque<nexus::Text>,
     goal_receipts: Rows<nexus::Receipt>,
@@ -1122,8 +1129,8 @@ pub struct AnimusKernel {
     offered: Vec<nexus::Intent>,
     offered_ids: Rows<(String, Option<String>)>,
     /// The beliefs each actor has put so far in this step (NEXUS 16: several of one holder go as one command at
-    /// the end of the step), with each one's id: agent -> [(id, parameters)]. Cleared when flushed.
-    belief_offers: Vec<(nexus::Label, Shared<Obs>)>,
+    /// the end of the step). Cleared when flushed.
+    belief_offers: Vec<BeliefOffer>,
     decision_work_spent: usize,
     pub resync_count: u64,
     pub backpressure_rejections: u64,
@@ -5079,11 +5086,11 @@ impl AnimusKernel {
     /// Holds a belief the actor has just formed or confirmed, to be put to the world that owns beliefs at the end
     /// of the step (`flush_belief_offers`), as the observation that formed it. An actor with no world entity has no
     /// beliefs in the world; in observation mode nothing is issued (V-003).
-    pub(crate) fn offer_belief(&mut self, recipient: nexus::Label, obs: &Shared<Obs>) {
+    pub(crate) fn offer_belief(&mut self, recipient: nexus::Label, obs: &Shared<Obs>, cumulative: bool) {
         if self.cfg.deployment_mode == DeploymentMode::Observation || self.agents.at(recipient).map_or(true, |a| a.world_entity.is_none()) {
             return;
         }
-        self.belief_offers.push((recipient, obs.clone()));
+        self.belief_offers.push(BeliefOffer { actor: recipient, observation: obs.clone(), cumulative });
     }
 
     /// The world that owns beliefs took these of the actor's: each that still says what was put is the world's too
@@ -5130,7 +5137,7 @@ impl AnimusKernel {
         {
             let space = self.labels.read();
             // Stable: an actor's offers stay in the order it formed them.
-            held.sort_by_cached_key(|(actor, _)| space.rank(*actor));
+            held.sort_by_cached_key(|offer| space.rank(offer.actor));
         }
         // A receipt can answer a belief's own id only if it names the belief's tick: the ticks the kept receipts
         // name, read once, spare every other offer the making of its id.
@@ -5139,8 +5146,8 @@ impl AnimusKernel {
         answered.dedup();
         let instance = self.cfg.instance_id.clone();
         let mut rest = held.as_slice();
-        while let Some(actor) = rest.first().map(|(actor, _)| *actor) {
-            let run = rest.iter().take_while(|(a, _)| *a == actor).count();
+        while let Some(actor) = rest.first().map(|offer| offer.actor) {
+            let run = rest.iter().take_while(|offer| offer.actor == actor).count();
             let (group, after) = rest.split_at(run);
             rest = after;
             let holder = self.agents.at(actor).map(|a| a.entity_id()).unwrap_or_default();
@@ -5149,11 +5156,15 @@ impl AnimusKernel {
                 let space = self.labels.read();
                 let agent_id = space.name(actor);
                 let own_id = |o: &Obs| format!("{}:belief:{}:{}:{}:{}", instance, agent_id, space.name(o.subject), space.name(o.predicate), o.tick);
-                // Each belief once, the first telling of it; and not one the world has answered for: by the id it
-                // would be put under alone.
+                // Ordinary tellings keep their first offer. An A8 estimate already includes earlier
+                // evidence, so replace the value in that slot without changing order or operation id.
                 let mut entries: Vec<&Obs> = Vec::with_capacity(group.len());
-                for (_, o) in group {
-                    if entries.iter().any(|e| e.tick == o.tick && e.key() == o.key()) {
+                for offer in group {
+                    let o = &offer.observation;
+                    if let Some(entry) = entries.iter_mut().find(|e| e.tick == o.tick && e.key() == o.key()) {
+                        if offer.cumulative {
+                            *entry = o;
+                        }
                         continue;
                     }
                     if answered.binary_search(&o.tick).is_ok() && self.belief_receipts.contains_key(&own_id(o)) {
@@ -5730,9 +5741,10 @@ impl AnimusKernel {
                 continue;
             }
             // Evidence of a learning rule becomes what the actor now estimates, or nothing.
-            let obs = match some_learn.then(|| self.lesson_of(&obs)).flatten() {
+            let lesson = some_learn.then(|| self.lesson_of(&obs)).flatten();
+            let obs = match &lesson {
                 None => obs,
-                Some(lesson) => match self.learn(&lesson, &obs, now) {
+                Some(lesson) => match self.learn(lesson, &obs, now) {
                     Some(estimate) => Shared::new(estimate),
                     None => continue,
                 },
@@ -5767,7 +5779,7 @@ impl AnimusKernel {
                 self.decide_by_at(recipient, now);
             }
             if formed_or_confirmed && beliefs_world.is_some() {
-                self.offer_belief(recipient, &obs);
+                self.offer_belief(recipient, &obs, lesson.is_some());
             }
         }
     }
