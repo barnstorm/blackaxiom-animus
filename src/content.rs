@@ -776,6 +776,13 @@ impl AgentPackage {
                     issue(true, format!("{path}/need_trigger"), "the trigger level must be between 0 and 1000".into());
                 }
             }
+            // Eligibility is read from the agent's beliefs, and an unknown belief does not satisfy it (spec 9.2): a
+            // condition nothing supplies leaves the goal unpursued, with nothing said at run time.
+            for (key, value) in &g.eligibility {
+                if split_fact(key).is_some() && !produced(key, value) && !believed(key, value) {
+                    issue(false, format!("{path}/eligibility"), format!("nothing makes {key} = {} and no agent starts out believing it; the goal is pursued only after an agent is told so", json::encode(value)));
+                }
+            }
             if g.min_commitment_ticks < 0 {
                 issue(true, path.clone(), "minimum commitment cannot be negative".into());
             }
