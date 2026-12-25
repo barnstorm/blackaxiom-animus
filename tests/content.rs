@@ -119,6 +119,60 @@ fn validation_names_the_definition_and_separates_errors_from_dead_content() {
     assert!(issues(|p| { let dup = p.actions[0].clone(); p.actions.push(dup); }).contains(&(true, "actions/travel_to_market".to_string())));
 }
 
+/// A goal is pursued only while its eligibility holds (spec 9.2), and eligibility is read from the agent's beliefs:
+/// an unknown belief does not satisfy it. A condition that nothing can make true and no agent starts out believing
+/// leaves the goal ineligible for good, and the agent idle with nothing said. It is warned at the goal's
+/// eligibility, as an action's precondition is; whatever can supply the belief silences it.
+#[test]
+fn a_goal_that_waits_on_a_belief_nothing_supplies_is_warned_at_its_eligibility() {
+    use animus::content::{perception_from_value, InitialBelief};
+    use animus::InferenceRule;
+    let waits = |p: &mut AgentPackage| {
+        p.goals[0].eligibility.insert("agent.is_awake".into(), true.into());
+    };
+    let at = vec![(false, "goals/acquire_food/eligibility".to_string())];
+    assert_eq!(issues(waits), at);
+    let mut pkg = foraging();
+    waits(&mut pkg);
+    let said = pkg.validate();
+    assert_eq!(said[0].message, "nothing makes agent.is_awake = true and no agent starts out believing it; the goal is pursued only after an agent is told so");
+    // Dead content, not a fault: the package still starts, and a host may tell the agent so.
+    assert!(pkg.instantiate().is_ok());
+
+    // An agent that starts out believing it: a fact about the agent itself is held of the subject `agent`.
+    let believes = |value: bool| move |p: &mut AgentPackage| {
+        waits(p);
+        p.agents[0].beliefs.push(InitialBelief { subject: "agent".into(), predicate: "is_awake".into(), value: value.into(), confidence: 1000 });
+    };
+    assert_eq!(issues(believes(true)), vec![]);
+    assert_eq!(issues(believes(false)), at, "believing otherwise is not believing it");
+
+    // A sensor that teaches it of the agent itself (the literal subject `agent`), with that value or one taken from
+    // the event; a sensor that teaches another value, or teaches it of something else, does not supply it.
+    let senses = |subject: &'static str, value: &'static str| move |p: &mut AgentPackage| {
+        waits(p);
+        let rule = format!(r#"{{"id": "perception:woken", "event_type": "test:woken", "subject": {subject}, "predicate": {{"value": "is_awake"}}, "value": {value}, "recipients": {{"payload": "who"}}}}"#);
+        p.perception_rules.push(perception_from_value(&json::parse(&rule).unwrap()).unwrap());
+    };
+    assert_eq!(issues(senses(r#"{"value": "agent"}"#, r#"{"value": true}"#)), vec![]);
+    assert_eq!(issues(senses(r#"{"value": "agent"}"#, r#"{"payload": "awake"}"#)), vec![]);
+    assert_eq!(issues(senses(r#"{"value": "agent"}"#, r#"{"value": false}"#)), at);
+    assert_eq!(issues(senses(r#"{"value": "agent"}"#, r#"{"value": "true"}"#)), at, "the text is not the truth value");
+    assert_eq!(issues(senses(r#"{"value": "forest"}"#, r#"{"value": true}"#)), at);
+
+    // An action that predicts it, or a rule that infers it.
+    assert_eq!(issues(|p| { waits(p); p.actions[2].predicted_effects.insert("agent.is_awake".into(), true.into()); }), vec![]);
+    let infers = |p: &mut AgentPackage| {
+        waits(p);
+        p.inference_rules.push(InferenceRule::from_value(&json::parse(r#"{"id": "fed_means_awake", "premises": [{"subject": "agent", "predicate": "has_food", "value": true}],
+            "output": {"subject": "agent", "predicate": "is_awake", "value": true}, "confidence_factor": 900}"#).unwrap()).unwrap());
+    };
+    assert_eq!(issues(infers), vec![]);
+
+    // The conditions the reference content already meets say nothing: where the agent is is supplied by the kernel.
+    assert_eq!(issues(|p| { p.goals[0].eligibility.insert("agent.location".into(), "settlement".into()); }), vec![]);
+}
+
 #[test]
 fn beliefs_fade_by_content_rule_and_a_forgotten_fact_invalidates_the_plan() {
     use animus::beliefs::BeliefDecayRule;
